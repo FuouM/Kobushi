@@ -54,6 +54,22 @@ const GAP = 6;
 
 const hzToMidi = (f: number) => 69 + 12 * Math.log2(f / 440);
 
+/** Relative luminance (0–1) of a `#rgb` / `#rrggbb` / `rgb()` colour; 1 if unparsable. */
+function luminance(color: string): number {
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color.trim());
+  let rgb: number[];
+  if (hex) {
+    const s = hex[1].length === 3 ? [...hex[1]].map((c) => c + c).join('') : hex[1];
+    rgb = [0, 2, 4].map((i) => parseInt(s.slice(i, i + 2), 16));
+  } else {
+    const m = /rgba?\(([^)]+)\)/.exec(color);
+    if (!m) return 1;
+    rgb = m[1].split(',').slice(0, 3).map(Number);
+  }
+  const [r, g, b] = rgb.map((v) => v / 255);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
 export interface PitchView {
   root: HTMLElement;
   update(patch: Partial<PitchViewData>): void;
@@ -248,21 +264,51 @@ export function createPitchView(opts: {
     ctx.fillStyle = colors.bg;
     ctx.fillRect(0, 0, W, H);
 
-    // Piano-roll rows and octave lines.
+    // Piano-roll rows: row m spans yOf(m + ½) … yOf(m − ½), the same band as
+    // a note at m. Black-key rows are shaded; the gutter is a keyboard; a
+    // line marks each B/C boundary (octave).
     const rh = rowH();
-    for (let m = range.lo; m < range.hi; m++) {
-      const y = yOf(m + 1);
-      if (BLACK_KEYS.has(((m % 12) + 12) % 12)) {
-        ctx.fillStyle = colors.laneAlt;
-        ctx.fillRect(GUTTER, y, W - GUTTER, rh);
+    // Keys stay light/dark like a real keyboard in every theme: on a dark
+    // background the lighter text token plays the white keys.
+    const darkBg = luminance(colors.bg) < 0.5;
+    const whiteKey = darkBg ? colors.rulerText : colors.bg;
+    const blackKey = darkBg ? colors.bg : colors.rulerText;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, RULER, W, pitchH);
+    ctx.clip();
+    ctx.fillStyle = whiteKey;
+    ctx.fillRect(0, RULER, GUTTER, pitchH);
+    for (let m = range.lo - 1; m <= range.hi; m++) {
+      const top = yOf(m + 0.5);
+      const black = BLACK_KEYS.has(((m % 12) + 12) % 12);
+      if (black) {
+        ctx.fillStyle = colors.beat;
+        ctx.fillRect(GUTTER, top, W - GUTTER, rh);
+      }
+      if (black) {
+        ctx.fillStyle = blackKey;
+        ctx.fillRect(0, top, GUTTER * 0.6, rh);
+      } else if (m % 12 === 4 || m % 12 === 11) {
+        // E/F and B/C: white keys meet without a black key between them.
+        ctx.fillStyle = blackKey;
+        ctx.globalAlpha = 0.35;
+        ctx.fillRect(0, top - 0.5, GUTTER, 1);
+        ctx.globalAlpha = 1;
       }
       if (m % 12 === 0) {
+        const bottom = yOf(m - 0.5);
         ctx.fillStyle = colors.laneBorder;
-        ctx.fillRect(GUTTER, yOf(m) - 0.5, W - GUTTER, 1);
-        ctx.fillStyle = colors.rulerText;
-        ctx.fillText(`C${m / 12 - 1}`, 4, yOf(m) - 2);
+        ctx.fillRect(GUTTER, bottom - 0.5, W - GUTTER, 1);
+        if (rh >= 8) {
+          ctx.fillStyle = blackKey;
+          ctx.fillText(`C${m / 12 - 1}`, GUTTER * 0.6 + 2, bottom - Math.max(1, (rh - 9) / 2));
+        }
       }
     }
+    ctx.fillStyle = colors.laneBorder;
+    ctx.fillRect(GUTTER - 1, RULER, 1, pitchH);
+    ctx.restore();
 
     // Ruler with beats (melody) or seconds.
     ctx.fillStyle = colors.ruler;
@@ -307,10 +353,6 @@ export function createPitchView(opts: {
         ctx.strokeStyle = colors.clipHead;
         ctx.lineWidth = 1;
         ctx.strokeRect(x0 + 1.5, y + 1.5, Math.max(1, x1 - x0 - 3), rh - 3);
-        if (x1 - x0 > 30 && rh >= 11) {
-          ctx.fillStyle = colors.clipText;
-          ctx.fillText(`${NOTE_NAMES[((n.midi % 12) + 12) % 12]}${Math.floor(n.midi / 12) - 1}`, x0 + 6, y + rh / 2 + 4);
-        }
       }
     }
     if (shown.notes && data.shift !== null && data.sourcePitch) {
@@ -319,6 +361,28 @@ export function createPitchView(opts: {
     if (shown.reference && data.reference) drawCurve(data.reference, 0, colors.snap, thin ? 1 : 1.5, 0.8);
     if (shown.source && data.sourcePitch) drawCurve(data.sourcePitch, 0, colors.waveMix, thin ? 1 : 1.5, 0.8);
     if (shown.output && data.outputPitch) drawCurve(data.outputPitch, 0, colors.pitch, thin ? 1.5 : 2, data.outputStale ? 0.35 : 1);
+
+    // Note names above each note (below it at the top of the lane), on a
+    // backing so the curves never cover them; skipped where notes are too
+    // narrow for their name.
+    if (shown.notes && melody) {
+      for (const n of melody.notes) {
+        const { x0, x1 } = noteSpan(n);
+        const name = `${NOTE_NAMES[((n.midi % 12) + 12) % 12]}${Math.floor(n.midi / 12) - 1}`;
+        const tw = ctx.measureText(name).width;
+        const lx = Math.max(GUTTER + 1, x0 + 1);
+        if (tw + 4 > x1 - lx) continue;
+        const top = yOf(n.midi + 0.5);
+        const above = top - 13 >= RULER;
+        const ty = above ? top - 3 : top + rh + 11;
+        ctx.globalAlpha = 0.75;
+        ctx.fillStyle = colors.bg;
+        ctx.fillRect(lx, ty - 10, tw + 4, 13);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = colors.rulerText;
+        ctx.fillText(name, lx + 2, ty);
+      }
+    }
     ctx.restore();
 
     // Waveforms.
