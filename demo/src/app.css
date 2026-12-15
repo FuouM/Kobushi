@@ -179,8 +179,18 @@
   .kb-busy {
     flex: 1;
   }
+  .kb-render-row {
+    flex-wrap: wrap;
+    align-items: center;
+  }
   .kb-timing {
     font-variant-numeric: tabular-nums;
+  }
+  .kb-pv-foot {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    column-gap: var(--sw-space-4, 12px);
   }
   a.win-button {
     text-decoration: none;
@@ -244,6 +254,7 @@
   .kb-audio {
     display: block;
     width: 100%;
+    height: 40px;
     margin-top: 2px;
   }
 

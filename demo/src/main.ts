@@ -197,10 +197,8 @@ shiftBox.body.append(
   targetRow,
   semitoneRow,
   settingsRow('Render at most', h('div', { className: 'sw-row sw-gap-3' }, limitInput, h('span', { className: 'ds-muted' }, 's (0 = all)'))),
-  autoToggle,
-  h('div', { className: 'sw-row sw-gap-3' }, processBtn, busy),
+  h('div', { className: 'sw-row sw-gap-3 kb-render-row' }, processBtn, autoToggle, busy),
   statusSlot,
-  timing,
 );
 
 // ── Pitch view + players ──────────────────────────────────────────────────
@@ -221,6 +219,7 @@ const view = createPitchView({
     for (const a of players) a.currentTime = Math.min(t, Number.isFinite(a.duration) ? a.duration : t);
     view.setPlayhead(t);
   },
+  status: timing,
 });
 const applyColors = () => view.setColors(readTokens('--tl-'));
 sw.subscribe((s) => {

@@ -5,7 +5,8 @@
  * Interaction (mouse, pen or touch):
  *   - drag a note up or down to change its pitch (semitone steps);
  *   - in fixed-shift mode, drag anywhere in the pitch lane to change the shift;
- *   - click / tap without dragging to seek.
+ *   - elsewhere (ruler, waveforms, empty pitch lane in melody mode), click or
+ *     drag to seek; the playhead follows the pointer (scrubbing).
  * Colours come from SoulWindow's timeline tokens (readTokens("--tl-")).
  */
 
@@ -49,8 +50,10 @@ const NOTE_NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A'
 const BLACK_KEYS = new Set([1, 3, 6, 8, 10]);
 const RULER = 20;
 const GUTTER = 40;
-const WAVE_H = 44;
+const WAVE_H_MAX = 44;
 const GAP = 6;
+/** From this window width the controls sit beside the algorithm pickers (app.css .kb-lower), so the page can fit one screen. */
+const FIT_MIN_WIDTH = 1400;
 
 const hzToMidi = (f: number) => 69 + 12 * Math.log2(f / 440);
 
@@ -81,6 +84,8 @@ export function createPitchView(opts: {
   onNotesChange: (notes: MelodyNote[]) => void;
   onShiftChange: (semitones: number) => void;
   onSeek: (seconds: number) => void;
+  /** Shown at the right of the hint line under the canvas (e.g. render status). */
+  status?: HTMLElement;
 }): PitchView {
   const data: PitchViewData = {
     duration: 1,
@@ -138,14 +143,19 @@ export function createPitchView(opts: {
   canvas.setAttribute('role', 'img');
   canvas.setAttribute('aria-label', 'Pitch view: notes, f0 curves and waveforms');
   wrap.append(canvas);
-  root.append(legend, wrap, hint);
+  const foot = document.createElement('div');
+  foot.className = 'kb-pv-foot';
+  foot.append(hint);
+  if (opts.status) foot.append(opts.status);
+  root.append(legend, wrap, foot);
   const ctx = canvas.getContext('2d')!;
   const font = `11px ${getComputedStyle(document.body).fontFamily}`;
 
   // ── Geometry ──
   let W = 0;
   let pitchH = 280;
-  const height = () => RULER + pitchH + (shown.waves ? GAP + 2 * WAVE_H + GAP : 0);
+  let waveH = WAVE_H_MAX;
+  const height = () => RULER + pitchH + (shown.waves ? GAP + 2 * waveH + GAP : 0);
   const xOf = (t: number) => GUTTER + (t / data.duration) * (W - GUTTER - 4);
   const tOf = (x: number) => Math.max(0, Math.min(data.duration, ((x - GUTTER) / (W - GUTTER - 4)) * data.duration));
   const rowH = () => pitchH / (range.hi - range.lo);
@@ -191,15 +201,35 @@ export function createPitchView(opts: {
     range = { lo, hi };
   }
 
-  function resize(): void {
+  function applySize(): void {
     const dpr = window.devicePixelRatio || 1;
-    W = wrap.clientWidth;
-    pitchH = W < 600 ? 240 : 300;
     const H = height();
     canvas.width = Math.round(W * dpr);
     canvas.height = Math.round(H * dpr);
     canvas.style.height = `${H}px`;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  /**
+   * Full size on small screens. On wide ones, shrink the pitch lane (down to
+   * 170 px), then the two waveform lanes (down to 24 px each), so the whole
+   * page fits the window.
+   */
+  function resize(): void {
+    W = wrap.clientWidth;
+    pitchH = W < 600 ? 240 : 300;
+    waveH = WAVE_H_MAX;
+    applySize();
+    if (window.innerWidth >= FIT_MIN_WIDTH) {
+      let overflow = document.documentElement.scrollHeight - window.innerHeight;
+      if (overflow > 0) {
+        const cut = Math.min(overflow, pitchH - 170);
+        pitchH -= cut;
+        overflow -= cut;
+        if (overflow > 0 && shown.waves) waveH = Math.max(24, waveH - Math.ceil(overflow / 2));
+        applySize();
+      }
+    }
     draw();
   }
 
@@ -232,10 +262,10 @@ export function createPitchView(opts: {
 
   function drawWave(w: Waveform, top: number, color: string, label: string): void {
     ctx.fillStyle = colors.laneAlt;
-    ctx.fillRect(GUTTER, top, W - GUTTER, WAVE_H);
+    ctx.fillRect(GUTTER, top, W - GUTTER, waveH);
     ctx.fillStyle = colors.rulerText;
-    ctx.fillText(label, 4, top + WAVE_H / 2 + 4);
-    const mid = top + WAVE_H / 2;
+    ctx.fillText(label, 4, top + waveH / 2 + 4);
+    const mid = top + waveH / 2;
     const n = w.samples.length;
     const x1 = Math.min(W - 4, xOf(n / w.sampleRate));
     const spp = n / Math.max(1, x1 - GUTTER);
@@ -250,8 +280,8 @@ export function createPitchView(opts: {
         if (v < mn) mn = v;
         if (v > mx) mx = v;
       }
-      const h = (WAVE_H / 2 - 2) * Math.min(1, mx);
-      const l = (WAVE_H / 2 - 2) * Math.min(1, -mn);
+      const h = (waveH / 2 - 2) * Math.min(1, mx);
+      const l = (waveH / 2 - 2) * Math.min(1, -mn);
       ctx.fillRect(x, mid - h, 1, Math.max(1, h + l));
     }
   }
@@ -389,7 +419,7 @@ export function createPitchView(opts: {
     if (shown.waves) {
       const top = RULER + pitchH + GAP;
       if (data.source) drawWave(data.source, top, colors.waveMix, 'in');
-      if (data.output) drawWave(data.output, top + WAVE_H + GAP, colors.waveVocal, 'out');
+      if (data.output) drawWave(data.output, top + waveH + GAP, colors.waveVocal, 'out');
     }
 
     if (playhead !== null) {
@@ -422,16 +452,35 @@ export function createPitchView(opts: {
     const i = inPitchLane(y) ? noteAt(x, y) : -1;
     if (i >= 0) drag = { kind: 'note', index: i, y0: y, midi0: data.melody!.notes[i].midi, moved: false };
     else if (inPitchLane(y) && data.shift !== null && shown.notes) drag = { kind: 'shift', y0: y, shift0: data.shift, moved: false };
-    else drag = { kind: 'seek', x0: x, y0: y };
+    else {
+      drag = { kind: 'seek', x0: x, y0: y };
+      scrubTo(x);
+    }
     draw();
   });
+  // Scrub: the playhead follows the pointer at once; seeks are coalesced to one per frame.
+  let scrubX: number | null = null;
+  function scrubTo(x: number): void {
+    const first = scrubX === null;
+    scrubX = x;
+    playhead = tOf(x);
+    draw();
+    if (first)
+      requestAnimationFrame(() => {
+        if (scrubX !== null) opts.onSeek(tOf(scrubX));
+        scrubX = null;
+      });
+  }
   canvas.addEventListener('pointermove', (ev) => {
     const { x, y } = local(ev);
     if (!drag) {
       canvas.style.cursor = inPitchLane(y) && (noteAt(x, y) >= 0 || data.shift !== null) ? 'ns-resize' : 'pointer';
       return;
     }
-    if (drag.kind === 'seek') return;
+    if (drag.kind === 'seek') {
+      scrubTo(x);
+      return;
+    }
     const d = Math.round((drag.y0 - y) / rowH());
     if (drag.kind === 'note') {
       const note = data.melody!.notes[drag.index];
@@ -458,13 +507,21 @@ export function createPitchView(opts: {
     drag = null;
     if (d.kind === 'note' && d.moved) opts.onNotesChange(data.melody!.notes.map((n) => ({ ...n })));
     else if (d.kind === 'shift' && d.moved) opts.onShiftChange(data.shift!);
-    else if (Math.abs(y - d.y0) < 4) opts.onSeek(tOf(x));
+    else if (d.kind === 'seek') {
+      scrubX = null;
+      opts.onSeek(tOf(x));
+    } else if (Math.abs(y - d.y0) < 4) opts.onSeek(tOf(x));
     draw();
   };
   canvas.addEventListener('pointerup', end);
   canvas.addEventListener('pointercancel', end);
 
-  new ResizeObserver(resize).observe(wrap);
+  // Refit when the width, the window or the rest of the page changes. resize()
+  // is idempotent for a given page, so observing the body does not loop.
+  const ro = new ResizeObserver(resize);
+  ro.observe(wrap);
+  ro.observe(document.body);
+  window.addEventListener('resize', resize);
 
   return {
     root,
@@ -476,7 +533,7 @@ export function createPitchView(opts: {
           ? 'Drag a note up or down to change the melody. '
           : data.shift !== null
             ? 'Drag up or down in the pitch lane to change the shift. '
-            : '') + 'Click to seek, Space to play or pause.';
+            : '') + 'Click or drag elsewhere to seek, Space to play or pause.';
       if (!drag) computeRange();
       if (canvas.height / (window.devicePixelRatio || 1) !== height()) resize();
       else draw();
