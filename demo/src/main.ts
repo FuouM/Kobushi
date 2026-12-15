@@ -332,8 +332,7 @@ const main = h(
   { className: 'kb-main' },
   header,
   viewBox.root,
-  h('div', { className: 'kb-controls' }, sourceBox.root, shiftBox.root),
-  algoBox.root,
+  h('div', { className: 'kb-lower' }, h('div', { className: 'kb-controls' }, sourceBox.root, shiftBox.root), algoBox.root),
   footer,
 );
 document.getElementById('app')!.append(main);

@@ -1,6 +1,6 @@
 @layer app {
   .kb-main {
-    max-width: 1200px;
+    max-width: 1800px;
     margin: 0 auto;
     padding: var(--sw-space-5, 16px);
     display: flex;
@@ -53,10 +53,29 @@
   .kb-info {
     overflow-wrap: anywhere;
   }
+  /* Below the pitch view: Source + Shift, then Algorithms; side by side on wide screens. */
+  .kb-lower {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--sw-space-4, 12px);
+    align-items: start;
+  }
+  .kb-lower > .group-box {
+    margin: 0;
+    min-width: 0;
+  }
+  @media (min-width: 1400px) {
+    .kb-lower {
+      grid-template-columns: minmax(340px, 0.7fr) minmax(0, 2fr);
+    }
+    .kb-lower .kb-controls {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
   /* Algorithms: shifter and tracker pickers side by side when there is room. */
   .kb-algos {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 540px), 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr));
     gap: var(--sw-space-4, 12px);
   }
   .kb-algo {
