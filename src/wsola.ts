@@ -17,13 +17,18 @@
  * the windowed-sinc resampler (resample.ts). This moves every frequency,
  * formants included, by r — the "chipmunk" effect on voice.
  *
+ * Time-varying r(n): the stretch follows the time map tau(n) = Σ_{m<n} r(m)
+ * (resample.ts `timeMap`): synthesis frame k centred at u = k·Hs takes its
+ * analysis segment around input time tau⁻¹(u), and the stretched signal is read
+ * back at tau(n). A constant r gives tau(n) = r·n, i.e. the fixed-ratio case.
+ *
  * Latency: one frame N plus tolerance Δ (defaults 30 ms + 12 ms ≈ 42 ms), plus
  * the resampler's few-sample kernel. Streamable in principle; this
  * implementation is offline.
  */
 
 import { hann } from './fft.ts';
-import { resampleByStep, type SincOptions } from './resample.ts';
+import { resampleByStep, resampleAt, timeMap, invertTimeMap, type SincOptions } from './resample.ts';
 
 export interface WsolaOptions {
   /** Frame length in seconds. Default 0.030. */
@@ -34,6 +39,11 @@ export interface WsolaOptions {
   resample?: SincOptions;
 }
 
+function frameLength(sampleRate: number, opts: WsolaOptions): number {
+  const N = Math.round((opts.frameSeconds ?? 0.03) * sampleRate);
+  return Math.max(16, N % 2 ? N + 1 : N);
+}
+
 /** WSOLA time stretch. Output length = round(input.length * alpha). */
 export function wsolaStretch(
   x: Float32Array,
@@ -41,15 +51,26 @@ export function wsolaStretch(
   alpha: number,
   opts: WsolaOptions = {},
 ): Float32Array {
-  let N = Math.round((opts.frameSeconds ?? 0.03) * sampleRate);
-  if (N % 2) N++;
-  N = Math.max(16, N);
+  const Ha = frameLength(sampleRate, opts) / 2 / alpha;
+  return wsolaStretchMapped(x, sampleRate, Math.round(x.length * alpha), (k) => k * Ha, opts);
+}
+
+/**
+ * WSOLA with an arbitrary time map: `nominalAt(k)` is the input time (samples)
+ * of synthesis frame k, whose centre sits at k·Hs in the output (Hs = N/2).
+ */
+function wsolaStretchMapped(
+  x: Float32Array,
+  sampleRate: number,
+  Lo: number,
+  nominalAt: (k: number) => number,
+  opts: WsolaOptions,
+): Float32Array {
+  const N = frameLength(sampleRate, opts);
   const Hs = N / 2;
-  const Ha = Hs / alpha;
   const delta = Math.max(1, Math.round((opts.toleranceSeconds ?? 0.012) * sampleRate));
   const pad = Hs; // so frame 0 is centred on sample 0
   const L = x.length;
-  const Lo = Math.round(L * alpha);
   const w = hann(N, true);
 
   const xp = (i: number): number => {
@@ -70,7 +91,7 @@ export function wsolaStretch(
     if (k === 0) {
       pos = 0;
     } else {
-      const nominal = Math.round(k * Ha);
+      const nominal = Math.round(nominalAt(k));
       const tmplStart = prev + Hs; // natural continuation of the last segment
       const lo = Math.max(0, nominal - delta);
       const hi = Math.min(Lp - N, nominal + delta);
@@ -131,16 +152,23 @@ function bestMatch(x: Float32Array, tmpl: number, len: number, lo: number, hi: n
 }
 
 /**
- * Pitch shift by `ratio` (2 = +12 st) with WSOLA + resampling.
- * Formants move with the pitch. Output length = input length.
+ * Pitch shift by `ratio` (2 = +12 st) with WSOLA + resampling, either constant
+ * or one value per input sample. Formants move with the pitch. Output length =
+ * input length.
  */
 export function wsolaShift(
   x: Float32Array,
   sampleRate: number,
-  ratio: number,
+  ratio: number | Float32Array,
   opts: WsolaOptions = {},
 ): Float32Array {
-  if (ratio === 1) return new Float32Array(x);
-  const stretched = wsolaStretch(x, sampleRate, ratio, opts);
-  return resampleByStep(stretched, ratio, x.length, opts.resample);
+  if (typeof ratio === 'number') {
+    if (ratio === 1) return new Float32Array(x);
+    const stretched = wsolaStretch(x, sampleRate, ratio, opts);
+    return resampleByStep(stretched, ratio, x.length, opts.resample);
+  }
+  const tau = timeMap(ratio);
+  const Hs = frameLength(sampleRate, opts) / 2;
+  const stretched = wsolaStretchMapped(x, sampleRate, Math.ceil(tau[x.length]), (k) => invertTimeMap(tau, k * Hs), opts);
+  return resampleAt(stretched, tau, x.length, opts.resample);
 }

@@ -84,9 +84,10 @@ describe('pitch curve 0 → +7 st', () => {
   const x = SIGNALS[0].signal;
   const curve = new Float32Array(x.length);
   for (let i = 0; i < x.length; i++) curve[i] = (7 * i) / x.length;
-  for (const method of ['psola', 'lpc'] as const) {
+  for (const method of PITCH_SHIFT_METHODS) {
     test(method, (t) => {
       const y = pitchShift(x, SR, curve, { method });
+      assert.equal(y.length, x.length);
       assert.ok(y.every(Number.isFinite), 'non-finite samples');
       const tail = y.subarray(Math.round(1.5 * SR), Math.round(1.9 * SR));
       const tailF0 = medianVoicedF0(yin(tail, SR, { fmin: 50, fmax: 900 }));
@@ -97,7 +98,14 @@ describe('pitch curve 0 → +7 st', () => {
   }
 });
 
-test('constant-only methods reject a pitch curve', () => {
+describe('a constant curve matches the constant shift', () => {
   const x = SIGNALS[0].signal;
-  assert.throws(() => pitchShift(x, SR, new Float32Array(x.length), { method: 'wsola' }), /constant semitone shift/);
+  const curve = new Float32Array(x.length).fill(7);
+  for (const method of PITCH_SHIFT_METHODS) {
+    test(method, () => {
+      const fromCurve = measureF0(pitchShift(x, SR, curve, { method }));
+      const fromConstant = measureF0(pitchShift(x, SR, 7, { method }));
+      assert.ok(Math.abs(fromCurve / fromConstant - 1) < 0.005, `${fromCurve} vs ${fromConstant}`);
+    });
+  }
 });

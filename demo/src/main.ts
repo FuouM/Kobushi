@@ -224,10 +224,10 @@ async function setSource(samples: Float32Array, sampleRate: number, name: string
   if (source.samples === samples) srcInfo.textContent = `${info}, median f0 ${Number.isFinite(f0) ? `${f0.toFixed(1)} Hz` : 'n/a'}`;
 }
 
-/** WAV (RIFF/RF64) goes through the library's decoder; other formats through the browser's. */
+/** WAV goes through the library's decoder; other formats through the browser's. */
 async function decodeFile(buf: ArrayBuffer): Promise<{ samples: Float32Array; sampleRate: number }> {
   const magic = new TextDecoder().decode(new Uint8Array(buf, 0, Math.min(4, buf.byteLength)));
-  if (magic === 'RIFF' || magic === 'RF64') {
+  if (magic === 'RIFF') {
     const w = decodeWav(buf);
     return { samples: toMono(w.channels), sampleRate: w.sampleRate };
   }

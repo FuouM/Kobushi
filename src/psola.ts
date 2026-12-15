@@ -38,6 +38,8 @@ export interface PsolaOptions {
   yin?: YinOptions;
   /** Mark spacing in unvoiced regions, seconds. Default 0.005. */
   unvoicedHop?: number;
+  /** Precomputed analysis marks (e.g. found on another, time-aligned signal). */
+  marks?: PitchMarks;
 }
 
 export interface PitchMarks {
@@ -142,7 +144,7 @@ export function psolaShift(
   const hopU = Math.max(8, Math.round((opts.unvoicedHop ?? 0.005) * sampleRate));
   const track = opts.f0Track ?? smoothF0(yin(x, sampleRate, opts.yin));
   const f0s = f0PerSample(track, L);
-  const marks = findPitchMarks(x, sampleRate, f0s, hopU);
+  const marks = opts.marks ?? findPitchMarks(x, sampleRate, f0s, hopU);
   const M = marks.positions.length;
   if (M === 0) {
     y.set(x);

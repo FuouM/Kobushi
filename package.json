@@ -43,6 +43,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts",
     "bench": "node --experimental-strip-types --no-warnings bench/run.ts",
+    "bench:retune": "node --experimental-strip-types --no-warnings bench/retune.ts",
     "check": "npm run typecheck && npm test && npm run build",
     "demo": "npm --prefix demo run dev",
     "demo:build": "npm --prefix demo run build"

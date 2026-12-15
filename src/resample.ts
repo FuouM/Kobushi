@@ -54,6 +54,23 @@ function getKernel(halfWidth: number, beta: number): KernelTable {
   return k;
 }
 
+/** Band-limited value of `input` at fractional position t, cutoff fc (× input Nyquist). */
+function sincAt(input: Float32Array, table: Float32Array, halfWidth: number, t: number, fc: number): number {
+  const reach = halfWidth / fc; // kernel half-support in input samples
+  const kLo = Math.max(0, Math.ceil(t - reach));
+  const kHi = Math.min(input.length - 1, Math.floor(t + reach));
+  const tableMax = table.length - 2;
+  let acc = 0;
+  for (let k = kLo; k <= kHi; k++) {
+    const v = Math.abs(t - k) * fc * TABLE_RES;
+    const vi = Math.floor(v);
+    if (vi >= tableMax) continue;
+    const frac = v - vi;
+    acc += input[k] * (table[vi] + frac * (table[vi + 1] - table[vi]));
+  }
+  return acc * fc;
+}
+
 /**
  * Read `input` at positions t_n = n * step (n = 0..outLength-1) with a
  * band-limited interpolator. step < 1 slows down (lowers pitch when played at
@@ -66,30 +83,55 @@ export function resampleByStep(
   opts: SincOptions = {},
 ): Float32Array {
   const halfWidth = opts.halfWidth ?? 16;
-  const beta = opts.beta ?? 8.6;
-  const rolloff = opts.rolloff ?? 0.94;
-  const { table } = getKernel(halfWidth, beta);
-  const fc = Math.min(1, 1 / step) * rolloff; // cutoff in units of input Nyquist
-  const reach = halfWidth / fc; // kernel half-support in input samples
+  const { table } = getKernel(halfWidth, opts.beta ?? 8.6);
+  const fc = Math.min(1, 1 / step) * (opts.rolloff ?? 0.94);
   const out = new Float32Array(outLength);
-  const L = input.length;
-  const tableMax = table.length - 2;
+  for (let n = 0; n < outLength; n++) out[n] = sincAt(input, table, halfWidth, n * step, fc);
+  return out;
+}
+
+/**
+ * Read `input` at increasing positions `tau[0..outLength-1]` (a time map, see
+ * `timeMap`). The cutoff follows the local step tau[n+1] − tau[n], so reading
+ * faster than the source rate does not alias.
+ */
+export function resampleAt(input: Float32Array, tau: Float64Array, outLength: number, opts: SincOptions = {}): Float32Array {
+  const halfWidth = opts.halfWidth ?? 16;
+  const { table } = getKernel(halfWidth, opts.beta ?? 8.6);
+  const rolloff = opts.rolloff ?? 0.94;
+  const out = new Float32Array(outLength);
   for (let n = 0; n < outLength; n++) {
-    const t = n * step;
-    const kLo = Math.max(0, Math.ceil(t - reach));
-    const kHi = Math.min(L - 1, Math.floor(t + reach));
-    let acc = 0;
-    for (let k = kLo; k <= kHi; k++) {
-      const v = Math.abs(t - k) * fc * TABLE_RES;
-      const vi = Math.floor(v);
-      if (vi >= tableMax) continue;
-      const frac = v - vi;
-      const h = table[vi] + frac * (table[vi + 1] - table[vi]);
-      acc += input[k] * h;
-    }
-    out[n] = acc * fc;
+    const step = tau[n + 1] - tau[n];
+    out[n] = sincAt(input, table, halfWidth, tau[n], Math.min(1, 1 / step) * rolloff);
   }
   return out;
+}
+
+/**
+ * Time map for a time-varying "stretch by r, read r× faster" pitch shift:
+ * tau[n] = Σ_{m<n} ratio[m], n = 0..L (length L + 1). Input sample n lands at
+ * position tau[n] of the stretched signal; reading the stretched signal at
+ * tau[0..L−1] restores the input timing with every frequency × ratio(n).
+ */
+export function timeMap(ratio: Float32Array): Float64Array {
+  const tau = new Float64Array(ratio.length + 1);
+  for (let n = 0; n < ratio.length; n++) tau[n + 1] = tau[n] + ratio[n];
+  return tau;
+}
+
+/** Input time t (fractional samples) with tau(t) = u; clamps outside [tau[0], tau[L]]. */
+export function invertTimeMap(tau: Float64Array, u: number): number {
+  const last = tau.length - 1;
+  if (u <= tau[0]) return 0;
+  if (u >= tau[last]) return last + (u - tau[last]);
+  let lo = 0;
+  let hi = last;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (tau[mid] <= u) lo = mid;
+    else hi = mid;
+  }
+  return lo + (u - tau[lo]) / (tau[hi] - tau[lo]);
 }
 
 /** Sample-rate conversion from `fromRate` to `toRate`. */

@@ -11,8 +11,8 @@
  *   'lpc'        LPC source–filter: shift the LPC residual (PSOLA), re-filter (Makhoul 1975) — keeps formants.
  *
  * Input/output: mono Float32Array; output has the same length as the input.
- * `semitones` may be a per-sample Float32Array (pitch curve) for 'psola' and
- * 'lpc'; the other methods take a constant shift.
+ * `semitones` may be a constant or a per-sample Float32Array (pitch curve),
+ * for every method.
  */
 
 import { psolaShift, type PsolaOptions } from './psola.ts';
@@ -31,7 +31,7 @@ export { pvShift, pvStretch, cepstralEnvelope } from './phaseVocoder.ts';
 export type { PhaseVocoderOptions } from './phaseVocoder.ts';
 export { lpcShift, levinson, lpcFrame, autocorrelation, reflectionToDirect } from './lpc.ts';
 export type { LpcOptions, LevinsonResult } from './lpc.ts';
-export { resampleByStep, resampleRate, linearResampleByStep } from './resample.ts';
+export { resampleByStep, resampleAt, resampleRate, linearResampleByStep, timeMap, invertTimeMap } from './resample.ts';
 export type { SincOptions } from './resample.ts';
 export { decodeWav, encodeWav, toMono } from './wav.ts';
 export type { WavData, WavEncoding } from './wav.ts';
@@ -73,19 +73,15 @@ export function pitchShift(
     for (let i = 0; i < r.length; i++) r[i] = semitonesToRatio(semitones[i]);
     ratio = r;
   }
-  const constant = (): number => {
-    if (typeof ratio !== 'number') throw new Error(`method '${method}' needs a constant semitone shift`);
-    return ratio;
-  };
   switch (method) {
     case 'psola':
       return psolaShift(input, sampleRate, ratio, opts.psola);
     case 'wsola':
-      return wsolaShift(input, sampleRate, constant(), opts.wsola);
+      return wsolaShift(input, sampleRate, ratio, opts.wsola);
     case 'pv':
-      return pvShift(input, sampleRate, constant(), { ...opts.pv, preserveFormants: false });
+      return pvShift(input, sampleRate, ratio, { ...opts.pv, preserveFormants: false });
     case 'pv-formant':
-      return pvShift(input, sampleRate, constant(), { ...opts.pv, preserveFormants: true });
+      return pvShift(input, sampleRate, ratio, { ...opts.pv, preserveFormants: true });
     case 'lpc':
       return lpcShift(input, sampleRate, ratio, opts.lpc);
     default: {

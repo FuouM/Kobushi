@@ -23,8 +23,7 @@ import { pitchShift } from 'kobushi';
 const out = pitchShift(input, 44100, +5, { method: 'psola' }); // 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc'
 ```
 
-`semitones` may also be a per-sample `Float32Array` (a pitch curve) for `psola`
-and `lpc`; the other methods take a constant shift and throw on a curve.
+`semitones` may also be a per-sample `Float32Array` (a pitch curve), for every method.
 
 Also exported: `yin`, `decodeWav` / `encodeWav` / `toMono`, `synthVoice`,
 `resampleRate`, the per-method functions (`psolaShift`, `wsolaShift`, `pvShift`,
@@ -50,6 +49,7 @@ npm test                  # node:test, every method × shift on synthetic voices
 npm run build             # tsc → dist/ (.js, .d.ts, source maps)
 npm run check             # all three
 npm run bench -- --data synthetic
+npm run bench:retune      # real-voice retune benchmark (all methods, fixture below)
 npm run demo              # Vite dev server for demo/ (run `npm install` in demo/ first)
 ```
 
@@ -57,8 +57,9 @@ npm run demo              # Vite dev server for demo/ (run `npm install` in demo
 
 ```text
 src/       the library (src/cli.ts is the CLI)
-test/      node:test suites + shared signals and measurements
-bench/     benchmark harness (built-in and external shifters, scoring)
+test/      node:test suites + shared signals and measurements; fixtures/ holds the real-voice sample
+bench/     benchmark harnesses (synthetic / WAV folders, real-voice retune) and scoring
+scripts/   bake-midi.ts: MIDI melody → note list JSON, aligned to a sung take
 demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 ```
 
@@ -84,6 +85,9 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
   as DYPSA/SEDREAMS). Grain repetition/skipping follows the nearest analysis mark.
 * **wsola / pv**: "time-stretch by r, then resample by 1/r". Both move the formants
   by r (the chipmunk / giant effect). This is the standard textbook construction.
+  A pitch curve r(n) uses the time map τ(n) = Σ r(m): synthesis frames analyse
+  the input at τ⁻¹(frame time), and the stretched signal is read back at τ(n)
+  with the cutoff following the local read speed. A constant r gives τ(n) = r·n.
 * **pv-formant**: the same phase vocoder, plus formant correction inside the STFT
   loop. Envelope estimator, option `pv.envelope`:
   * `'harmonic'` (default): harmonic peaks found from the YIN f0, joined by linear
@@ -96,8 +100,12 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 
   The correction gain is clamped at +40 dB (`maxEnvelopeGainDb`).
 * **lpc**: residual-excited LPC (LP-PSOLA style). Default residual shifter is PSOLA
-  with marks found on the residual and f0 from the original signal;
-  `lpc.residualShifter: 'pv'` uses the phase vocoder instead (constant ratio only).
+  with f0 from the original signal. Its pitch marks are found on the original
+  signal (stable from period to period) and moved onto the residual's excitation
+  pulses by a locally median-smoothed offset. `lpc.marks: 'residual'` finds them
+  on the residual instead (textbook LP-PSOLA); the residual's peaks jitter, which
+  makes large shifts of real voice rough (see the retune benchmark).
+  `lpc.residualShifter: 'pv'` uses the phase vocoder instead.
 
 ## Latency and cost (44.1 kHz, default parameters)
 
@@ -126,7 +134,60 @@ formant-preserving methods while the target f0 ≤ 250 Hz (above that the
 harmonics are too sparse around 700 Hz for any envelope estimator, so F1 is
 reported as a test diagnostic next to the same estimator run on a signal
 synthesised at the target f0). Also: WAV round trips, LPC identity at ratio 1,
-and a 0 → +7 st pitch curve through psola and lpc.
+a 0 → +7 st pitch curve through every method, a constant curve matching the
+constant shift, and the real-voice retune below (every method within 10 cents
+median and 20 % gross pitch error of the melody).
+
+## Real-voice retune benchmark
+
+`test/fixtures/teto-apple/` holds the same performance twice, time-aligned:
+`flat-c4.wav` (Kasane Teto singing the lyric on C4) and `sung.wav` (sung to the
+melody), 7.5 s, 44.1 kHz, plus `melody.mid` and its baked, aligned note list
+`melody.json` (`scripts/bake-midi.ts melody.mid melody.json --align sung.wav`).
+
+`bench/retune.ts` pitches the flat take back onto the melody with every method at
+its defaults, through the same code path, and scores the result:
+
+* **native**: one `pitchShift` call with a per-sample semitone curve that moves
+  the flat take's measured f0 onto the target. Targets: `midi` (the notes) and
+  `sung` (the sung take's f0, with its glides and vibrato).
+* **segments** (control): one constant shift per note, 100 ms of context on each
+  side, 20 ms cross-fades at the note starts; `midi` target only.
+
+Scores: median |cents| and gross pitch error (> 50 cents) against the target;
+voicing mismatch, cepstral-envelope distance and log-spectral distance against
+the sung take; ms per second of audio. Latest run:
+
+| shifter | mode | target | cents | GPE % | V/UV vs sung % | env LSD dB | LSD dB |
+|---|---|---|---|---|---|---|---|
+| flat (unshifted) | - | midi | 203.8 | 95.7 | 5.3 | 4.43 | 12.14 |
+| psola | native | midi | 3.4 | 4.1 | 15.4 | 5.73 | 10.21 |
+| wsola | native | midi | 7.7 | 15.9 | 9.2 | 7.90 | 12.48 |
+| pv | native | midi | 5.9 | 8.8 | 8.3 | 7.93 | 12.65 |
+| pv-formant | native | midi | 6.2 | 11.9 | 8.0 | 6.86 | 11.64 |
+| lpc | native | midi | 4.4 | 6.2 | 20.5 | 6.37 | 10.48 |
+| lpc-residual-marks | native | midi | 4.6 | 10.8 | 30.2 | 6.70 | 10.69 |
+| psola | native | sung | 6.5 | 7.5 | 16.2 | 5.69 | 9.72 |
+| wsola | native | sung | 6.2 | 8.2 | 10.7 | 7.68 | 11.55 |
+| pv | native | sung | 4.9 | 4.5 | 9.5 | 7.51 | 11.48 |
+| pv-formant | native | sung | 4.9 | 5.1 | 9.3 | 6.25 | 10.27 |
+| lpc | native | sung | 6.9 | 7.4 | 21.4 | 6.31 | 9.99 |
+| lpc-residual-marks | native | sung | 6.6 | 10.7 | 31.0 | 6.60 | 10.13 |
+| psola | segments | midi | 14.3 | 21.7 | 12.6 | 5.75 | 10.10 |
+| wsola | segments | midi | 14.0 | 23.2 | 8.2 | 7.66 | 12.15 |
+| pv | segments | midi | 13.8 | 22.3 | 7.7 | 7.61 | 12.31 |
+| pv-formant | segments | midi | 14.2 | 22.9 | 7.6 | 6.60 | 11.28 |
+| lpc | segments | midi | 15.2 | 22.1 | 17.6 | 6.26 | 10.31 |
+| lpc-residual-marks | segments | midi | 13.0 | 21.4 | 31.4 | 6.67 | 10.58 |
+
+The formant-preserving methods (psola, lpc, pv-formant) stay closest to the sung
+take's envelope; wsola and pv move the formants, as expected. psola and lpc lose
+voicing more often than the frame-based methods. Segment mode can't follow pitch
+drift inside a note, so every method lands around 14 cents there.
+
+```sh
+npm run bench:retune -- --out <dir>   # also writes every retuned take as WAV
+```
 
 ## Benchmark
 
@@ -167,7 +228,7 @@ placeholders `{in}`, `{out}`, `{st}`, `{ratio}`, `{sr}`:
   limits how much weak high harmonics can be lifted on large downward shifts.
 * LPC uses order sr/1000 + 4 and pre-emphasis 0.97, a reasonable but untuned
   choice; strongly nasal or high-pitched voices are modelled less well.
-* Tested on synthetic vowels plus noise only; no listening tests or real-speech benchmarks yet.
+* Tested on synthetic vowels and one real (synthesised-singer) voice; no listening tests yet.
 
 ## References
 

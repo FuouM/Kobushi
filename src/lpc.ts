@@ -19,8 +19,8 @@
  *      `subBlock` samples — interpolated PARCOR sets stay stable — and turned
  *      into direct-form A(z) by the step-up recursion.
  *   4. Inverse filter: e[n] = A(z)·x[n] (the residual, ≈ flat spectrum).
- *   5. Pitch-shift the residual (TD-PSOLA by default, f0 from the original
- *      signal; or the phase vocoder).
+ *   5. Pitch-shift the residual (TD-PSOLA by default, with f0 and pitch marks
+ *      from the original signal — see `marks`; or the phase vocoder).
  *   6. Re-filter with the same time-varying 1/A(z), then de-emphasise.
  * With ratio = 1 steps 4 and 6 reconstruct the input exactly.
  *
@@ -28,9 +28,9 @@
  */
 
 import { hann } from './fft.ts';
-import { psolaShift, type PsolaOptions } from './psola.ts';
+import { psolaShift, findPitchMarks, type PsolaOptions, type PitchMarks } from './psola.ts';
 import { pvShift, type PhaseVocoderOptions } from './phaseVocoder.ts';
-import { yin, smoothF0, type YinOptions } from './yin.ts';
+import { yin, smoothF0, f0PerSample, type YinOptions } from './yin.ts';
 
 export interface LpcOptions {
   /** Predictor order. Default round(sampleRate/1000) + 4. */
@@ -45,6 +45,15 @@ export interface LpcOptions {
   subBlock?: number;
   /** How to shift the residual. Default 'psola'. */
   residualShifter?: 'psola' | 'pv';
+  /**
+   * Where the PSOLA residual shifter places its pitch marks.
+   * 'signal' (default): the mark sequence is found on the input waveform,
+   *   whose peaks are stable from period to period, then moved onto the
+   *   residual's excitation pulses by a locally median-smoothed offset.
+   * 'residual': found on the LPC residual itself, as in textbook LP-PSOLA; the
+   *   residual's peaks jitter, which makes large shifts of real voice rough.
+   */
+  marks?: 'signal' | 'residual';
   psola?: PsolaOptions;
   pv?: PhaseVocoderOptions;
   yin?: YinOptions;
@@ -115,6 +124,44 @@ export function lpcFrame(frame: Float64Array, order: number): LevinsonResult {
 }
 
 /**
+ * Move voiced marks onto the residual's excitation pulses without their
+ * period-to-period jitter: per mark, the lag (within ±T/2) of the strongest
+ * |residual| sample; each mark then moves by the median lag of its 9 neighbours.
+ */
+function alignMarksToResidual(marks: PitchMarks, e: Float32Array): void {
+  const P = marks.positions;
+  const M = P.length;
+  const lag = new Float32Array(M);
+  for (let i = 0; i < M; i++) {
+    if (!marks.voiced[i]) continue;
+    const h = Math.floor(marks.period[i] / 2);
+    let best = 0;
+    let bestV = -1;
+    for (let d = -h; d < h; d++) {
+      const j = P[i] + d;
+      if (j < 0 || j >= e.length) continue;
+      const v = Math.abs(e[j]);
+      if (v > bestV) {
+        bestV = v;
+        best = d;
+      }
+    }
+    lag[i] = best;
+  }
+  const out = new Int32Array(P);
+  const win: number[] = [];
+  for (let i = 0; i < M; i++) {
+    if (!marks.voiced[i]) continue;
+    win.length = 0;
+    for (let j = Math.max(0, i - 4); j <= Math.min(M - 1, i + 4); j++) if (marks.voiced[j]) win.push(lag[j]);
+    win.sort((a, b) => a - b);
+    out[i] = P[i] + win[win.length >> 1];
+  }
+  for (let i = 1; i < M; i++) if (out[i] <= out[i - 1]) out[i] = out[i - 1] + 1;
+  P.set(out);
+}
+
+/**
  * LPC-based formant-preserving pitch shift. `ratio` may be per-sample when
  * the residual shifter is PSOLA. Output length = input length.
  */
@@ -182,11 +229,17 @@ export function lpcShift(
   // 5. Shift the residual. f0 comes from the original signal (more reliable).
   let eShift: Float32Array;
   if ((opts.residualShifter ?? 'psola') === 'pv') {
-    if (typeof ratio !== 'number') throw new Error('lpc with pv residual shifter needs a constant ratio');
     eShift = pvShift(e, sampleRate, ratio, opts.pv);
   } else {
     const track = opts.psola?.f0Track ?? smoothF0(yin(x, sampleRate, opts.yin));
-    eShift = psolaShift(e, sampleRate, ratio, { ...opts.psola, f0Track: track });
+    // marks: 'residual' leaves `marks` undefined, so psolaShift places them on e.
+    const hopU = Math.max(8, Math.round((opts.psola?.unvoicedHop ?? 0.005) * sampleRate));
+    let marks = opts.psola?.marks;
+    if (!marks && (opts.marks ?? 'signal') === 'signal') {
+      marks = findPitchMarks(x, sampleRate, f0PerSample(track, L), hopU);
+      alignMarksToResidual(marks, e);
+    }
+    eShift = psolaShift(e, sampleRate, ratio, { ...opts.psola, f0Track: track, marks });
   }
 
   // 6. Synthesis filter 1/A(z), then de-emphasis 1/(1 − a z⁻¹).

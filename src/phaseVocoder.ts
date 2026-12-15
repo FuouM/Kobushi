@@ -33,12 +33,18 @@
  * Magnitudes are also scaled by √ratio so the output RMS matches the input
  * (the harmonic count under a fixed envelope changes by 1/ratio).
  *
+ * Time-varying ratio r(n): analysis frames follow the time map
+ * tau(n) = Σ_{m<n} r(m) (resample.ts `timeMap`) — synthesis frame k at k·Hs
+ * analyses input time tau⁻¹(k·Hs) — so the analysis hop varies; the phase
+ * advance already uses each frame's actual analysis hop. The stretched signal
+ * is read back at tau(n), and the formant correction uses r at each frame.
+ *
  * Latency: one analysis frame (N = 2048 at 44.1 kHz ≈ 46 ms) plus one hop;
  * streamable frame by frame, but this implementation is offline.
  */
 
 import { getFFT, hann, nextPowerOfTwo, princArg } from './fft.ts';
-import { resampleByStep, type SincOptions } from './resample.ts';
+import { resampleByStep, resampleAt, timeMap, invertTimeMap, type SincOptions } from './resample.ts';
 import { yin, smoothF0, type YinOptions } from './yin.ts';
 
 export interface PhaseVocoderOptions {
@@ -166,7 +172,16 @@ export function harmonicEnvelope(
   }
 }
 
-/** Phase-vocoder time stretch (output length round(L·alpha)), with optional per-frame magnitude hook. */
+function frameSizes(sampleRate: number, opts: PhaseVocoderOptions): { N: number; Hs: number } {
+  const N = opts.fftSize ?? nextPowerOfTwo(Math.round(0.046 * sampleRate));
+  return { N, Hs: Math.max(1, Math.round(N / (opts.overlap ?? 4))) };
+}
+
+/**
+ * Phase-vocoder time stretch (output length round(L·alpha)). `formantRatio`
+ * ≠ 1 with `preserveFormants` applies the envelope correction for a later
+ * resampling by that ratio.
+ */
 export function pvStretch(
   x: Float32Array,
   sampleRate: number,
@@ -174,17 +189,31 @@ export function pvStretch(
   opts: PhaseVocoderOptions = {},
   formantRatio = 1,
 ): Float32Array {
-  const N = opts.fftSize ?? nextPowerOfTwo(Math.round(0.046 * sampleRate));
-  const overlap = opts.overlap ?? 4;
-  const Hs = Math.max(1, Math.round(N / overlap));
+  const { Hs } = frameSizes(sampleRate, opts);
+  return pvStretchMapped(x, sampleRate, Math.round(x.length * alpha), (k) => Math.round((k * Hs) / alpha), () => formantRatio, opts);
+}
+
+/**
+ * Phase vocoder with an arbitrary time map: frame k, centred at output time
+ * k·Hs, analyses the frame centred at input time `posAt(k)`. `ratioAt(t)` is
+ * the formant ratio at input time t.
+ */
+function pvStretchMapped(
+  x: Float32Array,
+  sampleRate: number,
+  Lo: number,
+  posAt: (k: number) => number,
+  ratioAt: (t: number) => number,
+  opts: PhaseVocoderOptions,
+): Float32Array {
+  const { N, Hs } = frameSizes(sampleRate, opts);
   const half = N >> 1;
   const L = x.length;
-  const Lo = Math.round(L * alpha);
   const pad = half;
   const fft = getFFT(N);
   const win = hann(N, true);
   const locking = !opts.noPhaseLocking;
-  const formant = opts.preserveFormants === true && formantRatio !== 1;
+  const formant = opts.preserveFormants === true;
   const envMethod = opts.envelope ?? 'harmonic';
   const envIters = opts.envelopeIterations ?? 8;
   const track = formant ? smoothF0(yin(x, sampleRate, opts.yin)) : null;
@@ -235,14 +264,10 @@ export function pvStretch(
     target: new Float64Array(half + 1),
   };
   const maxLogGain = ((opts.maxEnvelopeGainDb ?? 40) / 20) * Math.LN10;
-  // Keeping the envelope fixed while the harmonic spacing changes by r changes
-  // the number of harmonics under it by 1/r, i.e. the power by 1/r; √r restores
-  // the input loudness (RMS).
-  const loudnessComp = Math.sqrt(formantRatio);
 
   let prevPos = 0;
   for (let k = 0; k < K; k++) {
-    const pos = Math.round((k * Hs) / alpha);
+    const pos = posAt(k);
     for (let n = 0; n < N; n++) {
       re[n] = readX(pos + n) * win[n];
       im[n] = 0;
@@ -309,7 +334,12 @@ export function pvStretch(
     }
 
     // Optional formant correction: multiply by E(r·f)/E(f).
-    if (formant) {
+    const formantRatio = formant ? ratioAt(pos) : 1;
+    if (formantRatio !== 1) {
+      // Keeping the envelope fixed while the harmonic spacing changes by r
+      // changes the number of harmonics under it by 1/r, i.e. the power by
+      // 1/r; √r restores the input loudness (RMS).
+      const loudnessComp = Math.sqrt(formantRatio);
       for (let b = 0; b <= half; b++) logMag[b] = Math.log(mag[b] + 1e-9);
       estimateEnvelope(logMag, pos, env, envWork);
       for (let b = 0; b <= half; b++) {
@@ -359,16 +389,31 @@ export function pvStretch(
 }
 
 /**
- * Phase-vocoder pitch shift by `ratio` (2 = +12 st). Output length = input
- * length. With `preserveFormants`, the spectral envelope is kept.
+ * Phase-vocoder pitch shift by `ratio` (2 = +12 st), either constant or one
+ * value per input sample. Output length = input length. With
+ * `preserveFormants`, the spectral envelope is kept.
  */
 export function pvShift(
   x: Float32Array,
   sampleRate: number,
-  ratio: number,
+  ratio: number | Float32Array,
   opts: PhaseVocoderOptions = {},
 ): Float32Array {
-  if (ratio === 1) return new Float32Array(x);
-  const stretched = pvStretch(x, sampleRate, ratio, opts, ratio);
-  return resampleByStep(stretched, ratio, x.length, opts.resample);
+  if (typeof ratio === 'number') {
+    if (ratio === 1) return new Float32Array(x);
+    const stretched = pvStretch(x, sampleRate, ratio, opts, ratio);
+    return resampleByStep(stretched, ratio, x.length, opts.resample);
+  }
+  const L = x.length;
+  const tau = timeMap(ratio);
+  const { Hs } = frameSizes(sampleRate, opts);
+  const stretched = pvStretchMapped(
+    x,
+    sampleRate,
+    Math.ceil(tau[L]),
+    (k) => Math.round(invertTimeMap(tau, k * Hs)),
+    (t) => ratio[Math.max(0, Math.min(L - 1, Math.round(t)))],
+    opts,
+  );
+  return resampleAt(stretched, tau, L, opts.resample);
 }
