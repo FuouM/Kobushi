@@ -407,11 +407,12 @@ export function createPitchView(opts: {
     update(patch) {
       Object.assign(data, patch);
       if (patch.melody) data.melody = { ...patch.melody, notes: patch.melody.notes.map((n) => ({ ...n })) };
-      hint.textContent = data.melody
-        ? 'Drag a note up or down to change the melody. Click to seek.'
-        : data.shift !== null
-          ? 'Drag up or down in the pitch lane to change the shift. Click to seek.'
-          : 'Click to seek.';
+      hint.textContent =
+        (data.melody
+          ? 'Drag a note up or down to change the melody. '
+          : data.shift !== null
+            ? 'Drag up or down in the pitch lane to change the shift. '
+            : '') + 'Click to seek, Space to play or pause.';
       if (!drag) computeRange();
       if (canvas.height / (window.devicePixelRatio || 1) !== height()) resize();
       else draw();

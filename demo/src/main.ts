@@ -240,6 +240,21 @@ for (const a of players) {
   });
   a.addEventListener('pause', () => view.setPlayhead(a.currentTime));
 }
+// Space plays / pauses (the last used player, else the output, else the source),
+// except while typing in a field or when a player has focus (it handles Space itself).
+document.addEventListener('keydown', (ev) => {
+  if (ev.code !== 'Space' || ev.repeat || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const t = ev.target;
+  if (t instanceof HTMLAudioElement || t instanceof HTMLSelectElement || t instanceof HTMLTextAreaElement) return;
+  if (t instanceof HTMLInputElement && !['checkbox', 'radio', 'range', 'button'].includes(t.type)) return;
+  if (t instanceof HTMLElement && t.isContentEditable) return;
+  const a = playingAudio ?? (procAudio.src ? procAudio : origAudio);
+  if (!a.src) return;
+  ev.preventDefault();
+  if (a.paused) void a.play();
+  else a.pause();
+});
+
 function tick(): void {
   if (!playingAudio || playingAudio.paused) return;
   view.setPlayhead(playingAudio.currentTime);
