@@ -1,7 +1,7 @@
 {
   "name": "kobushi",
   "version": "0.1.0",
-  "description": "Dependency-free TypeScript voice pitch shifting: TD-PSOLA, WSOLA, phase vocoder (with formant preservation), LPC; YIN pitch tracking; WAV I/O.",
+  "description": "Dependency-free TypeScript voice pitch shifting: TD-PSOLA, WSOLA, phase vocoder (locked or PGHI, with formant preservation), LPC, harmonic + noise model, Signalsmith Stretch and WORLD ports; YIN, SwiftF0, autocorrelation, SHS and Harvest pitch tracking; WAV I/O.",
   "license": "MIT",
   "author": "FuouM",
   "repository": {
@@ -16,6 +16,11 @@
     "phase-vocoder",
     "lpc",
     "yin",
+    "world-vocoder",
+    "harvest",
+    "swiftf0",
+    "pghi",
+    "pitch-detection",
     "formant",
     "audio",
     "dsp",
@@ -35,7 +40,8 @@
   },
   "files": [
     "dist",
-    "src"
+    "src",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
