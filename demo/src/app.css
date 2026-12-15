@@ -111,8 +111,29 @@
     grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
     gap: var(--sw-space-3, 8px) var(--sw-space-4, 12px);
   }
-  .kb-player[hidden] {
-    display: none;
+  .kb-player {
+    padding: var(--sw-space-2, 6px) var(--sw-space-3, 8px);
+    border: 1px solid transparent;
+    border-radius: var(--sw-radius-2, 4px);
+    cursor: pointer;
+  }
+  .kb-player-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+  }
+  .kb-player-state::before {
+    content: "key ";
+  }
+  .kb-player-active {
+    border-color: var(--sw-selected-border);
+    box-shadow: inset 3px 0 0 var(--sys-accent);
+  }
+  .kb-player-active .ds-label {
+    color: var(--sys-accent);
+  }
+  .kb-player-playing .kb-player-state::before {
+    content: "▶ playing · key ";
   }
   .kb-audio {
     display: block;

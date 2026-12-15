@@ -220,44 +220,84 @@ const origAudio = h('audio', { controls: true, className: 'kb-audio' });
 const procAudio = h('audio', { controls: true, className: 'kb-audio' });
 const refAudio = h('audio', { controls: true, className: 'kb-audio', src: sungTakeUrl });
 const players = [origAudio, procAudio, refAudio];
-const player = (label: string, audio: HTMLAudioElement) => h('div', { className: 'kb-player' }, h('div', { className: 'ds-label' }, label), audio);
-const refPlayer = player('Sung take (reference)', refAudio);
+const playerCards = new Map<HTMLAudioElement, HTMLDivElement>();
+const player = (label: string, key: string, audio: HTMLAudioElement) => {
+  const card = h(
+    'div',
+    { className: 'kb-player', title: `Click or press ${key} to make this the player Space controls` },
+    h('div', { className: 'kb-player-head' }, h('span', { className: 'ds-label' }, label), h('span', { className: 'kb-player-state ds-muted' }, key)),
+    audio,
+  );
+  card.addEventListener('pointerdown', () => setActive(audio));
+  playerCards.set(audio, card);
+  return card;
+};
+const sourceCard = player('Source', '1', origAudio);
+const outputCard = player('Output', '2', procAudio);
+const refPlayer = player('Sung take (reference)', '3', refAudio);
 const download = h('a', { className: 'win-button', hidden: true }, v.iconText('download', 'Download WAV'));
 
 const viewBox = v.groupBox({ title: 'Pitch', icon: 'graph-up', actions: [download] });
 viewBox.body.append(
   view.root,
-  h('div', { className: 'kb-players' }, player('Source', origAudio), player('Output', procAudio), refPlayer),
+  h('div', { className: 'kb-players' }, sourceCard, outputCard, refPlayer),
 );
 
-// Playhead follows whichever player is running.
-let playingAudio: HTMLAudioElement | null = null;
+// The active player is the one Space controls and the playhead follows; it is
+// highlighted. It changes when a player starts, is clicked, or with keys 1–3.
+let activeAudio: HTMLAudioElement = procAudio;
+function setActive(a: HTMLAudioElement): void {
+  if (a !== activeAudio) {
+    activeAudio.pause();
+    activeAudio = a;
+    view.setPlayhead(a.currentTime);
+  }
+  for (const [audio, card] of playerCards) {
+    card.classList.toggle('kb-player-active', audio === a);
+    card.classList.toggle('kb-player-playing', audio === a && !audio.paused);
+  }
+}
 for (const a of players) {
   a.addEventListener('play', () => {
     for (const b of players) if (b !== a) b.pause();
-    playingAudio = a;
+    setActive(a);
     requestAnimationFrame(tick);
   });
-  a.addEventListener('pause', () => view.setPlayhead(a.currentTime));
+  a.addEventListener('pause', () => {
+    view.setPlayhead(a.currentTime);
+    setActive(activeAudio);
+  });
 }
-// Space plays / pauses (the last used player, else the output, else the source),
-// except while typing in a field or when a player has focus (it handles Space itself).
+setActive(procAudio);
+
+// Space plays / pauses the active player; 1–3 pick it. Ignored while typing in
+// a field or when a player has focus (it handles Space itself).
 document.addEventListener('keydown', (ev) => {
-  if (ev.code !== 'Space' || ev.repeat || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if (ev.repeat || ev.ctrlKey || ev.metaKey || ev.altKey) return;
   const t = ev.target;
   if (t instanceof HTMLAudioElement || t instanceof HTMLSelectElement || t instanceof HTMLTextAreaElement) return;
   if (t instanceof HTMLInputElement && !['checkbox', 'radio', 'range', 'button'].includes(t.type)) return;
   if (t instanceof HTMLElement && t.isContentEditable) return;
-  const a = playingAudio ?? (procAudio.src ? procAudio : origAudio);
-  if (!a.src) return;
+  const pick = ['Digit1', 'Digit2', 'Digit3'].indexOf(ev.code);
+  if (pick >= 0 && !playerCards.get(players[pick])!.hidden) {
+    const wasPlaying = !activeAudio.paused;
+    const at = activeAudio.currentTime;
+    setActive(players[pick]);
+    if (wasPlaying && activeAudio.src) {
+      activeAudio.currentTime = at;
+      void activeAudio.play();
+    }
+    return;
+  }
+  if (ev.code !== 'Space' || !activeAudio.src) return;
   ev.preventDefault();
-  if (a.paused) void a.play();
-  else a.pause();
+  if (activeAudio.paused) void activeAudio.play();
+  else activeAudio.pause();
 });
 
 function tick(): void {
-  if (!playingAudio || playingAudio.paused) return;
-  view.setPlayhead(playingAudio.currentTime);
+  if (activeAudio.paused) return;
+  view.setPlayhead(activeAudio.currentTime);
   requestAnimationFrame(tick);
 }
 
@@ -274,8 +314,8 @@ const main = h(
   'main',
   { className: 'kb-main' },
   header,
-  h('div', { className: 'kb-controls' }, sourceBox.root, shiftBox.root),
   viewBox.root,
+  h('div', { className: 'kb-controls' }, sourceBox.root, shiftBox.root),
   footer,
 );
 document.getElementById('app')!.append(main);
@@ -335,6 +375,7 @@ async function setSource(samples: Float32Array, sampleRate: number, name: string
   procAudio.removeAttribute('src');
   download.hidden = true;
   refPlayer.hidden = !melody;
+  if (refPlayer.hidden && activeAudio === refAudio) setActive(procAudio);
   play(origAudio, encodeWav(samples, sampleRate, 'pcm16'));
   const info = `${name}: ${(samples.length / sampleRate).toFixed(2)} s @ ${sampleRate} Hz`;
   srcInfo.textContent = `${info}, median f0 …`;
