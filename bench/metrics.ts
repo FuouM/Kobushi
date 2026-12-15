@@ -1,0 +1,190 @@
+/**
+ * bench/metrics.ts — objective metrics for pitch shifting, dependency-free.
+ *
+ * f0 accuracy (median cents, gross pitch error, V/UV error) follows the usual
+ * pitch-tracking measures (e.g. as reported by Ellinas et al. 2025 and Liu &
+ * Akama 2026). The round-trip test (shift up, shift back, compare with the
+ * original) is the self-supervised set-up Liu & Akama 2026 use to build
+ * training pairs; here it gives a reference-free quality score.
+ */
+
+import { yin, smoothF0, type F0Track } from '../src/yin.ts';
+import { rfft, hann } from '../src/fft.ts';
+
+const LOG10 = Math.log(10);
+
+export function f0Track(x: Float32Array, sampleRate: number): F0Track {
+  return smoothF0(yin(x, sampleRate, { fmin: 40, fmax: 1000 }));
+}
+
+/** Resample a per-sample reference f0 (0 = unvoiced) onto a YIN frame grid. */
+export function referenceToTrack(ref: Float32Array, like: F0Track): F0Track {
+  const n = like.f0.length;
+  const f0 = new Float32Array(n);
+  const voiced = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const s = Math.min(ref.length - 1, i * like.hop);
+    f0[i] = ref[s];
+    voiced[i] = ref[s] > 0 ? 1 : 0;
+  }
+  return { f0, voiced, aperiodicity: new Float32Array(n), hop: like.hop, sampleRate: like.sampleRate };
+}
+
+export interface F0Scores {
+  medianAbsCents: number;
+  grossPitchErrorPct: number;
+  vuvErrorPct: number;
+}
+
+/** Compare the output f0 with the expected one (input f0 × ratio). */
+export function f0Scores(expectedIn: F0Track, out: F0Track, ratio: number): F0Scores {
+  const n = Math.min(expectedIn.f0.length, out.f0.length);
+  const cents: number[] = [];
+  let vuvErr = 0;
+  let gross = 0;
+  for (let i = 0; i < n; i++) {
+    const a = expectedIn.voiced[i] === 1;
+    const b = out.voiced[i] === 1;
+    if (a !== b) vuvErr++;
+    if (a && b && expectedIn.f0[i] > 0 && out.f0[i] > 0) {
+      const c = 1200 * Math.log2(out.f0[i] / (expectedIn.f0[i] * ratio));
+      cents.push(Math.abs(c));
+      if (Math.abs(c) > 50) gross++;
+    }
+  }
+  cents.sort((x, y) => x - y);
+  const median = cents.length ? cents[Math.floor(cents.length / 2)] : NaN;
+  return {
+    medianAbsCents: median,
+    grossPitchErrorPct: cents.length ? (100 * gross) / cents.length : NaN,
+    vuvErrorPct: n ? (100 * vuvErr) / n : NaN,
+  };
+}
+
+interface Frames {
+  /** Power spectra in dB, one Float64Array of size/2+1 per frame. */
+  db: Float64Array[];
+  energy: number[];
+}
+
+function powerFrames(x: Float32Array, size: number, hop: number): Frames {
+  const w = hann(size);
+  const db: Float64Array[] = [];
+  const energy: number[] = [];
+  const frame = new Float64Array(size);
+  for (let start = 0; start + size <= x.length; start += hop) {
+    let e = 0;
+    for (let i = 0; i < size; i++) {
+      frame[i] = x[start + i] * w[i];
+      e += frame[i] * frame[i];
+    }
+    const { re, im } = rfft(frame, size);
+    const half = size / 2 + 1;
+    const d = new Float64Array(half);
+    for (let k = 0; k < half; k++) d[k] = (10 * Math.log(re[k] * re[k] + im[k] * im[k] + 1e-12)) / LOG10;
+    db.push(d);
+    energy.push(e);
+  }
+  return { db, energy };
+}
+
+/** Frames quieter than −50 dB relative to the loudest frame are skipped. */
+function activeFrames(energy: number[]): boolean[] {
+  const max = Math.max(...energy, 1e-20);
+  return energy.map((e) => e > max * 1e-5);
+}
+
+/** Mean per-frame RMS difference of dB spectra up to `maxHz`. */
+function lsdFromDb(a: Frames, b: Frames, sampleRate: number, size: number, maxHz: number): number {
+  const n = Math.min(a.db.length, b.db.length);
+  const active = activeFrames(a.energy);
+  const kMax = Math.min(size / 2, Math.floor((maxHz * size) / sampleRate));
+  let sum = 0;
+  let count = 0;
+  for (let f = 0; f < n; f++) {
+    if (!active[f]) continue;
+    let s = 0;
+    for (let k = 1; k <= kMax; k++) {
+      const d = a.db[f][k] - b.db[f][k];
+      s += d * d;
+    }
+    sum += Math.sqrt(s / kMax);
+    count++;
+  }
+  return count ? sum / count : NaN;
+}
+
+/** Log-spectral distance (dB), 2048-point frames, up to `maxHz`. */
+export function logSpectralDistance(ref: Float32Array, est: Float32Array, sampleRate: number, maxHz = 8000): number {
+  const size = 2048;
+  return lsdFromDb(powerFrames(ref, size, 512), powerFrames(est, size, 512), sampleRate, size, maxHz);
+}
+
+/** Replace each frame's dB spectrum by its cepstrally smoothed envelope. */
+function liftered(fr: Frames, size: number, sampleRate: number, lifterSeconds: number): Frames {
+  const n0 = Math.max(4, Math.floor(lifterSeconds * sampleRate));
+  const half = size / 2 + 1;
+  const db = fr.db.map((d) => {
+    // real cepstrum of the dB spectrum (even, so a real FFT of the mirrored log spectrum)
+    const full = new Float64Array(size);
+    for (let k = 0; k < half; k++) full[k] = d[k];
+    for (let k = 1; k < size / 2; k++) full[size - k] = d[k];
+    const c = rfft(full, size);
+    for (let q = n0; q <= size - n0; q++) {
+      c.re[q] = 0;
+      c.im[q] = 0;
+    }
+    const back = rfft(c.re, size); // forward FFT of an even real sequence = size × inverse
+    const out = new Float64Array(half);
+    for (let k = 0; k < half; k++) out[k] = back.re[k] / size;
+    return out;
+  });
+  return { db, energy: fr.energy };
+}
+
+/**
+ * Envelope distance: LSD between cepstrally smoothed spectra (1.5 ms lifter,
+ * i.e. detail finer than ~670 Hz is removed), 0–5 kHz. Measures how far the
+ * formant envelope moved; the pitch itself is smoothed away.
+ */
+export function envelopeDistance(ref: Float32Array, est: Float32Array, sampleRate: number): number {
+  const size = 2048;
+  const a = liftered(powerFrames(ref, size, 512), size, sampleRate, 0.0015);
+  const b = liftered(powerFrames(est, size, 512), size, sampleRate, 0.0015);
+  return lsdFromDb(a, b, sampleRate, size, 5000);
+}
+
+/** Scale-invariant SDR (Le Roux et al. 2019), dB. */
+export function siSdr(ref: Float32Array, est: Float32Array): number {
+  const n = Math.min(ref.length, est.length);
+  let dot = 0;
+  let rr = 0;
+  for (let i = 0; i < n; i++) {
+    dot += ref[i] * est[i];
+    rr += ref[i] * ref[i];
+  }
+  const a = rr > 0 ? dot / rr : 0;
+  let s = 0;
+  let e = 0;
+  for (let i = 0; i < n; i++) {
+    const t = a * ref[i];
+    const d = est[i] - t;
+    s += t * t;
+    e += d * d;
+  }
+  return (10 * Math.log(s / (e + 1e-20) + 1e-20)) / LOG10;
+}
+
+export function peakAbs(x: Float32Array): number {
+  let p = 0;
+  for (let i = 0; i < x.length; i++) p = Math.max(p, Math.abs(x[i]));
+  return p;
+}
+
+/** Pad with zeros or truncate so later metrics can still run on a wrong-length output. */
+export function fitLength(x: Float32Array, n: number): Float32Array {
+  if (x.length === n) return x;
+  const y = new Float32Array(n);
+  y.set(x.subarray(0, Math.min(n, x.length)));
+  return y;
+}

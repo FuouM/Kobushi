@@ -1,0 +1,53 @@
+/**
+ * bench/types.ts — the contract every pitch shifter in the benchmark meets.
+ *
+ * A shifter takes mono float audio and a constant shift in semitones and must
+ * return audio of exactly the same length (length preservation is scored as a
+ * metric, not assumed). Neural or external tools are wrapped the same way, so
+ * DSP and model-based shifters run side by side on the same clips.
+ */
+
+export interface PitchShifter {
+  /** Short id used in tables, e.g. 'psola' or 'rubberband-r3'. */
+  id: string;
+  /** Human-readable description. */
+  label: string;
+  /** Licence of the implementation, for the report. */
+  license: string;
+  /** Whether the method claims to keep formants (used only for reporting). */
+  preservesFormants: boolean;
+  shift(input: Float32Array, sampleRate: number, semitones: number): Float32Array | Promise<Float32Array>;
+}
+
+export interface Clip {
+  id: string;
+  signal: Float32Array;
+  sampleRate: number;
+  /** Optional reference f0 per sample (Hz, 0 = unvoiced), e.g. from synthetic data or a laryngograph track. */
+  referenceF0?: Float32Array;
+}
+
+export interface Measurement {
+  clip: string;
+  method: string;
+  semitones: number;
+  /** output.length === input.length (before any padding the harness does). */
+  lengthOk: boolean;
+  lengthDelta: number;
+  /** Median |cents| between output f0 and (input f0 × ratio), frames voiced in both. */
+  f0MedianAbsCents: number;
+  /** Share of voiced frames off by more than 50 cents (gross pitch error), %. */
+  grossPitchErrorPct: number;
+  /** Share of frames whose voicing decision changed, %. */
+  vuvErrorPct: number;
+  /** Cepstral-envelope log-spectral distance input vs output, dB (low = formants kept). */
+  envelopeLsdDb: number;
+  /** Shift by +s then −s and compare with the input: log-spectral distance, dB. */
+  roundTripLsdDb: number;
+  /** Same round trip: scale-invariant SDR, dB (phase-sensitive; low for PV-type methods). */
+  roundTripSiSdrDb: number;
+  /** Processing time per second of audio, ms (single forward shift). */
+  msPerSecond: number;
+  /** Peak absolute sample of the output. */
+  peak: number;
+}

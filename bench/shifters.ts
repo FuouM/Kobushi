@@ -1,0 +1,82 @@
+/**
+ * bench/shifters.ts — adapters that put every pitch shifter behind the same
+ * PitchShifter interface.
+ *
+ * - builtinShifters(): the five pure-TypeScript methods in this library.
+ * - commandShifter(): any external tool that reads and writes WAV files
+ *   (Rubber Band CLI, a Python script running NSF-HiFiGAN, WORLD, etc.).
+ *   Node only. The command template gets {in}, {out}, {st}, {ratio}, {sr}.
+ *
+ * A neural model exported to ONNX can be wrapped the same way in-process with
+ * onnxruntime-node / onnxruntime-web: compute features in TypeScript, scale
+ * the F0 input, run the session, return the waveform. That adapter is left as
+ * an interface only, because it depends on which model and which runtime the
+ * owner picks (see the research doc).
+ */
+
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { PitchShifter } from './types.ts';
+import { pitchShift, decodeWav, encodeWav, toMono, type PitchShiftMethod } from '../src/index.ts';
+
+const BUILTIN: { method: PitchShiftMethod; label: string; formants: boolean }[] = [
+  { method: 'psola', label: 'TD-PSOLA (Moulines & Charpentier 1990)', formants: true },
+  { method: 'wsola', label: 'WSOLA stretch + Kaiser-sinc resample', formants: false },
+  { method: 'pv', label: 'Phase vocoder, identity phase locking + resample', formants: false },
+  { method: 'pv-formant', label: 'Phase vocoder + harmonic envelope correction', formants: true },
+  { method: 'lpc', label: 'LPC residual shifted by PSOLA, re-filtered', formants: true },
+];
+
+export function builtinShifters(): PitchShifter[] {
+  return BUILTIN.map((b) => ({
+    id: b.method,
+    label: b.label,
+    license: 'MIT (Kobushi)',
+    preservesFormants: b.formants,
+    shift: (x: Float32Array, sr: number, st: number) => pitchShift(x, sr, st, { method: b.method }),
+  }));
+}
+
+export interface CommandShifterSpec {
+  id: string;
+  label?: string;
+  license?: string;
+  preservesFormants?: boolean;
+  /** argv template, e.g. ["rubberband", "-3", "-F", "-p", "{st}", "{in}", "{out}"]. */
+  command: string[];
+}
+
+/** Wrap a command-line tool that converts in.wav → out.wav. */
+export function commandShifter(spec: CommandShifterSpec): PitchShifter {
+  return {
+    id: spec.id,
+    label: spec.label ?? spec.command.join(' '),
+    license: spec.license ?? 'see tool',
+    preservesFormants: spec.preservesFormants ?? false,
+    shift(x: Float32Array, sr: number, st: number): Float32Array {
+      const dir = mkdtempSync(join(tmpdir(), 'kobushi-bench-'));
+      try {
+        const inPath = join(dir, 'in.wav');
+        const outPath = join(dir, 'out.wav');
+        writeFileSync(inPath, encodeWav([x], sr, 'float32'));
+        const ratio = Math.pow(2, st / 12);
+        const args = spec.command.map((a) =>
+          a
+            .replaceAll('{in}', inPath)
+            .replaceAll('{out}', outPath)
+            .replaceAll('{st}', String(st))
+            .replaceAll('{ratio}', String(ratio))
+            .replaceAll('{sr}', String(sr)),
+        );
+        execFileSync(args[0], args.slice(1), { stdio: 'ignore' });
+        const wav = decodeWav(readFileSync(outPath));
+        if (wav.sampleRate !== sr) throw new Error(`${spec.id}: tool changed the sample rate to ${wav.sampleRate}`);
+        return toMono(wav.channels);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  };
+}

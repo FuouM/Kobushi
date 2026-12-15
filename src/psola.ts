@@ -1,0 +1,227 @@
+/**
+ * psola.ts — TD-PSOLA (Time-Domain Pitch-Synchronous Overlap-Add) pitch shift.
+ *
+ * Follows: E. Moulines and F. Charpentier, "Pitch-synchronous waveform
+ * processing techniques for text-to-speech synthesis using diphones,"
+ * Speech Communication 9(5–6):453–467, 1990.
+ *
+ * Outline:
+ *   1. f0 track from YIN (yin.ts), smoothed, interpolated to every sample.
+ *   2. Analysis pitch marks: inside voiced regions one mark per period, placed
+ *      on the waveform's dominant-polarity peak (an epoch proxy) near the mark
+ *      predicted from the previous one; in unvoiced regions marks sit on a
+ *      fixed hop.
+ *   3. Each mark owns a grain windowed by an asymmetric Hann window reaching
+ *      to its neighbouring marks (≈ 2 periods long).
+ *   4. Synthesis marks are laid out at spacing T(t)/ratio(t); each takes the
+ *      grain of the nearest analysis mark (grains are repeated when raising
+ *      pitch, skipped when lowering it). Unvoiced grains are copied in place
+ *      afterwards, weighted by (1 − voiced window coverage) so voiced/unvoiced
+ *      boundaries cross-fade instead of doubling pulses.
+ *
+ * Because each grain is roughly one period of the vocal-tract impulse
+ * response, the spectral envelope (formants) is kept while the pulse rate —
+ * the pitch — changes. Quality drops for large downward shifts (grains no
+ * longer overlap, so ringing is truncated) and when marks are inconsistent.
+ *
+ * Latency: needs the f0 of the current frame plus about one period of
+ * look-ahead for grain extraction, so a streaming version can run at roughly
+ * YIN frame length + 2 periods (≈ 40–50 ms at 44.1 kHz with the defaults).
+ */
+
+import { yin, smoothF0, f0PerSample, type F0Track, type YinOptions } from './yin.ts';
+
+export interface PsolaOptions {
+  /** Precomputed f0 track (frame-based). If omitted, YIN runs on the input. */
+  f0Track?: F0Track;
+  /** Options passed to YIN when the track is computed here. */
+  yin?: YinOptions;
+  /** Mark spacing in unvoiced regions, seconds. Default 0.005. */
+  unvoicedHop?: number;
+}
+
+export interface PitchMarks {
+  /** Sample positions, strictly increasing. */
+  positions: Int32Array;
+  /** 1 if the mark lies in a voiced region. */
+  voiced: Uint8Array;
+  /** Local analysis period (samples) at each mark; the unvoiced hop for unvoiced marks. */
+  period: Float32Array;
+}
+
+/**
+ * Place analysis pitch marks. `f0s` is per-sample f0 in Hz with 0 = unvoiced.
+ */
+export function findPitchMarks(
+  x: Float32Array,
+  sampleRate: number,
+  f0s: Float32Array,
+  unvoicedHop: number,
+): PitchMarks {
+  const L = x.length;
+  // Pick the waveform polarity whose peaks are strongest in voiced parts.
+  let maxPos = 0;
+  let maxNeg = 0;
+  for (let i = 0; i < L; i++) {
+    if (f0s[i] <= 0) continue;
+    if (x[i] > maxPos) maxPos = x[i];
+    if (-x[i] > maxNeg) maxNeg = -x[i];
+  }
+  const sign = maxNeg > maxPos ? -1 : 1;
+
+  const pos: number[] = [];
+  const voi: number[] = [];
+  const per: number[] = [];
+  let p = 0;
+  let prevVoicedMark = -1;
+  while (p < L) {
+    const f = f0s[p];
+    if (f > 0) {
+      const T = sampleRate / f;
+      let lo: number;
+      let hi: number;
+      if (prevVoicedMark >= 0) {
+        // Search around the predicted next epoch.
+        lo = Math.round(p - 0.3 * T);
+        hi = Math.round(p + 0.3 * T);
+        lo = Math.max(lo, prevVoicedMark + Math.round(0.5 * T));
+      } else {
+        // First mark of a voiced run: strongest peak within one period.
+        lo = p;
+        hi = Math.round(p + T);
+      }
+      lo = Math.max(0, lo);
+      hi = Math.min(L - 1, hi);
+      let best = lo;
+      let bestV = -Infinity;
+      for (let i = lo; i <= hi; i++) {
+        const v = sign * x[i];
+        if (v > bestV) {
+          bestV = v;
+          best = i;
+        }
+      }
+      if (pos.length > 0 && best <= pos[pos.length - 1]) best = pos[pos.length - 1] + 1;
+      if (best >= L) break;
+      const Tm = f0s[best] > 0 ? sampleRate / f0s[best] : T;
+      pos.push(best);
+      voi.push(1);
+      per.push(Tm);
+      prevVoicedMark = best;
+      p = Math.round(best + Tm);
+    } else {
+      if (pos.length > 0 && p <= pos[pos.length - 1]) p = pos[pos.length - 1] + 1;
+      if (p >= L) break;
+      pos.push(p);
+      voi.push(0);
+      per.push(unvoicedHop);
+      prevVoicedMark = -1;
+      p += unvoicedHop;
+    }
+  }
+  return {
+    positions: Int32Array.from(pos),
+    voiced: Uint8Array.from(voi),
+    period: Float32Array.from(per),
+  };
+}
+
+/**
+ * TD-PSOLA pitch shift. `ratio` is a frequency ratio (2 = +12 semitones),
+ * either constant or one value per input sample. Output length = input length.
+ */
+export function psolaShift(
+  x: Float32Array,
+  sampleRate: number,
+  ratio: number | Float32Array,
+  opts: PsolaOptions = {},
+): Float32Array {
+  const L = x.length;
+  const y = new Float32Array(L);
+  if (L === 0) return y;
+  const hopU = Math.max(8, Math.round((opts.unvoicedHop ?? 0.005) * sampleRate));
+  const track = opts.f0Track ?? smoothF0(yin(x, sampleRate, opts.yin));
+  const f0s = f0PerSample(track, L);
+  const marks = findPitchMarks(x, sampleRate, f0s, hopU);
+  const M = marks.positions.length;
+  if (M === 0) {
+    y.set(x);
+    return y;
+  }
+
+  // Grain extents (left/right half-window lengths) per analysis mark.
+  const left = new Float32Array(M);
+  const right = new Float32Array(M);
+  for (let i = 0; i < M; i++) {
+    const m = marks.positions[i];
+    const T = marks.period[i];
+    const cap = marks.voiced[i] ? 1.5 * T : hopU;
+    const dl = i > 0 ? m - marks.positions[i - 1] : T;
+    const dr = i < M - 1 ? marks.positions[i + 1] - m : T;
+    left[i] = Math.max(2, Math.min(dl, cap));
+    right[i] = Math.max(2, Math.min(dr, cap));
+  }
+
+  const ratioAt = (t: number): number => {
+    if (typeof ratio === 'number') return ratio;
+    const i = Math.min(ratio.length - 1, Math.max(0, Math.round(t)));
+    return ratio[i];
+  };
+
+  // Pass 1: lay out synthesis grains (voiced ones are added immediately).
+  const cov = new Float32Array(L); // window sum of voiced grains
+  const uvSrc: number[] = [];
+  let ts = marks.positions[0];
+  let k = 0; // index of nearest analysis mark
+  while (ts < L) {
+    while (k + 1 < M && Math.abs(marks.positions[k + 1] - ts) <= Math.abs(marks.positions[k] - ts)) k++;
+    const m = marks.positions[k];
+    if (marks.voiced[k]) {
+      const r = Math.max(1e-3, ratioAt(ts));
+      overlapAddGrain(x, y, m, Math.round(ts), left[k], right[k], cov, null);
+      ts += marks.period[k] / r;
+    } else {
+      // Unvoiced: grains are copied in place (no pitch to shift), in pass 2.
+      if (uvSrc.length === 0 || uvSrc[uvSrc.length - 1] !== k) uvSrc.push(k);
+      ts = m + hopU;
+      if (k + 1 < M) ts = Math.max(ts, marks.positions[k + 1]);
+    }
+  }
+  // Pass 2: unvoiced grains fill in only where voiced grains leave room
+  // (weight 1 − coverage), which cross-fades voiced/unvoiced boundaries and
+  // avoids doubling a pulse that the voicing decision missed.
+  for (const i of uvSrc) {
+    const m = marks.positions[i];
+    overlapAddGrain(x, y, m, m, left[i], right[i], null, cov);
+  }
+  return y;
+}
+
+/**
+ * Add x[src-l .. src+r] (asymmetric Hann) into y centred at dst. If `covOut`
+ * is given the window is accumulated into it; if `covIn` is given each sample
+ * is weighted by max(0, 1 − covIn).
+ */
+function overlapAddGrain(
+  x: Float32Array,
+  y: Float32Array,
+  src: number,
+  dst: number,
+  l: number,
+  r: number,
+  covOut: Float32Array | null,
+  covIn: Float32Array | null,
+): void {
+  const L = x.length;
+  const li = Math.floor(l);
+  const ri = Math.floor(r);
+  for (let j = -li; j <= ri; j++) {
+    const s = src + j;
+    const d = dst + j;
+    if (s < 0 || s >= L || d < 0 || d >= L) continue;
+    let w = j < 0 ? 0.5 + 0.5 * Math.cos((Math.PI * j) / l) : 0.5 + 0.5 * Math.cos((Math.PI * j) / r);
+    if (covOut) covOut[d] += w;
+    if (covIn) w *= Math.max(0, 1 - covIn[d]);
+    y[d] += w * x[s];
+  }
+}

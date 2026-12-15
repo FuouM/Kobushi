@@ -1,0 +1,54 @@
+{
+  "name": "kobushi",
+  "version": "0.1.0",
+  "description": "Dependency-free TypeScript voice pitch shifting: TD-PSOLA, WSOLA, phase vocoder (with formant preservation), LPC; YIN pitch tracking; WAV I/O.",
+  "license": "MIT",
+  "author": "FuouM",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FuouM/Kobushi.git"
+  },
+  "homepage": "https://github.com/FuouM/Kobushi#readme",
+  "keywords": [
+    "pitch-shift",
+    "psola",
+    "wsola",
+    "phase-vocoder",
+    "lpc",
+    "yin",
+    "formant",
+    "audio",
+    "dsp",
+    "voice"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "kobushi": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts",
+    "bench": "node --experimental-strip-types --no-warnings bench/run.ts",
+    "check": "npm run typecheck && npm test && npm run build",
+    "demo": "npm --prefix demo run dev",
+    "demo:build": "npm --prefix demo run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^7.0.2"
+  }
+}
