@@ -1,8 +1,11 @@
 # Kobushi
 
 Voice pitch shifting with the classic (non-neural) algorithms, in dependency-free
-TypeScript: TD-PSOLA, WSOLA, phase vocoder, formant-preserving phase vocoder and
-LPC, plus YIN pitch tracking and WAV I/O.
+TypeScript: TD-PSOLA, WSOLA, phase vocoder (identity-locked or PGHI phases, with
+or without formant correction), LPC, harmonic + noise model, and ports of the
+Signalsmith Stretch and WORLD vocoders. Five f0 trackers: YIN, SwiftF0 (neural,
+run by a built-in ONNX interpreter), Praat-style autocorrelation, subharmonic
+summation and Harvest. Plus WAV I/O.
 
 The core uses no Web Audio and no Node APIs: mono `Float32Array` in, mono
 `Float32Array` of the same length out. It runs in Node and in browsers.
@@ -21,19 +24,28 @@ npm install github:FuouM/Kobushi
 ```ts
 import { pitchShift } from 'kobushi';
 
-const out = pitchShift(input, 44100, +5, { method: 'psola' }); // 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc'
+const out = pitchShift(input, 44100, +5, { method: 'psola' });
+// method: 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc' | 'pghi' | 'signalsmith' | 'hnm' | 'world'
+
+const out2 = pitchShift(input, 44100, +5, { method: 'hnm', f0: 'swiftf0' });
+// f0: 'yin' | 'swiftf0' | 'ac' | 'shs' | 'harvest', or a precomputed F0Track
 ```
 
 `semitones` may also be a per-sample `Float32Array` (a pitch curve), for every method.
+`f0` picks the tracker for every method that uses one (all but wsola and pv); by
+default they use YIN, and WORLD uses Harvest.
 
-Also exported: `yin`, `decodeWav` / `encodeWav` / `toMono`, `synthVoice`,
+Also exported: `trackF0` and the trackers (`yin`, `swiftF0`, `acPitch`,
+`shsPitch`, `harvest`), `decodeWav` / `encodeWav` / `toMono`, `synthVoice`,
 `resampleRate`, the per-method functions (`psolaShift`, `wsolaShift`, `pvShift`,
-`lpcShift`) with their option types, and the FFT / LPC building blocks.
+`lpcShift`, `signalsmithShift`, `hnmShift`, `worldShift`) with their option
+types, WORLD's `cheapTrick` / `d4c` / `worldSynthesis`, and the FFT / LPC
+building blocks.
 
 ## CLI
 
 ```sh
-npx kobushi in.wav out.wav <semitones> [psola|wsola|pv|pv-formant|lpc]
+npx kobushi in.wav out.wav <semitones> [psola|wsola|pv|pv-formant|lpc|pghi|signalsmith|hnm|world]
 ```
 
 Multichannel input is mixed to mono; output is 16-bit PCM (normalised to 0.999
@@ -51,6 +63,7 @@ npm run build             # tsc → dist/ (.js, .d.ts, source maps)
 npm run check             # all three
 npm run bench -- --data synthetic
 npm run bench:retune      # real-voice retune benchmark (all methods, fixture below)
+node --experimental-strip-types --no-warnings bench/f0.ts [--vocadito <dir>]   # f0 tracker benchmark
 npm run demo              # Vite dev server for demo/ (run `npm install` in demo/ first)
 ```
 
@@ -60,7 +73,8 @@ npm run demo              # Vite dev server for demo/ (run `npm install` in demo
 src/       the library (src/cli.ts is the CLI)
 test/      node:test suites + shared signals and measurements; fixtures/ holds the real-voice sample
 bench/     benchmark harnesses (synthetic / WAV folders, real-voice retune) and scoring
-scripts/   bake-midi.ts: MIDI melody → note list JSON, aligned to a sung take
+scripts/   bake-midi.ts: MIDI melody → note list JSON, aligned to a sung take;
+           embed-model.ts: ONNX model → base64 module (src/swiftf0-model.ts)
 demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 ```
 
@@ -75,6 +89,14 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 | `resample.ts` | Kaiser-windowed-sinc resampler (tabulated kernel, anti-aliasing when decimating), plus linear | Smith & Gossett 1984; Kaiser 1974 |
 | `phaseVocoder.ts` | STFT phase vocoder time stretch with identity phase locking, then resampling. `preserveFormants`: per-frame envelope E(f), magnitudes × E(r·f)/E(f) before resampling, × √r for equal loudness | Flanagan & Golden 1966; Dolson 1986; Laroche & Dolson 1999; Röbel & Rodet 2005 |
 | `lpc.ts` | LPC source–filter shift: pre-emphasis, autocorrelation + Levinson–Durbin, PARCOR-domain coefficient interpolation, inverse filter → residual, PSOLA (or PV) on the residual, re-filter, de-emphasis. Exact reconstruction at ratio 1 | Atal & Hanauer 1971; Makhoul 1975; Moulines & Laroche 1995 |
+| `pghi.ts` | Phase Gradient Heap Integration for one frame (Algorithm 1 of the paper); used by `phaseVocoder.ts` with `phase: 'pghi'` (method `pghi`) | Průša & Holighaus 2017; Průša, Balazs & Søndergaard 2017 |
+| `signalsmith.ts` | Port of Signalsmith Stretch 1.3.2 (MIT): Kaiser STFT with half-bin spectrum, peak-mapped frequency map, phase prediction from the previous block and from neighbouring bins, formant compensation | Signalsmith Audio |
+| `hnm.ts` | Harmonic + noise model: per-frame harmonic amplitudes/phases below a maximum voiced frequency, noise = residual; resynthesis at the new f0 from the harmonic envelope, cubic phase interpolation | Stylianou 2001; McAulay & Quatieri 1986 |
+| `world/` | Port of WORLD (BSD-3): Harvest f0, CheapTrick envelope, D4C aperiodicity, synthesis; `shift.ts` multiplies f0 by the ratio and resynthesises | Morise 2015, 2016, 2017; Morise et al. 2016 |
+| `f0.ts` | `trackF0(x, sr, method)`: one entry point for all trackers | — |
+| `swiftf0.ts`, `onnx-*.ts`, `swiftf0-model.ts` | SwiftF0 (MIT model, embedded): 16 kHz resampling, windowed inference, reference post-processing; a minimal ONNX protobuf reader and interpreter that runs it (matches onnxruntime within 0.02 cents) | Nieradzik 2025 |
+| `ac-pitch.ts`, `f0-path.ts` | Autocorrelation pitch: window-corrected normalised autocorrelation, candidate strengths, Viterbi path with octave-jump and voicing costs (Praat's "To Pitch (ac)" design; default ceiling 600 Hz as in Praat) | Boersma 1993 |
+| `shs.ts` | Subharmonic summation on a 48-points-per-octave log spectrum (15 subharmonics, h = 0.84), candidates weighted by a time-domain periodicity check (not in Hermes; SHS alone calls noise voiced), Viterbi path | Hermes 1988 |
 | `synth.ts` | Voice-like test signal: Rosenberg glottal pulses (differentiated), 3 cascade formant resonators, optional vibrato and an unvoiced noise segment | Rosenberg 1971; Klatt 1980 |
 | `wav.ts` | WAV read (PCM 8/16/24/32, float 32/64, EXTENSIBLE) and write (PCM16 / float32) | RIFF/WAVE spec |
 | `index.ts` | Uniform `pitchShift()` API, `semitonesToRatio()`, re-exports | — |
@@ -107,6 +129,23 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
   on the residual instead (textbook LP-PSOLA); the residual's peaks jitter, which
   makes large shifts of real voice rough (see the retune benchmark).
   `lpc.residualShifter: 'pv'` uses the phase vocoder instead.
+* **pghi**: pv-formant with the synthesis phases from PGHI instead of phase
+  locking. Both phase derivatives come from the analysis phases (centred
+  differences, eqs. 13–18 of "Phase vocoder done right"); the frequency
+  derivative is scaled by the local stretch Hs/Ha. Tolerance 1e-6 as in the paper.
+* **signalsmith**: the library's algorithm run offline: blocks centred on
+  multiples of the interval (no streaming latency), FFT size the next power of
+  two (the library picks 2^a·3^b·5^c), the transpose factor and the formant
+  base frequency set per block from the pitch curve and the f0 track. Tonality
+  limit 8 kHz (the library's command-line default). Added: loudness
+  compensation (√ratio, as pv-formant), option `loudnessCompensation`.
+* **hnm**: simplified from Stylianou: harmonic amplitudes are per-harmonic
+  projections over a 4-period Hann window rather than a joint least-squares
+  fit, and the noise part is the analysis residual kept as a waveform (not
+  re-modelled). Amplitudes at the new harmonics come from the analysed harmonic
+  envelope, phase offsets from the nearest analysed harmonic, ×√ratio loudness.
+* **world**: Harvest → CheapTrick → D4C on a 5 ms grid, f0 × ratio, WORLD
+  synthesis. Faithful port (including WORLD's quirks), without StoneMask.
 
 ## Latency and cost (44.1 kHz, default parameters)
 
@@ -121,23 +160,57 @@ port would need:
 | pv | N = 2048 (46.4 ms), hop 512 | ≈ 46–58 ms |
 | pv-formant | as pv (YIN look-ahead fits inside the frame) | ≈ 46–58 ms |
 | lpc | 25 ms LPC frame (12.5 ms look-ahead) + psola | ≈ 50 ms |
+| pghi | as pv-formant + one more hop of look-ahead | ≈ 58–70 ms |
+| signalsmith | 120 ms block, 30 ms interval (library's input + output latency) | ≈ 120 ms |
+| hnm | f0 look-ahead + half a 4-period window + one 5 ms frame | ≈ 45 ms at 100 Hz |
+| world | Harvest filters the whole signal at once | not streamable as ported |
 
-Wall-clock cost, Node 22, single thread: mean ms per second of 44.1 kHz audio —
-psola 92, wsola 40, pv 72, pv-formant 140, lpc 121 (all ≥ 7× faster than real time).
+Wall-clock cost on the real-voice retune (Node 22, single thread, ms per second
+of 44.1 kHz audio): psola 153, wsola 118, pv 143, pv-formant 187, lpc 174,
+pghi 203, signalsmith 217, hnm 265, world 1164 (WORLD's Harvest and D4C are
+the slow parts).
+
+## Pitch trackers (is YIN good enough?)
+
+`bench/f0.ts` runs every tracker with the same search range (60–800 Hz) on
+synthetic voices with exact f0, the fixture's two takes, and optionally
+Vocadito (Bittner et al. 2021, CC BY 4.0, 40 solo vocal tracks with f0
+annotations; download from https://zenodo.org/records/5578807 and pass
+`--vocadito <dir>`). Scores: raw pitch accuracy (within 50 cents), raw chroma
+accuracy (octave errors forgiven), median |cents| over reference-voiced
+frames, voicing error, ms per second of audio. Vocadito:
+
+| tracker | RPA % | RCA % | cents | V/UV % | ms/s |
+|---|---|---|---|---|---|
+| yin | 94.7 | 95.9 | 5.8 | 7.4 | 49 |
+| swiftf0 | 98.1 | 98.2 | 3.9 | 5.2 | 525 |
+| ac | 96.7 | 98.8 | 1.9 | 8.7 | 70 |
+| shs | 97.8 | 98.1 | 3.1 | 5.8 | 19 |
+| harvest | 97.5 | 97.5 | 2.4 | 18.2 | 864 |
+
+YIN is the least accurate of the five on real singing: it misses about 1 in 19
+voiced frames, against 1 in 50 for SwiftF0. SHS is nearly as good as SwiftF0
+and the fastest; ac has the smallest error within a note but more octave
+errors; Harvest calls a lot of breath voiced. On the synthetic voices every
+tracker is ≥ 99.6 % RPA. On the Teto takes all score 77–79 % against the
+notes: the singer, not the tracker, is off the note in those frames.
 
 ## Tests
 
 Signals: synthetic /a/ (F1–F3 = 700, 1220, 2600 Hz), 2 s at 44.1 kHz, unvoiced
 noise 0.8–1.1 s; f0 = 150 Hz steady and 220 Hz ± 3 % vibrato (5.5 Hz). Shifts
-−12, −5, +4, +7, +12 st. Checks: same length, finite, peak < 1.5, YIN median f0
+−12, −5, +4, +7, +12 st. Checks: same length, finite, RMS within ×0.5–×2 of
+the input (a peak bound would reject WORLD's sharp pulses at −12 st), YIN median f0
 over the voiced regions within ±3 % of target; F1 within ±15 % of 700 Hz for
 formant-preserving methods while the target f0 ≤ 250 Hz (above that the
 harmonics are too sparse around 700 Hz for any envelope estimator, so F1 is
 reported as a test diagnostic next to the same estimator run on a signal
 synthesised at the target f0). Also: WAV round trips, LPC identity at ratio 1,
 a 0 → +7 st pitch curve through every method, a constant curve matching the
-constant shift, and the real-voice retune below (every method within 10 cents
-median and 20 % gross pitch error of the melody).
+constant shift, the real-voice retune below (every method within 10 cents
+median and 20 % gross pitch error of the melody), every f0 tracker on synthetic
+voices (≥ 99 % RPA, < 10 cents median, < 10 % voicing error) and the `f0`
+option of `pitchShift`.
 
 ## Real-voice retune benchmark
 
@@ -167,24 +240,38 @@ the sung take; ms per second of audio. Latest run:
 | pv | native | midi | 5.9 | 8.8 | 8.3 | 7.93 | 12.65 |
 | pv-formant | native | midi | 6.2 | 11.9 | 8.0 | 6.86 | 11.64 |
 | lpc | native | midi | 4.4 | 6.2 | 20.5 | 6.37 | 10.48 |
+| pghi | native | midi | 6.5 | 9.4 | 8.1 | 6.26 | 11.15 |
+| signalsmith | native | midi | 3.7 | 7.8 | 10.7 | 7.62 | 11.82 |
+| hnm | native | midi | 3.8 | 3.0 | 9.9 | 5.75 | 10.54 |
+| world | native | midi | 7.6 | 12.1 | 7.0 | 6.68 | 11.23 |
 | lpc-residual-marks | native | midi | 4.6 | 10.8 | 30.2 | 6.70 | 10.69 |
 | psola | native | sung | 6.5 | 7.5 | 16.2 | 5.69 | 9.72 |
 | wsola | native | sung | 6.2 | 8.2 | 10.7 | 7.68 | 11.55 |
 | pv | native | sung | 4.9 | 4.5 | 9.5 | 7.51 | 11.48 |
 | pv-formant | native | sung | 4.9 | 5.1 | 9.3 | 6.25 | 10.27 |
 | lpc | native | sung | 6.9 | 7.4 | 21.4 | 6.31 | 9.99 |
+| pghi | native | sung | 5.2 | 5.0 | 9.2 | 5.75 | 9.91 |
+| signalsmith | native | sung | 3.5 | 5.8 | 9.1 | 7.30 | 10.96 |
+| hnm | native | sung | 6.8 | 6.2 | 10.9 | 5.48 | 9.67 |
+| world | native | sung | 5.7 | 7.7 | 8.3 | 6.14 | 9.97 |
 | lpc-residual-marks | native | sung | 6.6 | 10.7 | 31.0 | 6.60 | 10.13 |
 | psola | segments | midi | 14.3 | 21.7 | 12.6 | 5.75 | 10.10 |
 | wsola | segments | midi | 14.0 | 23.2 | 8.2 | 7.66 | 12.15 |
 | pv | segments | midi | 13.8 | 22.3 | 7.7 | 7.61 | 12.31 |
 | pv-formant | segments | midi | 14.2 | 22.9 | 7.6 | 6.60 | 11.28 |
 | lpc | segments | midi | 15.2 | 22.1 | 17.6 | 6.26 | 10.31 |
+| pghi | segments | midi | 14.1 | 22.4 | 6.4 | 5.96 | 10.76 |
+| signalsmith | segments | midi | 14.6 | 23.2 | 7.1 | 7.30 | 11.53 |
+| hnm | segments | midi | 12.6 | 19.8 | 9.8 | 5.66 | 10.33 |
+| world | segments | midi | 16.0 | 23.6 | 7.3 | 6.37 | 10.77 |
 | lpc-residual-marks | segments | midi | 13.0 | 21.4 | 31.4 | 6.67 | 10.58 |
 
-The formant-preserving methods (psola, lpc, pv-formant) stay closest to the sung
-take's envelope; wsola and pv move the formants, as expected. psola and lpc lose
-voicing more often than the frame-based methods. Segment mode can't follow pitch
-drift inside a note, so every method lands around 14 cents there.
+The formant-preserving methods stay closest to the sung take's envelope (hnm,
+psola, pghi best); wsola and pv move the formants, as expected. On the MIDI
+target psola is most accurate within notes and hnm has the fewest gross errors;
+on the sung target (glides, vibrato) signalsmith is most accurate. psola and
+lpc lose voicing more often than the frame-based methods. Segment mode can't
+follow pitch drift inside a note, so every method lands around 14 cents there.
 
 ```sh
 npm run bench:retune -- --out <dir>   # also writes every retuned take as WAV
@@ -229,6 +316,11 @@ placeholders `{in}`, `{out}`, `{st}`, `{ratio}`, `{sr}`:
   limits how much weak high harmonics can be lifted on large downward shifts.
 * LPC uses order sr/1000 + 4 and pre-emphasis 0.97, a reasonable but untuned
   choice; strongly nasal or high-pitched voices are modelled less well.
+* hnm: harmonics are measured one by one (not jointly), so closely spaced
+  harmonics of low voices leak into each other; the noise residual keeps any
+  harmonic energy the analysis missed at the original pitch.
+* world is about 1.1 s per second of audio; signalsmith's 120 ms blocks smear
+  fast pitch changes.
 * Tested on synthetic vowels and one real (synthesised-singer) voice; no listening tests yet.
 
 ## References
@@ -250,7 +342,21 @@ placeholders `{in}`, `{out}`, `{st}`, `{ratio}`, `{sr}`:
 * J. F. Kaiser, "Nonrecursive digital filter design using the I0-sinh window function," *Proc. IEEE ISCAS* 1974, pp. 20–23.
 * A. E. Rosenberg, "Effect of glottal pulse shape on the quality of natural vowels," *J. Acoust. Soc. Am.* 49(2B):583–590, 1971.
 * D. H. Klatt, "Software for a cascade/parallel formant synthesizer," *J. Acoust. Soc. Am.* 67(3):971–995, 1980.
+* Z. Průša, N. Holighaus, "Phase vocoder done right," *Proc. EUSIPCO* 2017, pp. 976–980 (arXiv:2202.07382).
+* Z. Průša, P. Balazs, P. L. Søndergaard, "A noniterative method for reconstruction of phase from STFT magnitude," *IEEE/ACM Trans. ASLP* 25(5):1154–1164, 2017.
+* Y. Stylianou, "Applying the harmonic plus noise model in concatenative speech synthesis," *IEEE Trans. Speech Audio Process.* 9(1):21–29, 2001.
+* R. J. McAulay, T. F. Quatieri, "Speech analysis/synthesis based on a sinusoidal representation," *IEEE Trans. ASSP* 34(4):744–754, 1986.
+* M. Morise, "CheapTrick, a spectral envelope estimator for high-quality speech synthesis," *Speech Communication* 67:1–7, 2015.
+* M. Morise, "D4C, a band-aperiodicity estimator for high-quality speech synthesis," *Speech Communication* 84:57–65, 2016.
+* M. Morise, "Harvest: A high-performance fundamental frequency estimator from speech signals," *Proc. Interspeech* 2017, pp. 2321–2325.
+* M. Morise, F. Yokomori, K. Ozawa, "WORLD: a vocoder-based high-quality speech synthesis system for real-time applications," *IEICE Trans. Inf. Syst.* E99-D(7):1877–1884, 2016.
+* L. Nieradzik, SwiftF0, https://github.com/lars76/swift-f0, 2025.
+* P. Boersma, "Accurate short-term analysis of the fundamental frequency and the harmonics-to-noise ratio of a sampled sound," *IFA Proceedings* 17:97–110, 1993.
+* D. J. Hermes, "Measurement of pitch by subharmonic summation," *J. Acoust. Soc. Am.* 83(1):257–264, 1988.
+* R. M. Bittner, K. Pasalo, J. J. Bosch, G. Meseguer-Brocal, D. Rubinstein, "vocadito: A dataset of solo vocals with f0, note, and lyric annotations," 2021.
 
 ## License
 
-MIT. The algorithms are from the published papers above; this is an independent implementation.
+MIT. Most algorithms are independent implementations from the published papers
+above. WORLD (BSD-3), Signalsmith Stretch (MIT) and the SwiftF0 model (MIT) are
+ported or embedded under their licences; see `THIRD_PARTY_NOTICES.md`.

@@ -1,0 +1,212 @@
+/**
+ * Notes shown for each pitch shifter and f0 tracker in the demo. Figures come
+ * from the repo's benchmarks (README): `npm run bench:retune` (Teto flat take
+ * retuned onto the MIDI notes, native curve mode) and `bench/f0.ts` on
+ * Vocadito (40 solo vocal tracks, 60–800 Hz search range for every tracker).
+ */
+
+import type { F0Method, PitchShiftMethod } from '../../src/index.ts';
+
+export interface AlgorithmInfo {
+  label: string;
+  /** Short tag shown in the list. */
+  tag: string;
+  summary: string;
+  pros: string;
+  cons: string;
+  stats: [string, string][];
+  source: string;
+}
+
+export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
+  psola: {
+    label: 'TD-PSOLA',
+    tag: 'keeps formants',
+    summary: 'Cuts the voice into two-period grains at pitch marks and overlap-adds them at the new period.',
+    pros: 'Most accurate pitch on the MIDI target; cheap; natural timbre on clean voice.',
+    cons: 'Depends on the pitch marks; noisy or breathy voices turn rough; voicing errors at note edges.',
+    stats: [
+      ['Retune error', '3.4 cents, 4.1 % gross'],
+      ['Speed', '≈ 150 ms per s'],
+    ],
+    source: 'Moulines & Charpentier 1990',
+  },
+  wsola: {
+    label: 'WSOLA + resample',
+    tag: 'formants move',
+    summary: 'Time-stretches with waveform-similarity overlap-add, then resamples back to the original length.',
+    pros: 'Fastest; robust to noise and polyphony.',
+    cons: 'Formants move with the pitch (chipmunk / giant voice); least accurate on the MIDI target.',
+    stats: [
+      ['Retune error', '7.7 cents, 15.9 % gross'],
+      ['Speed', '≈ 120 ms per s'],
+    ],
+    source: 'Verhelst & Roelands 1993',
+  },
+  pv: {
+    label: 'Phase vocoder + resample',
+    tag: 'formants move',
+    summary: 'STFT time stretch with identity phase locking, then resampling.',
+    pros: 'Smooth on sustained notes; handles any signal.',
+    cons: 'Formants move; some phasiness and transient smearing.',
+    stats: [
+      ['Retune error', '5.9 cents, 8.8 % gross'],
+      ['Speed', '≈ 140 ms per s'],
+    ],
+    source: 'Flanagan & Golden 1966; Laroche & Dolson 1999',
+  },
+  'pv-formant': {
+    label: 'Phase vocoder + envelope',
+    tag: 'keeps formants',
+    summary: 'The phase vocoder, with each frame re-weighted by its own spectral envelope so formants stay put.',
+    pros: 'Keeps formants; handles noisy parts better than PSOLA.',
+    cons: 'Phasiness of the phase vocoder; envelope errors on high voices.',
+    stats: [
+      ['Retune error', '6.2 cents, 11.9 % gross'],
+      ['Speed', '≈ 190 ms per s'],
+    ],
+    source: 'Laroche & Dolson 1999; Röbel & Rodet 2005',
+  },
+  lpc: {
+    label: 'LPC source–filter',
+    tag: 'keeps formants',
+    summary: 'Removes the vocal-tract filter by linear prediction, shifts the residual with PSOLA, re-applies the filter.',
+    pros: 'Formant envelope kept exactly; clean on vowels.',
+    cons: 'Highest voicing error; buzzy on consonants.',
+    stats: [
+      ['Retune error', '4.4 cents, 6.2 % gross'],
+      ['Speed', '≈ 175 ms per s'],
+    ],
+    source: 'Makhoul 1975; Moulines & Laroche 1995',
+  },
+  pghi: {
+    label: 'Phase vocoder, PGHI phases',
+    tag: 'keeps formants',
+    summary: 'As the envelope phase vocoder, but phases come from Phase Gradient Heap Integration over time and frequency.',
+    pros: 'Less phasiness than phase locking; closest envelope to the sung take among the vocoders.',
+    cons: 'Pitch slightly less accurate than PSOLA on steps.',
+    stats: [
+      ['Retune error', '6.5 cents, 9.4 % gross'],
+      ['Speed', '≈ 200 ms per s'],
+    ],
+    source: 'Průša & Holighaus 2017',
+  },
+  signalsmith: {
+    label: 'Signalsmith Stretch',
+    tag: 'keeps formants',
+    summary: 'Port of the MIT Signalsmith Stretch library: peak-mapped spectrum with phases predicted from neighbouring bins.',
+    pros: 'Most accurate on the sung (glide and vibrato) target; good on mixed material.',
+    cons: '120 ms blocks smear fast pitch changes; formant correction is coarser.',
+    stats: [
+      ['Retune error', '3.7 cents, 7.8 % gross'],
+      ['Speed', '≈ 220 ms per s'],
+    ],
+    source: 'Signalsmith Audio (MIT)',
+  },
+  hnm: {
+    label: 'Harmonic + noise model',
+    tag: 'keeps formants',
+    summary: 'Measures each harmonic below a maximum voiced frequency, resynthesises them at the new pitch, adds the noise residual back.',
+    pros: 'Fewest gross pitch errors on the MIDI target; breath and consonants untouched.',
+    cons: 'Relies on the f0 track; slower.',
+    stats: [
+      ['Retune error', '3.8 cents, 3.0 % gross'],
+      ['Speed', '≈ 270 ms per s'],
+    ],
+    source: 'Stylianou 2001; McAulay & Quatieri 1986',
+  },
+  world: {
+    label: 'WORLD vocoder',
+    tag: 'keeps formants',
+    summary: 'Port of WORLD (BSD-3): Harvest f0, CheapTrick envelope, D4C aperiodicity, resynthesis at the new f0.',
+    pros: 'Full source–filter model; aperiodicity kept; Harvest tracks low and breathy voices.',
+    cons: 'Slowest by far; vocoder colour on some voices.',
+    stats: [
+      ['Retune error', '7.6 cents, 12.1 % gross'],
+      ['Speed', '≈ 1.1 s per s'],
+    ],
+    source: 'Morise, Yokomori & Ozawa 2016',
+  },
+};
+
+export const F0_INFO: Record<F0Method | 'default', AlgorithmInfo> = {
+  default: {
+    label: "Method's default",
+    tag: 'YIN; Harvest for WORLD',
+    summary: 'Each shifter uses its own tracker: YIN, except WORLD which uses Harvest. The melody retune curve uses YIN.',
+    pros: 'Matches the published benchmark set-up.',
+    cons: 'YIN is the least accurate tracker here.',
+    stats: [],
+    source: '—',
+  },
+  yin: {
+    label: 'YIN',
+    tag: 'fast',
+    summary: 'Cumulative-mean-normalised difference function with a threshold, plus median smoothing.',
+    pros: 'Fast and simple.',
+    cons: 'Least accurate on real singing.',
+    stats: [
+      ['Vocadito RPA', '94.7 %'],
+      ['Median error', '5.8 cents'],
+      ['Voicing error', '7.4 %'],
+      ['Speed', '≈ 50 ms per s'],
+    ],
+    source: 'de Cheveigné & Kawahara 2002',
+  },
+  swiftf0: {
+    label: 'SwiftF0',
+    tag: 'neural, most accurate',
+    summary: 'Small convolutional network on a 16 kHz spectrogram, run by the built-in ONNX interpreter.',
+    pros: 'Highest raw pitch accuracy and lowest voicing error.',
+    cons: 'About ten times slower than YIN; adds the 135 kB model to the bundle.',
+    stats: [
+      ['Vocadito RPA', '98.1 %'],
+      ['Median error', '3.9 cents'],
+      ['Voicing error', '5.2 %'],
+      ['Speed', '≈ 525 ms per s'],
+    ],
+    source: 'Nieradzik 2025 (MIT)',
+  },
+  ac: {
+    label: 'Autocorrelation (Praat-style)',
+    tag: 'precise',
+    summary: 'Window-corrected autocorrelation candidates joined by a Viterbi path, as in Praat.',
+    pros: 'Smallest median error; fast.',
+    cons: 'Some octave errors; formant-resonant noise can look voiced above the default 600 Hz ceiling.',
+    stats: [
+      ['Vocadito RPA', '96.7 %'],
+      ['Median error', '1.9 cents'],
+      ['Voicing error', '8.7 %'],
+      ['Speed', '≈ 70 ms per s'],
+    ],
+    source: 'Boersma 1993',
+  },
+  shs: {
+    label: 'Subharmonic summation',
+    tag: 'fastest',
+    summary: 'Sums compressed subharmonics of a log-frequency spectrum; candidates are checked for periodicity and joined by a Viterbi path.',
+    pros: 'Nearly as accurate as SwiftF0 at a fraction of the cost.',
+    cons: 'Coarser than autocorrelation within a note.',
+    stats: [
+      ['Vocadito RPA', '97.8 %'],
+      ['Median error', '3.1 cents'],
+      ['Voicing error', '5.8 %'],
+      ['Speed', '≈ 20 ms per s'],
+    ],
+    source: 'Hermes 1988',
+  },
+  harvest: {
+    label: 'Harvest',
+    tag: 'WORLD',
+    summary: 'WORLD’s tracker: band-wise zero-crossing f0 candidates refined by instantaneous frequency.',
+    pros: 'Accurate and smooth pitch; never drops weak voiced frames.',
+    cons: 'Marks a lot of breath as voiced (highest voicing error); slow.',
+    stats: [
+      ['Vocadito RPA', '97.5 %'],
+      ['Median error', '2.4 cents'],
+      ['Voicing error', '18.2 %'],
+      ['Speed', '≈ 860 ms per s'],
+    ],
+    source: 'Morise 2017',
+  },
+};

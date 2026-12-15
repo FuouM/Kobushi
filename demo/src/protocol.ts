@@ -1,4 +1,4 @@
-import type { PitchShiftMethod } from '../../src/index.ts';
+import type { F0Method, PitchShiftMethod } from '../../src/index.ts';
 import type { Melody } from '../../bench/melody.ts';
 
 /** A constant shift, or retune onto a melody aligned to the source. */
@@ -12,7 +12,16 @@ export interface PitchFrames {
 
 export type WorkerRequest =
   | { id: number; kind: 'analyze'; samples: Float32Array; sampleRate: number }
-  | { id: number; kind: 'shift'; samples: Float32Array; sampleRate: number; target: ShiftTarget; method: PitchShiftMethod };
+  | {
+      id: number;
+      kind: 'shift';
+      samples: Float32Array;
+      sampleRate: number;
+      target: ShiftTarget;
+      method: PitchShiftMethod;
+      /** Tracker for the shifter and the retune curve; 'default' = each method's own (and YIN for the curve). */
+      f0: F0Method | 'default';
+    };
 
 export type WorkerResponse =
   | { id: number; kind: 'analyze'; f0: number; pitch: PitchFrames }

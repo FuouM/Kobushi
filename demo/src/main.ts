@@ -12,10 +12,21 @@ import 'soulwindow/css/pro/daw.css';
 import './app.css';
 import { createSoulWindow, readTokens } from 'soulwindow/runtime';
 import * as v from 'soulwindow/vanilla';
-import { synthVoice, decodeWav, encodeWav, toMono, PITCH_SHIFT_METHODS, type PitchShiftMethod } from '../../src/index.ts';
+import {
+  synthVoice,
+  decodeWav,
+  encodeWav,
+  toMono,
+  PITCH_SHIFT_METHODS,
+  F0_METHODS,
+  type F0Method,
+  type PitchShiftMethod,
+} from '../../src/index.ts';
 import type { Melody } from '../../bench/melody.ts';
 import type { PitchFrames, ShiftTarget, WorkerRequest, WorkerResponse } from './protocol.ts';
 import { createPitchView } from './pitch-view.ts';
+import { METHOD_INFO, F0_INFO } from './algorithms.ts';
+import { choiceList } from './choice-list.ts';
 import { SW_OPTIONS } from './sw-options.ts';
 import flatTakeUrl from '../../test/fixtures/teto-apple/flat-c4.wav?url';
 import sungTakeUrl from '../../test/fixtures/teto-apple/sung.wav?url';
@@ -23,14 +34,6 @@ import melodyJson from '../../test/fixtures/teto-apple/melody.json';
 
 const sw = createSoulWindow(SW_OPTIONS);
 const MELODY: Melody = melodyJson;
-
-const METHOD_LABELS: Record<PitchShiftMethod, string> = {
-  psola: 'TD-PSOLA (keeps formants)',
-  wsola: 'WSOLA + resample (formants move)',
-  pv: 'Phase vocoder + resample (formants move)',
-  'pv-formant': 'Phase vocoder + envelope correction (keeps formants)',
-  lpc: 'LPC residual + PSOLA (keeps formants)',
-};
 
 // ── Worker ────────────────────────────────────────────────────────────────
 
@@ -140,9 +143,20 @@ sourceBox.body.append(
 
 // ── Shift ─────────────────────────────────────────────────────────────────
 
-const methodSel = h('select', { className: 'input-field ds-select kb-method' });
-for (const m of PITCH_SHIFT_METHODS) methodSel.append(h('option', { value: m }, METHOD_LABELS[m]));
-methodSel.addEventListener('change', () => autoRender());
+const methodList = choiceList<PitchShiftMethod>({
+  ariaLabel: 'Pitch shifter',
+  items: PITCH_SHIFT_METHODS,
+  info: METHOD_INFO,
+  value: 'psola',
+  onChange: () => autoRender(),
+});
+const f0List = choiceList<F0Method | 'default'>({
+  ariaLabel: 'Pitch tracker',
+  items: ['default', ...F0_METHODS],
+  info: F0_INFO,
+  value: 'default',
+  onChange: () => autoRender(),
+});
 
 let targetKind: ShiftTarget['kind'] = 'melody';
 const targetSwitch = v.segmented<ShiftTarget['kind']>({
@@ -180,7 +194,10 @@ const timing = h('div', { className: 'ds-muted kb-timing' });
 
 const shiftBox = v.groupBox({ title: 'Shift', icon: 'sliders' });
 shiftBox.body.append(
-  settingsRow('Method', methodSel),
+  h('div', { className: 'ds-label' }, 'Method'),
+  methodList.el,
+  h('div', { className: 'ds-label' }, 'Pitch tracker'),
+  f0List.el,
   targetRow,
   semitoneRow,
   settingsRow('Render at most', h('div', { className: 'sw-row sw-gap-3' }, limitInput, h('span', { className: 'ds-muted' }, 's (0 = all)'))),
@@ -304,9 +321,8 @@ function tick(): void {
 const footer = h(
   'p',
   { className: 'ds-muted kb-footer' },
-  'TD-PSOLA (Moulines & Charpentier 1990), WSOLA (Verhelst & Roelands 1993), phase vocoder with identity phase locking ' +
-    '(Laroche & Dolson 1999), envelope-corrected phase vocoder, LPC residual shifting (Makhoul 1975); f0 by YIN ' +
-    '(de Cheveigné & Kawahara 2002). Sample voice: Kasane Teto. ',
+  'Sources for each method and tracker are listed beside it above. Ports: WORLD (M. Morise, BSD-3), Signalsmith Stretch ' +
+    '(Signalsmith Audio, MIT), SwiftF0 model (L. Nieradzik, MIT); see THIRD_PARTY_NOTICES.md. Sample voice: Kasane Teto. ',
   h('a', { href: 'https://github.com/FuouM/Kobushi' }, 'Source on GitHub'),
 );
 
@@ -476,7 +492,7 @@ async function render(): Promise<void> {
   }
   rendering = true;
   const src = source;
-  const method = methodSel.value as PitchShiftMethod;
+  const method = methodList.value;
   const st = Number(stSlider.value);
   const target: ShiftTarget = melodyMode() ? { kind: 'melody', melody: src.melody! } : { kind: 'semitones', semitones: st };
   const targetText = target.kind === 'melody' ? 'retuned to the melody' : `${st > 0 ? '+' : ''}${st} st`;
@@ -486,7 +502,8 @@ async function render(): Promise<void> {
   const secs = samples.length / src.sampleRate;
   busy.hidden = false;
   try {
-    const r = await run<'shift'>({ kind: 'shift', samples, sampleRate: src.sampleRate, target, method });
+    const f0 = f0List.value;
+    const r = await run<'shift'>({ kind: 'shift', samples, sampleRate: src.sampleRate, target, method, f0 });
     if (source !== src) return;
     const wav = encodeWav(r.output, src.sampleRate, 'pcm16');
     const wasPlaying = !procAudio.paused;

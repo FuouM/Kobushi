@@ -9,26 +9,55 @@
  *   'pv'         Phase vocoder w/ identity phase locking (Laroche & Dolson 1999) + resample — formants move.
  *   'pv-formant' Same, plus spectral-envelope correction (harmonic-peak envelope by default; true envelope optional, Röbel & Rodet 2005) — keeps formants.
  *   'lpc'        LPC source–filter: shift the LPC residual (PSOLA), re-filter (Makhoul 1975) — keeps formants.
+ *   'pghi'       'pv-formant' with phases from Phase Gradient Heap Integration (Průša & Holighaus 2017) — keeps formants.
+ *   'signalsmith' Signalsmith Stretch (MIT) port with formant compensation — keeps formants.
+ *   'hnm'        Harmonic + noise model (Stylianou 2001; McAulay & Quatieri 1986 synthesis) — keeps formants.
+ *   'world'      WORLD vocoder (Morise et al. 2016, BSD-3 port): Harvest/CheapTrick/D4C analysis, f0 × ratio, resynthesis — keeps formants.
  *
  * Input/output: mono Float32Array; output has the same length as the input.
  * `semitones` may be a constant or a per-sample Float32Array (pitch curve),
- * for every method.
+ * for every method. `f0` picks the f0 tracker (src/f0.ts) for the methods
+ * that need one, or supplies a precomputed track.
  */
 
 import { psolaShift, type PsolaOptions } from './psola.ts';
 import { wsolaShift, type WsolaOptions } from './wsola.ts';
 import { pvShift, type PhaseVocoderOptions } from './phaseVocoder.ts';
 import { lpcShift, type LpcOptions } from './lpc.ts';
+import { signalsmithShift, type SignalsmithOptions } from './signalsmith.ts';
+import { worldShift, type WorldOptions } from './world/shift.ts';
+import { hnmShift, type HnmOptions } from './hnm.ts';
+import { trackF0, type F0Method } from './f0.ts';
+import type { F0Track } from './yin.ts';
 
 export { FFT, getFFT, rfft, irfftHalf, hann, nextPowerOfTwo, princArg } from './fft.ts';
 export { yin, smoothF0, f0PerSample, medianVoicedF0 } from './yin.ts';
 export type { F0Track, YinOptions } from './yin.ts';
+export { trackF0, F0_METHODS } from './f0.ts';
+export type { F0Method, F0Options } from './f0.ts';
+export { swiftF0 } from './swiftf0.ts';
+export { acPitch } from './ac-pitch.ts';
+export type { AcPitchOptions } from './ac-pitch.ts';
+export { shsPitch } from './shs.ts';
+export type { ShsOptions } from './shs.ts';
+export { harvest } from './world/harvest.ts';
+export type { HarvestOptions } from './world/harvest.ts';
 export { psolaShift, findPitchMarks } from './psola.ts';
 export type { PsolaOptions, PitchMarks } from './psola.ts';
 export { wsolaShift, wsolaStretch } from './wsola.ts';
 export type { WsolaOptions } from './wsola.ts';
 export { pvShift, pvStretch, cepstralEnvelope } from './phaseVocoder.ts';
 export type { PhaseVocoderOptions } from './phaseVocoder.ts';
+export { signalsmithShift } from './signalsmith.ts';
+export type { SignalsmithOptions } from './signalsmith.ts';
+export { PghiIntegrator } from './pghi.ts';
+export { hnmShift } from './hnm.ts';
+export type { HnmOptions } from './hnm.ts';
+export { worldShift } from './world/shift.ts';
+export type { WorldOptions } from './world/shift.ts';
+export { cheapTrick } from './world/cheaptrick.ts';
+export { d4c } from './world/d4c.ts';
+export { worldSynthesis } from './world/synthesis.ts';
 export { lpcShift, levinson, lpcFrame, autocorrelation, reflectionToDirect } from './lpc.ts';
 export type { LpcOptions, LevinsonResult } from './lpc.ts';
 export { resampleByStep, resampleAt, resampleRate, linearResampleByStep, timeMap, invertTimeMap } from './resample.ts';
@@ -38,17 +67,35 @@ export type { WavData, WavEncoding } from './wav.ts';
 export { synthVoice, DEFAULT_FORMANTS } from './synth.ts';
 export type { SynthVoiceOptions, SynthVoiceResult, Formant } from './synth.ts';
 
-export type PitchShiftMethod = 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc';
+export type PitchShiftMethod = 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc' | 'pghi' | 'signalsmith' | 'hnm' | 'world';
 
-export const PITCH_SHIFT_METHODS: readonly PitchShiftMethod[] = ['psola', 'wsola', 'pv', 'pv-formant', 'lpc'];
+export const PITCH_SHIFT_METHODS: readonly PitchShiftMethod[] = [
+  'psola',
+  'wsola',
+  'pv',
+  'pv-formant',
+  'lpc',
+  'pghi',
+  'signalsmith',
+  'hnm',
+  'world',
+];
 
 export interface PitchShiftOptions {
   /** Default 'psola'. */
   method?: PitchShiftMethod;
+  /**
+   * f0 for the methods that use one (all but wsola and pv): a tracker name
+   * (run on the input) or a precomputed track. Default: YIN, except Harvest for 'world'.
+   */
+  f0?: F0Method | F0Track;
   psola?: PsolaOptions;
   wsola?: WsolaOptions;
   pv?: PhaseVocoderOptions;
   lpc?: LpcOptions;
+  signalsmith?: SignalsmithOptions;
+  hnm?: HnmOptions;
+  world?: WorldOptions;
 }
 
 /** 2^(st/12). */
@@ -73,17 +120,34 @@ export function pitchShift(
     for (let i = 0; i < r.length; i++) r[i] = semitonesToRatio(semitones[i]);
     ratio = r;
   }
+  const usesF0 = method !== 'wsola' && method !== 'pv';
+  const f0Track = !usesF0 || opts.f0 === undefined ? undefined : typeof opts.f0 === 'string' ? trackF0(input, sampleRate, opts.f0) : opts.f0;
+  const psola: PsolaOptions | undefined = f0Track ? { ...opts.psola, f0Track } : opts.psola;
   switch (method) {
     case 'psola':
-      return psolaShift(input, sampleRate, ratio, opts.psola);
+      return psolaShift(input, sampleRate, ratio, psola);
     case 'wsola':
       return wsolaShift(input, sampleRate, ratio, opts.wsola);
     case 'pv':
       return pvShift(input, sampleRate, ratio, { ...opts.pv, preserveFormants: false });
     case 'pv-formant':
-      return pvShift(input, sampleRate, ratio, { ...opts.pv, preserveFormants: true });
+      return pvShift(input, sampleRate, ratio, { ...opts.pv, ...(f0Track ? { f0Track } : {}), preserveFormants: true });
     case 'lpc':
-      return lpcShift(input, sampleRate, ratio, opts.lpc);
+      return lpcShift(input, sampleRate, ratio, f0Track ? { ...opts.lpc, psola: { ...opts.lpc?.psola, f0Track } } : opts.lpc);
+    case 'pghi':
+      return pvShift(input, sampleRate, ratio, { ...opts.pv, ...(f0Track ? { f0Track } : {}), preserveFormants: true, phase: 'pghi' });
+    case 'signalsmith':
+      return signalsmithShift(input, sampleRate, ratio, {
+        ...opts.signalsmith,
+        f0Track: f0Track ?? opts.signalsmith?.f0Track ?? trackF0(input, sampleRate, 'yin'),
+      });
+    case 'hnm':
+      return hnmShift(input, sampleRate, ratio, {
+        ...opts.hnm,
+        f0Track: f0Track ?? opts.hnm?.f0Track ?? trackF0(input, sampleRate, 'yin'),
+      });
+    case 'world':
+      return worldShift(input, sampleRate, ratio, f0Track ? { ...opts.world, f0Track } : opts.world);
     default: {
       const never: never = method;
       throw new Error(`unknown method ${String(never)}`);

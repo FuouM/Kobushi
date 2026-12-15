@@ -53,8 +53,72 @@
   .kb-info {
     overflow-wrap: anywhere;
   }
-  .kb-method {
-    max-width: 100%;
+  /* Choice list + details (TODO(soulwindow): list primitive). */
+  .kb-choice {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+    gap: var(--sw-space-3, 8px);
+    align-items: start;
+  }
+  [data-layout^='mobile'] .kb-choice {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .kb-choice-list {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--sys-border-medium);
+    background: var(--sys-control-bg);
+    color: var(--sys-control-text);
+    outline: none;
+  }
+  .kb-choice-list:focus-visible {
+    outline: 2px solid var(--sys-border-focus);
+    outline-offset: 1px;
+  }
+  .kb-choice-option {
+    display: flex;
+    flex-direction: column;
+    padding: 3px var(--sw-space-3, 8px);
+    cursor: pointer;
+    line-height: 1.25;
+  }
+  .kb-choice-option:hover {
+    background: var(--sys-hover-bg);
+  }
+  .kb-choice-option[aria-selected='true'] {
+    background: var(--sys-highlight-bg);
+    color: var(--sys-highlight-text);
+  }
+  .kb-choice-tag {
+    font-size: 0.85em;
+    color: var(--sys-text-muted);
+  }
+  .kb-choice-option[aria-selected='true'] .kb-choice-tag {
+    color: inherit;
+    opacity: 0.85;
+  }
+  .kb-choice-info {
+    border: 1px solid var(--sys-border-light);
+    padding: var(--sw-space-3, 8px);
+    min-width: 0;
+  }
+  .kb-choice-title {
+    font-weight: 600;
+  }
+  .kb-choice-info p {
+    margin: 4px 0 6px;
+  }
+  .kb-choice-info dl {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 2px var(--sw-space-3, 8px);
+    margin: 0;
+  }
+  .kb-choice-info dt {
+    color: var(--sys-text-muted);
+  }
+  .kb-choice-info dd {
+    margin: 0;
   }
   .ds-settings-row-control {
     min-width: 0;
@@ -148,8 +212,7 @@
     flex-direction: column;
     align-items: stretch;
   }
-  [data-layout^="mobile"] .kb-range,
-  [data-layout^="mobile"] .kb-method {
+  [data-layout^="mobile"] .kb-range {
     width: 100%;
   }
 }

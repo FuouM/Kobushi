@@ -1,7 +1,9 @@
 /**
  * End-to-end tests for every pitch-shift method.
  *
- * For each signal × method × shift: output length, finite samples, peak < 1.5,
+ * For each signal × method × shift: output length, finite samples, output RMS
+ * within ×0.5–×2 of the input's (a peak bound would reject WORLD, whose
+ * minimum-phase pulses at −12 st have a crest factor near 5 at unchanged RMS),
  * YIN median f0 of the voiced parts within ±3 % of target; for
  * formant-preserving methods F1 within ±15 % of 700 Hz whenever the target f0
  * is ≤ 250 Hz. Above that the harmonics are too sparse (≥ 277 Hz apart around
@@ -31,6 +33,10 @@ const PRESERVES_FORMANTS: Record<PitchShiftMethod, boolean> = {
   pv: false,
   'pv-formant': true,
   lpc: true,
+  pghi: true,
+  signalsmith: true,
+  hnm: true,
+  world: true,
 };
 const F0_TOL = 0.03;
 const F1_TOL = 0.15;
@@ -53,11 +59,16 @@ for (const s of SIGNALS) {
 
           assert.equal(y.length, x.length);
           let peak = 0;
+          let ey = 0;
+          let ex = 0;
           for (let i = 0; i < y.length; i++) {
             assert.ok(Number.isFinite(y[i]), `non-finite sample at ${i}`);
             peak = Math.max(peak, Math.abs(y[i]));
+            ey += y[i] * y[i];
+            ex += x[i] * x[i];
           }
-          assert.ok(peak < 1.5, `peak ${peak.toFixed(3)}`);
+          const rmsRatio = Math.sqrt(ey / ex);
+          assert.ok(rmsRatio > 0.5 && rmsRatio < 2, `RMS ratio ${rmsRatio.toFixed(3)}`);
 
           const target = s.nominal * semitonesToRatio(st);
           const f0 = measureF0(y);

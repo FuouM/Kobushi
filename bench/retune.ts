@@ -25,17 +25,13 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decodeWav, encodeWav, toMono, f0PerSample, pitchShift, type PitchShiftOptions } from '../src/index.ts';
+import { decodeWav, encodeWav, toMono, f0PerSample, pitchShift, PITCH_SHIFT_METHODS, type PitchShiftOptions } from '../src/index.ts';
 import { f0Track, referenceToTrack, f0Scores, envelopeDistance, logSpectralDistance } from './metrics.ts';
 import { melodyF0, retuneCurve, type Melody } from './melody.ts';
 
 /** The shifters under comparison: every method at its defaults, plus textbook LP-PSOLA (marks on the residual). */
 export const RETUNE_SHIFTERS: { id: string; opts: PitchShiftOptions }[] = [
-  { id: 'psola', opts: { method: 'psola' } },
-  { id: 'wsola', opts: { method: 'wsola' } },
-  { id: 'pv', opts: { method: 'pv' } },
-  { id: 'pv-formant', opts: { method: 'pv-formant' } },
-  { id: 'lpc', opts: { method: 'lpc' } },
+  ...PITCH_SHIFT_METHODS.map((method) => ({ id: method, opts: { method } })),
   { id: 'lpc-residual-marks', opts: { method: 'lpc', lpc: { marks: 'residual' } } },
 ];
 

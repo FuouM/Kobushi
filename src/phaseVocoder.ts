@@ -39,13 +39,30 @@
  * advance already uses each frame's actual analysis hop. The stretched signal
  * is read back at tau(n), and the formant correction uses r at each frame.
  *
- * Latency: one analysis frame (N = 2048 at 44.1 kHz ≈ 46 ms) plus one hop;
- * streamable frame by frame, but this implementation is offline.
+ * Phase Gradient Heap Integration (`phase: 'pghi'`):
+ *   Z. Průša, P. Balazs and P. L. Søndergaard, "A noniterative method for
+ *   reconstruction of phase from STFT magnitude," IEEE/ACM Trans. ASLP
+ *   25(5):1154–1164, 2017;
+ *   Z. Průša and N. Holighaus, "Phase vocoder done right," Proc. EUSIPCO
+ *   2017, pp. 976–980.
+ * Implemented from the second paper (arXiv:2202.07382), eqs. (13)–(18) and
+ * Algorithm 1 (pghi.ts). Both phase derivatives come from the analysis
+ * phases by centred differences (one frame of look-ahead): Δt is the
+ * heterodyned frame-to-frame difference over each actual analysis hop, Δf the
+ * bin-to-bin difference of the window-centred phase, scaled by Hs/Ha (the
+ * paper's b_s/b_a). Each synthesis frame is integrated outward from its
+ * largest coefficients over the synthesis magnitudes (after any formant
+ * correction); the first frame keeps its analysis phase.
+ *
+ * Latency: one analysis frame (N = 2048 at 44.1 kHz ≈ 46 ms) plus one hop
+ * (plus one more hop with PGHI); streamable frame by frame, but this
+ * implementation is offline.
  */
 
 import { getFFT, hann, nextPowerOfTwo, princArg } from './fft.ts';
 import { resampleByStep, resampleAt, timeMap, invertTimeMap, type SincOptions } from './resample.ts';
-import { yin, smoothF0, type YinOptions } from './yin.ts';
+import { yin, smoothF0, type F0Track, type YinOptions } from './yin.ts';
+import { PghiIntegrator } from './pghi.ts';
 
 export interface PhaseVocoderOptions {
   /** FFT size (power of two). Default nextPow2(0.046 · sampleRate) → 2048 at 44.1 kHz. */
@@ -69,10 +86,22 @@ export interface PhaseVocoderOptions {
   envelopeIterations?: number;
   /** Upper clamp on the envelope correction gain, dB. Default 40. */
   maxEnvelopeGainDb?: number;
+  /** Precomputed f0 track for the envelope estimators. If omitted, YIN runs on the input. */
+  f0Track?: F0Track;
   /** YIN options for the f0 track used by the envelope estimators. */
   yin?: YinOptions;
   /** Disable phase locking (plain per-bin phase vocoder). Default false. */
   noPhaseLocking?: boolean;
+  /**
+   * How synthesis phases are made.
+   * 'vocoder' (default): propagate analysis phases (with identity locking
+   *   unless `noPhaseLocking`).
+   * 'pghi': Phase Gradient Heap Integration from the synthesis magnitudes
+   *   alone (Průša & Holighaus 2017), see the header.
+   */
+  phase?: 'vocoder' | 'pghi';
+  /** PGHI: bins below this fraction of the larger of the current and previous frame maxima get a random phase. Default 1e-6 (the paper's). */
+  pghiTolerance?: number;
   /** Options for the resampler. */
   resample?: SincOptions;
 }
@@ -216,7 +245,7 @@ function pvStretchMapped(
   const formant = opts.preserveFormants === true;
   const envMethod = opts.envelope ?? 'harmonic';
   const envIters = opts.envelopeIterations ?? 8;
-  const track = formant ? smoothF0(yin(x, sampleRate, opts.yin)) : null;
+  const track = formant ? (opts.f0Track ?? smoothF0(yin(x, sampleRate, opts.yin))) : null;
   /** f0 (Hz) of the input around sample `centre`, 0 if unvoiced. */
   const f0At = (centre: number): number => {
     if (!track) return 0;
@@ -249,8 +278,6 @@ function pvStretchMapped(
 
   const re = new Float64Array(N);
   const im = new Float64Array(N);
-  const mag = new Float64Array(half + 1);
-  const phA = new Float64Array(half + 1);
   const phAPrev = new Float64Array(half + 1);
   const phS = new Float64Array(half + 1);
   const phSPrev = new Float64Array(half + 1);
@@ -265,9 +292,25 @@ function pvStretchMapped(
   };
   const maxLogGain = ((opts.maxEnvelopeGainDb ?? 40) / 20) * Math.LN10;
 
-  let prevPos = 0;
-  for (let k = 0; k < K; k++) {
+  interface Frame {
+    pos: number;
+    /** Analysis magnitude and phase. */
+    mag: Float64Array;
+    phA: Float64Array;
+    maxMag: number;
+    /** Synthesis magnitude (after any formant correction). */
+    smag: Float64Array;
+  }
+  const newFrame = (): Frame => ({
+    pos: 0,
+    mag: new Float64Array(half + 1),
+    phA: new Float64Array(half + 1),
+    maxMag: 0,
+    smag: new Float64Array(half + 1),
+  });
+  const analyseFrame = (k: number, f: Frame): void => {
     const pos = posAt(k);
+    f.pos = pos;
     for (let n = 0; n < N; n++) {
       re[n] = readX(pos + n) * win[n];
       im[n] = 0;
@@ -276,19 +319,101 @@ function pvStretchMapped(
     let maxMag = 0;
     for (let b = 0; b <= half; b++) {
       const m = Math.hypot(re[b], im[b]);
-      mag[b] = m;
-      phA[b] = Math.atan2(im[b], re[b]);
+      f.mag[b] = m;
+      f.smag[b] = m;
+      f.phA[b] = Math.atan2(im[b], re[b]);
       if (m > maxMag) maxMag = m;
     }
+    f.maxMag = maxMag;
 
-    if (k === 0) {
+    // Optional formant correction: multiply by E(r·f)/E(f).
+    const formantRatio = formant ? ratioAt(pos) : 1;
+    if (formantRatio !== 1) {
+      // Keeping the envelope fixed while the harmonic spacing changes by r
+      // changes the number of harmonics under it by 1/r, i.e. the power by
+      // 1/r; √r restores the input loudness (RMS).
+      const loudnessComp = Math.sqrt(formantRatio);
+      for (let b = 0; b <= half; b++) logMag[b] = Math.log(f.mag[b] + 1e-9);
+      estimateEnvelope(logMag, pos, env, envWork);
+      for (let b = 0; b <= half; b++) {
+        const src = b * formantRatio;
+        if (src >= half) {
+          f.smag[b] = 0;
+          continue;
+        }
+        const i0 = Math.floor(src);
+        const fr = src - i0;
+        const e = env[i0] + fr * (env[Math.min(half, i0 + 1)] - env[i0]);
+        let g = e - env[b];
+        if (g > maxLogGain) g = maxLogGain;
+        f.smag[b] = f.mag[b] * Math.exp(g) * loudnessComp;
+      }
+    }
+  };
+
+  const pghi = opts.phase === 'pghi' ? new PghiIntegrator(N, opts.pghiTolerance ?? 1e-6) : null;
+  const dt = new Float64Array(half + 1);
+  const df = new Float64Array(half + 1);
+  const phC = new Float64Array(half + 1);
+  /** PGHI inputs from the analysis phases: Δt (rad/sample, centred difference) and Δf (rad/bin, window-centred, scaled by Hs/Ha). */
+  const phaseDerivatives = (k: number): void => {
+    const hb = k > 0 ? Math.max(1, cur.pos - prevF.pos) : 0;
+    const hf = k + 1 < K ? Math.max(1, next.pos - cur.pos) : 0;
+    for (let m = 0; m <= half; m++) {
+      const w = (2 * Math.PI * m) / N;
+      let sum = 0;
+      let n = 0;
+      if (hb) {
+        sum += princArg(cur.phA[m] - prevF.phA[m] - w * hb) / hb + w;
+        n++;
+      }
+      if (hf) {
+        sum += princArg(next.phA[m] - cur.phA[m] - w * hf) / hf + w;
+        n++;
+      }
+      dt[m] = n ? sum / n : w;
+      phC[m] = cur.phA[m] + Math.PI * m;
+    }
+    const alpha = Hs / (((hb || hf) + (hf || hb)) / 2);
+    for (let m = 0; m <= half; m++) {
+      const back = m > 0 ? princArg(phC[m] - phC[m - 1]) : null;
+      const fwd = m < half ? princArg(phC[m + 1] - phC[m]) : null;
+      const d = back === null ? fwd! : fwd === null ? back : (back + fwd) / 2;
+      df[m] = alpha * d;
+    }
+  };
+  let prevF = newFrame();
+  let cur = newFrame();
+  let next = newFrame();
+  analyseFrame(0, cur);
+  let prevPos = 0;
+  for (let k = 0; k < K; k++) {
+    if (pghi) {
+      if (k + 1 < K) analyseFrame(k + 1, next);
+      else next.smag.fill(0);
+    } else if (k > 0) {
+      analyseFrame(k, cur);
+    }
+    const pos = cur.pos;
+    const mag = cur.mag;
+    const phA = cur.phA;
+
+    if (pghi) {
+      phaseDerivatives(k);
+      if (k === 0) {
+        for (let b = 0; b <= half; b++) phC[b] = phA[b] + Math.PI * b;
+        pghi.start(phC, dt, phS);
+      } else {
+        pghi.frame(prevF.smag, cur.smag, dt, df, Hs, phS);
+      }
+    } else if (k === 0) {
       for (let b = 0; b <= half; b++) phS[b] = phA[b];
     } else {
       const Ha = Math.max(1, pos - prevPos);
       let nPeaks = 0;
       if (locking) {
         isPeak.fill(0);
-        const floor = maxMag * 1e-5;
+        const floor = cur.maxMag * 1e-5;
         for (let b = 2; b <= half - 2; b++) {
           const m = mag[b];
           if (m > floor && m > mag[b - 1] && m >= mag[b + 1] && m > mag[b - 2] && m >= mag[b + 2]) {
@@ -305,7 +430,7 @@ function pvStretchMapped(
           phS[b] = phSPrev[b] + (omega + dphi / Ha) * Hs;
         }
       } else {
-        // Propagate peak phases with their instantaneous frequency…
+        // Propagate peak phases with their instantaneous frequency, then
         for (let i = 0; i < nPeaks; i++) {
           const p = peaks[i];
           const omega = (2 * Math.PI * p) / N;
@@ -333,34 +458,12 @@ function pvStretchMapped(
       }
     }
 
-    // Optional formant correction: multiply by E(r·f)/E(f).
-    const formantRatio = formant ? ratioAt(pos) : 1;
-    if (formantRatio !== 1) {
-      // Keeping the envelope fixed while the harmonic spacing changes by r
-      // changes the number of harmonics under it by 1/r, i.e. the power by
-      // 1/r; √r restores the input loudness (RMS).
-      const loudnessComp = Math.sqrt(formantRatio);
-      for (let b = 0; b <= half; b++) logMag[b] = Math.log(mag[b] + 1e-9);
-      estimateEnvelope(logMag, pos, env, envWork);
-      for (let b = 0; b <= half; b++) {
-        const src = b * formantRatio;
-        if (src >= half) {
-          mag[b] = 0;
-          continue;
-        }
-        const i0 = Math.floor(src);
-        const fr = src - i0;
-        const e = env[i0] + fr * (env[Math.min(half, i0 + 1)] - env[i0]);
-        let g = e - env[b];
-        if (g > maxLogGain) g = maxLogGain;
-        mag[b] *= Math.exp(g) * loudnessComp;
-      }
-    }
-
-    // Resynthesise.
+    // Resynthesise (PGHI phases are measured from the window centre: shift back by N/2).
+    const smag = cur.smag;
     for (let b = 0; b <= half; b++) {
-      re[b] = mag[b] * Math.cos(phS[b]);
-      im[b] = mag[b] * Math.sin(phS[b]);
+      const ph = pghi ? phS[b] - Math.PI * b : phS[b];
+      re[b] = smag[b] * Math.cos(ph);
+      im[b] = smag[b] * Math.sin(ph);
     }
     im[0] = 0;
     im[half] = 0;
@@ -378,6 +481,7 @@ function pvStretchMapped(
     phAPrev.set(phA);
     phSPrev.set(phS);
     prevPos = pos;
+    if (pghi) [prevF, cur, next] = [cur, next, prevF];
   }
 
   const y = new Float32Array(Lo);

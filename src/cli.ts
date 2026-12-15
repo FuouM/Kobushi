@@ -4,7 +4,7 @@
  *
  *   kobushi in.wav out.wav <semitones> [method]
  *
- * method: psola (default) | wsola | pv | pv-formant | lpc
+ * method: psola (default) | wsola | pv | pv-formant | lpc | pghi | signalsmith | hnm | world
  * Multichannel input is mixed to mono. Output is 16-bit PCM WAV.
  */
 

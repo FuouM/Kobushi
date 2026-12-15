@@ -1,0 +1,225 @@
+/**
+ * world/d4c.ts — D4C band-aperiodicity estimator.
+ *
+ *   M. Morise, "D4C, a band-aperiodicity estimator for high-quality speech
+ *   synthesis," Speech Communication 84:57–65, 2016.
+ *
+ * TypeScript port of d4c.cpp from WORLD by Masanori Morise
+ * (https://github.com/mmorise/World). Copyright (c) 2010 M. Morise. Modified
+ * BSD licence, reproduced in THIRD_PARTY_NOTICES.md (WORLD section).
+ *
+ * Per voiced frame: the temporally static group delay (energy centroid of two
+ * windows half a period apart over the smoothed power spectrum, minus its own
+ * smoothed version) is windowed in 3 kHz bands; the share of the band's
+ * group-delay "spectrum" that lies outside its strongest part gives that
+ * band's aperiodicity (dB), interpolated over frequency. "Love train" first
+ * marks frames whose 100–4000 Hz power share is low as unvoiced.
+ */
+
+import {
+  dcCorrection,
+  forwardReal,
+  interp1,
+  kFloorF0D4C,
+  kFrequencyInterval,
+  kLog2,
+  kMySafeGuardMinimum,
+  kPi,
+  kSafeGuardD4C,
+  kThreshold,
+  kUpperLimit,
+  linearSmoothing,
+  matlabRound,
+  nuttallWindow,
+  Randn,
+} from './common.ts';
+
+const HANNING = 1;
+const BLACKMAN = 2;
+
+/** F0-adaptive window (Hann or Blackman, `ratio` periods long), DC removed; written to wave[0..2·half]. */
+function getWindowedWaveform(
+  x: Float32Array,
+  fs: number,
+  f0: number,
+  position: number,
+  windowType: number,
+  ratio: number,
+  wave: Float64Array,
+  randn: Randn,
+): void {
+  const hw = matlabRound((ratio * fs) / f0 / 2);
+  const n = hw * 2 + 1;
+  const window = new Float64Array(n);
+  const origin = matlabRound(position * fs + 0.001);
+  for (let i = 0; i < n; ++i) {
+    const p = (2 * (i - hw)) / ratio / fs;
+    window[i] =
+      windowType === HANNING
+        ? 0.5 * Math.cos(kPi * p * f0) + 0.5
+        : 0.42 + 0.5 * Math.cos(kPi * p * f0) + 0.08 * Math.cos(kPi * p * f0 * 2);
+  }
+  for (let i = 0; i < n; ++i) {
+    const safe = Math.min(x.length - 1, Math.max(0, origin + i - hw));
+    wave[i] = x[safe] * window[i] + randn.next() * kSafeGuardD4C;
+  }
+  let w1 = 0;
+  let w2 = 0;
+  for (let i = 0; i < n; ++i) {
+    w1 += wave[i];
+    w2 += window[i];
+  }
+  const coef = w1 / w2;
+  for (let i = 0; i < n; ++i) wave[i] -= window[i] * coef;
+}
+
+function getCentroid(x: Float32Array, fs: number, f0: number, fftSize: number, position: number, out: Float64Array, randn: Randn): void {
+  const half = fftSize / 2;
+  const wave = new Float64Array(fftSize);
+  getWindowedWaveform(x, fs, f0, position, BLACKMAN, 4, wave, randn);
+  const m = matlabRound((2 * fs) / f0) * 2;
+  let power = 0;
+  for (let i = 0; i <= m; ++i) power += wave[i] * wave[i];
+  const norm = Math.sqrt(power);
+  for (let i = 0; i <= m; ++i) wave[i] /= norm;
+  const a = forwardReal(wave, fftSize);
+  for (let i = 0; i < fftSize; ++i) wave[i] *= i + 1;
+  const b = forwardReal(wave, fftSize);
+  for (let i = 0; i <= half; ++i) out[i] = b.re[i] * a.re[i] + a.im[i] * b.im[i];
+}
+
+function getStaticCentroid(x: Float32Array, fs: number, f0: number, fftSize: number, position: number, out: Float64Array, randn: Randn): void {
+  const half = fftSize / 2;
+  const c1 = new Float64Array(half + 1);
+  const c2 = new Float64Array(half + 1);
+  getCentroid(x, fs, f0, fftSize, position - 0.25 / f0, c1, randn);
+  getCentroid(x, fs, f0, fftSize, position + 0.25 / f0, c2, randn);
+  for (let i = 0; i <= half; ++i) out[i] = c1[i] + c2[i];
+  dcCorrection(out, f0, fs, fftSize, out);
+}
+
+function getSmoothedPowerSpectrum(x: Float32Array, fs: number, f0: number, fftSize: number, position: number, out: Float64Array, randn: Randn): void {
+  const half = fftSize / 2;
+  const wave = new Float64Array(fftSize);
+  getWindowedWaveform(x, fs, f0, position, HANNING, 4, wave, randn);
+  const s = forwardReal(wave, fftSize);
+  for (let i = 0; i <= half; ++i) out[i] = s.re[i] * s.re[i] + s.im[i] * s.im[i];
+  dcCorrection(out, f0, fs, fftSize, out);
+  linearSmoothing(out, f0, fs, fftSize, out);
+}
+
+function getStaticGroupDelay(centroid: Float64Array, power: Float64Array, fs: number, f0: number, fftSize: number, out: Float64Array): void {
+  const half = fftSize / 2;
+  for (let i = 0; i <= half; ++i) out[i] = centroid[i] / power[i];
+  linearSmoothing(out, f0 / 2, fs, fftSize, out);
+  const smoothed = new Float64Array(half + 1);
+  linearSmoothing(out, f0, fs, fftSize, smoothed);
+  for (let i = 0; i <= half; ++i) out[i] -= smoothed[i];
+}
+
+function getCoarseAperiodicity(
+  groupDelay: Float64Array,
+  fs: number,
+  fftSize: number,
+  count: number,
+  window: Float64Array,
+  out: Float64Array,
+  outOffset: number,
+): void {
+  const half = fftSize / 2;
+  const windowLength = window.length;
+  const boundary = matlabRound((fftSize * 8) / windowLength);
+  const hw = Math.trunc(windowLength / 2);
+  const wave = new Float64Array(fftSize);
+  const power = new Float64Array(half + 1);
+  for (let i = 0; i < count; ++i) {
+    const center = Math.trunc((kFrequencyInterval * (i + 1) * fftSize) / fs);
+    for (let j = 0; j <= hw * 2; ++j) wave[j] = groupDelay[center - hw + j] * window[j];
+    const s = forwardReal(wave, fftSize);
+    for (let j = 0; j <= half; ++j) power[j] = s.re[j] * s.re[j] + s.im[j] * s.im[j];
+    power.sort();
+    for (let j = 1; j <= half; ++j) power[j] += power[j - 1];
+    out[outOffset + i] = 10 * Math.log10(power[half - boundary - 1] / power[half]);
+  }
+}
+
+function d4cLoveTrain(x: Float32Array, fs: number, f0: ArrayLike<number>, positions: ArrayLike<number>, randn: Randn): Float64Array {
+  const lowestF0 = 40;
+  const fftSize = Math.pow(2, 1 + Math.trunc(Math.log((3 * fs) / lowestF0 + 1) / kLog2));
+  const b0 = Math.ceil((100 * fftSize) / fs);
+  const b1 = Math.ceil((4000 * fftSize) / fs);
+  const b2 = Math.ceil((7900 * fftSize) / fs);
+  const out = new Float64Array(f0.length);
+  const wave = new Float64Array(fftSize);
+  const power = new Float64Array(fftSize);
+  for (let i = 0; i < f0.length; ++i) {
+    if (f0[i] === 0) {
+      out[i] = 0;
+      continue;
+    }
+    const cf0 = Math.max(f0[i], lowestF0);
+    const windowLength = matlabRound((1.5 * fs) / cf0) * 2 + 1;
+    getWindowedWaveform(x, fs, cf0, positions[i], BLACKMAN, 3, wave, randn);
+    wave.fill(0, windowLength);
+    const s = forwardReal(wave, fftSize);
+    for (let k = 0; k <= b0; ++k) power[k] = 0;
+    for (let k = b0 + 1; k < fftSize / 2 + 1; ++k) power[k] = s.re[k] * s.re[k] + s.im[k] * s.im[k];
+    for (let k = b0; k <= b2; ++k) power[k] += power[k - 1];
+    out[i] = power[b1] / power[b2];
+  }
+  return out;
+}
+
+export interface D4COptions {
+  /** Love-train voicing threshold. Default 0.85. */
+  threshold?: number;
+}
+
+/** Aperiodicity (linear amplitude ratio, bins 0..fftSize/2) at each temporal position. */
+export function d4c(
+  x: Float32Array,
+  fs: number,
+  temporalPositions: ArrayLike<number>,
+  f0: ArrayLike<number>,
+  fftSize: number,
+  opts: D4COptions = {},
+): Float64Array[] {
+  const threshold = opts.threshold ?? kThreshold;
+  const randn = new Randn();
+  const half = fftSize / 2;
+  const out: Float64Array[] = [];
+  for (let i = 0; i < f0.length; ++i) out.push(new Float64Array(half + 1).fill(1 - kMySafeGuardMinimum));
+
+  const fftSizeD4C = Math.pow(2, 1 + Math.trunc(Math.log((4 * fs) / kFloorF0D4C + 1) / kLog2));
+  const count = Math.trunc(Math.min(kUpperLimit, fs / 2 - kFrequencyInterval) / kFrequencyInterval);
+  const windowLength = Math.trunc((kFrequencyInterval * fftSizeD4C) / fs) * 2 + 1;
+  const window = nuttallWindow(windowLength);
+
+  const ap0 = d4cLoveTrain(x, fs, f0, temporalPositions, randn);
+
+  const coarse = new Float64Array(count + 2);
+  coarse[0] = -60;
+  coarse[count + 1] = -kMySafeGuardMinimum;
+  const coarseAxis = new Float64Array(count + 2);
+  for (let i = 0; i <= count; ++i) coarseAxis[i] = i * kFrequencyInterval;
+  coarseAxis[count + 1] = fs / 2;
+  const axis = new Float64Array(half + 1);
+  for (let i = 0; i <= half; ++i) axis[i] = (i * fs) / fftSize;
+
+  const hd = fftSizeD4C / 2;
+  const centroid = new Float64Array(hd + 1);
+  const power = new Float64Array(hd + 1);
+  const groupDelay = new Float64Array(hd + 1);
+  for (let i = 0; i < f0.length; ++i) {
+    if (f0[i] === 0 || ap0[i] <= threshold) continue;
+    const cf0 = Math.max(kFloorF0D4C, f0[i]);
+    getStaticCentroid(x, fs, cf0, fftSizeD4C, temporalPositions[i], centroid, randn);
+    getSmoothedPowerSpectrum(x, fs, cf0, fftSizeD4C, temporalPositions[i], power, randn);
+    getStaticGroupDelay(centroid, power, fs, cf0, fftSizeD4C, groupDelay);
+    getCoarseAperiodicity(groupDelay, fs, fftSizeD4C, count, window, coarse, 1);
+    for (let k = 1; k <= count; ++k) coarse[k] = Math.min(0, coarse[k] + (cf0 - 100) / 50);
+    interp1(coarseAxis, coarse, count + 2, axis, half + 1, out[i]);
+    for (let k = 0; k <= half; ++k) out[i][k] = Math.pow(10, out[i][k] / 20);
+  }
+  return out;
+}
