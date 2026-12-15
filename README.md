@@ -7,7 +7,8 @@ LPC, plus YIN pitch tracking and WAV I/O.
 The core uses no Web Audio and no Node APIs: mono `Float32Array` in, mono
 `Float32Array` of the same length out. It runs in Node and in browsers.
 
-**[Live demo](https://fuoum.github.io/Kobushi/)**: load a recording or a synthetic vowel, pick a method, listen.
+**[Live demo](https://fuoum.github.io/Kobushi/)**: opens with a flat-sung take retuned onto its melody. Drag notes
+in the pitch view to rewrite the melody, switch methods, compare the f0 curves and waveforms, or load your own recording.
 
 ## Install
 

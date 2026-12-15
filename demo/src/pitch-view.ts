@@ -1,0 +1,429 @@
+/**
+ * Pitch view: a piano-roll canvas with the melody's notes, the f0 curves
+ * (source, reference, output) and the source / output waveforms.
+ *
+ * Interaction (mouse, pen or touch):
+ *   - drag a note up or down to change its pitch (semitone steps);
+ *   - in fixed-shift mode, drag anywhere in the pitch lane to change the shift;
+ *   - click / tap without dragging to seek.
+ * Colours come from SoulWindow's timeline tokens (readTokens("--tl-")).
+ */
+
+import type { Melody, MelodyNote } from '../../bench/melody.ts';
+import type { PitchFrames } from './protocol.ts';
+
+export interface Waveform {
+  samples: Float32Array;
+  sampleRate: number;
+}
+
+export interface PitchViewData {
+  /** Seconds shown (the source's duration). */
+  duration: number;
+  source: Waveform | null;
+  sourcePitch: PitchFrames | null;
+  /** The sung take's f0, for comparison. */
+  reference: PitchFrames | null;
+  output: Waveform | null;
+  outputPitch: PitchFrames | null;
+  /** Output no longer matches the target (an edit since the last render). */
+  outputStale: boolean;
+  /** Editable notes (melody mode). */
+  melody: Melody | null;
+  /** Constant shift in semitones (fixed-shift mode), shown as a target line. */
+  shift: number | null;
+  sampleRate: number;
+}
+
+type Layer = 'notes' | 'source' | 'reference' | 'output' | 'waves';
+
+const LAYERS: { id: Layer; label: string; token: string }[] = [
+  { id: 'notes', label: 'Notes / target', token: '--tl-clip' },
+  { id: 'source', label: 'Source f0', token: '--tl-wave-mix' },
+  { id: 'reference', label: 'Sung take f0', token: '--tl-snap' },
+  { id: 'output', label: 'Output f0', token: '--tl-pitch' },
+  { id: 'waves', label: 'Waveforms', token: '--tl-wave-vocal' },
+];
+
+const NOTE_NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
+const BLACK_KEYS = new Set([1, 3, 6, 8, 10]);
+const RULER = 20;
+const GUTTER = 40;
+const WAVE_H = 44;
+const GAP = 6;
+
+const hzToMidi = (f: number) => 69 + 12 * Math.log2(f / 440);
+
+export interface PitchView {
+  root: HTMLElement;
+  update(patch: Partial<PitchViewData>): void;
+  setColors(colors: Record<string, string>): void;
+  setPlayhead(seconds: number | null): void;
+}
+
+export function createPitchView(opts: {
+  onNotesChange: (notes: MelodyNote[]) => void;
+  onShiftChange: (semitones: number) => void;
+  onSeek: (seconds: number) => void;
+}): PitchView {
+  const data: PitchViewData = {
+    duration: 1,
+    source: null,
+    sourcePitch: null,
+    reference: null,
+    output: null,
+    outputPitch: null,
+    outputStale: false,
+    melody: null,
+    shift: null,
+    sampleRate: 44100,
+  };
+  const shown: Record<Layer, boolean> = { notes: true, source: true, reference: true, output: true, waves: true };
+  let colors: Record<string, string> = {};
+  let playhead: number | null = null;
+  let range = { lo: 48, hi: 72 };
+  let drag:
+    | { kind: 'note'; index: number; y0: number; midi0: number; moved: boolean }
+    | { kind: 'shift'; y0: number; shift0: number; moved: boolean }
+    | { kind: 'seek'; x0: number; y0: number }
+    | null = null;
+
+  // ── DOM ──
+  const root = document.createElement('div');
+  root.className = 'kb-pv';
+  const legend = document.createElement('div');
+  legend.className = 'kb-pv-legend';
+  for (const l of LAYERS) {
+    const label = document.createElement('label');
+    label.className = 'sw-check';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.className = 'sw-check-input';
+    box.checked = true;
+    box.addEventListener('change', () => {
+      shown[l.id] = box.checked;
+      if (l.id === 'waves') resize();
+      else draw();
+    });
+    const sw = document.createElement('span');
+    sw.className = 'kb-pv-swatch';
+    sw.style.background = `var(${l.token})`;
+    const text = document.createElement('span');
+    text.className = 'sw-check-text';
+    text.textContent = l.label;
+    label.append(box, sw, text);
+    legend.append(label);
+  }
+  const hint = document.createElement('div');
+  hint.className = 'ds-muted kb-pv-hint';
+  const wrap = document.createElement('div');
+  wrap.className = 'kb-pv-canvas';
+  const canvas = document.createElement('canvas');
+  canvas.setAttribute('role', 'img');
+  canvas.setAttribute('aria-label', 'Pitch view: notes, f0 curves and waveforms');
+  wrap.append(canvas);
+  root.append(legend, wrap, hint);
+  const ctx = canvas.getContext('2d')!;
+  const font = `11px ${getComputedStyle(document.body).fontFamily}`;
+
+  // ── Geometry ──
+  let W = 0;
+  let pitchH = 280;
+  const height = () => RULER + pitchH + (shown.waves ? GAP + 2 * WAVE_H + GAP : 0);
+  const xOf = (t: number) => GUTTER + (t / data.duration) * (W - GUTTER - 4);
+  const tOf = (x: number) => Math.max(0, Math.min(data.duration, ((x - GUTTER) / (W - GUTTER - 4)) * data.duration));
+  const rowH = () => pitchH / (range.hi - range.lo);
+  const yOf = (midi: number) => RULER + (range.hi - midi) * rowH();
+  const noteSpan = (n: MelodyNote) => {
+    const off = data.melody?.offset ?? 0;
+    return { x0: xOf(n.start + off), x1: xOf(n.end + off) };
+  };
+
+  /**
+   * Pitch range from the notes, the source and the shifted target; f0 tracks
+   * contribute their 5th–95th percentile so octave-jump frames do not stretch
+   * the view (curves are clipped to the lane).
+   */
+  function computeRange(): void {
+    let lo = Infinity;
+    let hi = -Infinity;
+    const add = (m: number) => {
+      lo = Math.min(lo, m);
+      hi = Math.max(hi, m);
+    };
+    const addTrack = (p: PitchFrames | null, shift: number) => {
+      if (!p) return;
+      const ms: number[] = [];
+      for (const f of p.f0) if (f > 0) ms.push(hzToMidi(f) + shift);
+      if (ms.length === 0) return;
+      ms.sort((a, b) => a - b);
+      add(ms[Math.floor(ms.length * 0.05)]);
+      add(ms[Math.floor(ms.length * 0.95)]);
+    };
+    for (const n of data.melody?.notes ?? []) add(n.midi);
+    addTrack(data.sourcePitch, 0);
+    if (data.shift !== null) addTrack(data.sourcePitch, data.shift);
+    if (!data.melody) addTrack(data.outputPitch, 0);
+    if (!Number.isFinite(lo)) [lo, hi] = [57, 69];
+    lo = Math.floor(lo) - 1;
+    hi = Math.ceil(hi) + 2;
+    if (hi - lo < 12) {
+      const mid = (hi + lo) / 2;
+      lo = Math.floor(mid - 6);
+      hi = lo + 12;
+    }
+    range = { lo, hi };
+  }
+
+  function resize(): void {
+    const dpr = window.devicePixelRatio || 1;
+    W = wrap.clientWidth;
+    pitchH = W < 600 ? 240 : 300;
+    const H = height();
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    canvas.style.height = `${H}px`;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    draw();
+  }
+
+  // ── Drawing ──
+  function drawCurve(p: PitchFrames, shift: number, color: string, width: number, alpha: number, dash: number[] = []): void {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.globalAlpha = alpha;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    let prev = NaN; // previous frame's pitch, NaN = pen up
+    for (let i = 0; i < p.f0.length; i++) {
+      const f = p.f0[i];
+      if (f <= 0) {
+        prev = NaN;
+        continue;
+      }
+      const m = hzToMidi(f) + shift;
+      const x = xOf((i * p.hop) / data.sampleRate);
+      // A jump of more than half an octave between frames is a tracking
+      // jump (octave error, voicing edge), not a glide: lift the pen.
+      if (Math.abs(m - prev) <= 6) ctx.lineTo(x, yOf(m));
+      else ctx.moveTo(x, yOf(m));
+      prev = m;
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawWave(w: Waveform, top: number, color: string, label: string): void {
+    ctx.fillStyle = colors.laneAlt;
+    ctx.fillRect(GUTTER, top, W - GUTTER, WAVE_H);
+    ctx.fillStyle = colors.rulerText;
+    ctx.fillText(label, 4, top + WAVE_H / 2 + 4);
+    const mid = top + WAVE_H / 2;
+    const n = w.samples.length;
+    const x1 = Math.min(W - 4, xOf(n / w.sampleRate));
+    const spp = n / Math.max(1, x1 - GUTTER);
+    ctx.fillStyle = color;
+    for (let x = GUTTER; x < x1; x++) {
+      const a = Math.floor((x - GUTTER) * spp);
+      const b = Math.min(n, Math.floor((x - GUTTER + 1) * spp) + 1);
+      let mn = 0;
+      let mx = 0;
+      for (let i = a; i < b; i++) {
+        const v = w.samples[i];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+      }
+      const h = (WAVE_H / 2 - 2) * Math.min(1, mx);
+      const l = (WAVE_H / 2 - 2) * Math.min(1, -mn);
+      ctx.fillRect(x, mid - h, 1, Math.max(1, h + l));
+    }
+  }
+
+  function draw(): void {
+    if (W === 0 || !colors.bg) return;
+    const H = height();
+    ctx.font = font;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = colors.bg;
+    ctx.fillRect(0, 0, W, H);
+
+    // Piano-roll rows and octave lines.
+    const rh = rowH();
+    for (let m = range.lo; m < range.hi; m++) {
+      const y = yOf(m + 1);
+      if (BLACK_KEYS.has(((m % 12) + 12) % 12)) {
+        ctx.fillStyle = colors.laneAlt;
+        ctx.fillRect(GUTTER, y, W - GUTTER, rh);
+      }
+      if (m % 12 === 0) {
+        ctx.fillStyle = colors.laneBorder;
+        ctx.fillRect(GUTTER, yOf(m) - 0.5, W - GUTTER, 1);
+        ctx.fillStyle = colors.rulerText;
+        ctx.fillText(`C${m / 12 - 1}`, 4, yOf(m) - 2);
+      }
+    }
+
+    // Ruler with beats (melody) or seconds.
+    ctx.fillStyle = colors.ruler;
+    ctx.fillRect(0, 0, W, RULER);
+    const melody = data.melody;
+    if (melody) {
+      const beat = 60 / melody.bpm;
+      for (let k = 0, t = melody.offset; t < data.duration; k++, t = melody.offset + k * beat) {
+        if (t < 0) continue;
+        const x = xOf(t);
+        ctx.fillStyle = k % 4 === 0 ? colors.downbeat : colors.beat;
+        ctx.fillRect(x, RULER, 1, pitchH);
+        if (k % 4 === 0) {
+          ctx.fillStyle = colors.rulerText;
+          ctx.fillText(String(k / 4 + 1), x + 3, 14);
+        }
+      }
+    } else {
+      const step = data.duration > 20 ? 5 : 1;
+      for (let t = 0; t <= data.duration; t += step) {
+        const x = xOf(t);
+        ctx.fillStyle = colors.beat;
+        ctx.fillRect(x, RULER, 1, pitchH);
+        ctx.fillStyle = colors.rulerText;
+        ctx.fillText(`${t}s`, x + 3, 14);
+      }
+    }
+
+    // Target, curves: clipped to the pitch lane.
+    const thin = W < 600;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(GUTTER, RULER, W - GUTTER, pitchH);
+    ctx.clip();
+    if (shown.notes && melody) {
+      for (const [i, n] of melody.notes.entries()) {
+        const { x0, x1 } = noteSpan(n);
+        const y = yOf(n.midi + 0.5);
+        const active = drag?.kind === 'note' && drag.index === i;
+        ctx.fillStyle = active ? colors.clipSelected : colors.clip;
+        ctx.fillRect(x0 + 1, y + 1, Math.max(2, x1 - x0 - 2), rh - 2);
+        ctx.strokeStyle = colors.clipHead;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x0 + 1.5, y + 1.5, Math.max(1, x1 - x0 - 3), rh - 3);
+        if (x1 - x0 > 30 && rh >= 11) {
+          ctx.fillStyle = colors.clipText;
+          ctx.fillText(`${NOTE_NAMES[((n.midi % 12) + 12) % 12]}${Math.floor(n.midi / 12) - 1}`, x0 + 6, y + rh / 2 + 4);
+        }
+      }
+    }
+    if (shown.notes && data.shift !== null && data.sourcePitch) {
+      drawCurve(data.sourcePitch, data.shift, colors.clip, 3, 0.6, [6, 4]);
+    }
+    if (shown.reference && data.reference) drawCurve(data.reference, 0, colors.snap, thin ? 1 : 1.5, 0.8);
+    if (shown.source && data.sourcePitch) drawCurve(data.sourcePitch, 0, colors.waveMix, thin ? 1 : 1.5, 0.8);
+    if (shown.output && data.outputPitch) drawCurve(data.outputPitch, 0, colors.pitch, thin ? 1.5 : 2, data.outputStale ? 0.35 : 1);
+    ctx.restore();
+
+    // Waveforms.
+    if (shown.waves) {
+      const top = RULER + pitchH + GAP;
+      if (data.source) drawWave(data.source, top, colors.waveMix, 'in');
+      if (data.output) drawWave(data.output, top + WAVE_H + GAP, colors.waveVocal, 'out');
+    }
+
+    if (playhead !== null) {
+      ctx.fillStyle = colors.playhead;
+      ctx.fillRect(Math.round(xOf(playhead)), 0, 2, H);
+    }
+  }
+
+  // ── Interaction ──
+  function local(ev: PointerEvent): { x: number; y: number } {
+    const r = canvas.getBoundingClientRect();
+    return { x: ev.clientX - r.left, y: ev.clientY - r.top };
+  }
+  function noteAt(x: number, y: number): number {
+    const notes = data.melody?.notes;
+    if (!shown.notes || !notes) return -1;
+    const rh = rowH();
+    for (let i = 0; i < notes.length; i++) {
+      const { x0, x1 } = noteSpan(notes[i]);
+      const yc = yOf(notes[i].midi);
+      if (x >= x0 && x <= x1 && Math.abs(y - yc) <= Math.max(rh / 2, 8)) return i;
+    }
+    return -1;
+  }
+  const inPitchLane = (y: number) => y >= RULER && y < RULER + pitchH;
+
+  canvas.addEventListener('pointerdown', (ev) => {
+    const { x, y } = local(ev);
+    canvas.setPointerCapture(ev.pointerId);
+    const i = inPitchLane(y) ? noteAt(x, y) : -1;
+    if (i >= 0) drag = { kind: 'note', index: i, y0: y, midi0: data.melody!.notes[i].midi, moved: false };
+    else if (inPitchLane(y) && data.shift !== null && shown.notes) drag = { kind: 'shift', y0: y, shift0: data.shift, moved: false };
+    else drag = { kind: 'seek', x0: x, y0: y };
+    draw();
+  });
+  canvas.addEventListener('pointermove', (ev) => {
+    const { x, y } = local(ev);
+    if (!drag) {
+      canvas.style.cursor = inPitchLane(y) && (noteAt(x, y) >= 0 || data.shift !== null) ? 'ns-resize' : 'pointer';
+      return;
+    }
+    if (drag.kind === 'seek') return;
+    const d = Math.round((drag.y0 - y) / rowH());
+    if (drag.kind === 'note') {
+      const note = data.melody!.notes[drag.index];
+      const midi = drag.midi0 + d;
+      if (midi !== note.midi) {
+        note.midi = midi;
+        drag.moved = midi !== drag.midi0;
+        range = { lo: Math.min(range.lo, midi - 1), hi: Math.max(range.hi, midi + 2) };
+        draw();
+      }
+    } else {
+      const shift = Math.max(-24, Math.min(24, drag.shift0 + d));
+      if (shift !== data.shift) {
+        data.shift = shift;
+        drag.moved = shift !== drag.shift0;
+        draw();
+      }
+    }
+  });
+  const end = (ev: PointerEvent) => {
+    if (!drag) return;
+    const { x, y } = local(ev);
+    const d = drag;
+    drag = null;
+    if (d.kind === 'note' && d.moved) opts.onNotesChange(data.melody!.notes.map((n) => ({ ...n })));
+    else if (d.kind === 'shift' && d.moved) opts.onShiftChange(data.shift!);
+    else if (Math.abs(y - d.y0) < 4) opts.onSeek(tOf(x));
+    draw();
+  };
+  canvas.addEventListener('pointerup', end);
+  canvas.addEventListener('pointercancel', end);
+
+  new ResizeObserver(resize).observe(wrap);
+
+  return {
+    root,
+    update(patch) {
+      Object.assign(data, patch);
+      if (patch.melody) data.melody = { ...patch.melody, notes: patch.melody.notes.map((n) => ({ ...n })) };
+      hint.textContent = data.melody
+        ? 'Drag a note up or down to change the melody. Click to seek.'
+        : data.shift !== null
+          ? 'Drag up or down in the pitch lane to change the shift. Click to seek.'
+          : 'Click to seek.';
+      if (!drag) computeRange();
+      if (canvas.height / (window.devicePixelRatio || 1) !== height()) resize();
+      else draw();
+    },
+    setColors(c) {
+      colors = c;
+      draw();
+    },
+    setPlayhead(t) {
+      if (t === playhead) return;
+      playhead = t;
+      draw();
+    },
+  };
+}

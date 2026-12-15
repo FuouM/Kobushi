@@ -1,6 +1,8 @@
 /**
- * Kobushi demo: load a recording (or a synthetic vowel), pick a method and a
- * shift, listen to the result. Processing runs in a Web Worker; nothing leaves
+ * Kobushi demo: starts with the bundled sample (Kasane Teto, one lyric sung
+ * flat on C4 and to the melody) retuned onto the melody. Drag notes in the
+ * pitch view to change the melody; the take is re-rendered in a Web Worker.
+ * Any audio file or a synthetic vowel can be loaded instead. Nothing leaves
  * the page.
  */
 
@@ -8,13 +10,19 @@ import 'bootstrap-icons/font/bootstrap-icons.css';
 import 'soulwindow/css';
 import 'soulwindow/css/pro/daw.css';
 import './app.css';
-import { createSoulWindow } from 'soulwindow/runtime';
+import { createSoulWindow, readTokens } from 'soulwindow/runtime';
 import * as v from 'soulwindow/vanilla';
 import { synthVoice, decodeWav, encodeWav, toMono, PITCH_SHIFT_METHODS, type PitchShiftMethod } from '../../src/index.ts';
-import type { WorkerRequest, WorkerResponse } from './protocol.ts';
+import type { Melody } from '../../bench/melody.ts';
+import type { PitchFrames, ShiftTarget, WorkerRequest, WorkerResponse } from './protocol.ts';
+import { createPitchView } from './pitch-view.ts';
 import { SW_OPTIONS } from './sw-options.ts';
+import flatTakeUrl from '../../test/fixtures/teto-apple/flat-c4.wav?url';
+import sungTakeUrl from '../../test/fixtures/teto-apple/sung.wav?url';
+import melodyJson from '../../test/fixtures/teto-apple/melody.json';
 
 const sw = createSoulWindow(SW_OPTIONS);
+const MELODY: Melody = melodyJson;
 
 const METHOD_LABELS: Record<PitchShiftMethod, string> = {
   psola: 'TD-PSOLA (keeps formants)',
@@ -26,12 +34,11 @@ const METHOD_LABELS: Record<PitchShiftMethod, string> = {
 
 // ── Worker ────────────────────────────────────────────────────────────────
 
-type Pending = { resolve: (r: WorkerResponse) => void };
 const worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
-const pending = new Map<number, Pending>();
+const pending = new Map<number, (r: WorkerResponse) => void>();
 let nextId = 1;
 worker.addEventListener('message', (ev: MessageEvent<WorkerResponse>) => {
-  pending.get(ev.data.id)?.resolve(ev.data);
+  pending.get(ev.data.id)?.(ev.data);
   pending.delete(ev.data.id);
 });
 
@@ -42,10 +49,8 @@ function run<K extends WorkerRequest['kind']>(
   const id = nextId++;
   const samples = req.samples.slice();
   const { promise, resolve, reject } = Promise.withResolvers<Extract<WorkerResponse, { kind: K }>>();
-  pending.set(id, {
-    // The worker answers each id with its request's kind, or 'error'.
-    resolve: (r) => (r.kind === 'error' ? reject(new Error(r.message)) : resolve(r as Extract<WorkerResponse, { kind: K }>)),
-  });
+  // The worker answers each id with its request's kind, or 'error'.
+  pending.set(id, (r) => (r.kind === 'error' ? reject(new Error(r.message)) : resolve(r as Extract<WorkerResponse, { kind: K }>)));
   worker.postMessage({ ...req, id, samples }, [samples.buffer]);
   return promise;
 }
@@ -63,10 +68,13 @@ function h<K extends keyof HTMLElementTagNameMap>(
 }
 
 /** `.ds-settings-row` markup (same as SettingsRow in soulwindow/solid). */
-function settingsRow(label: string, control: HTMLElement, desc?: string): HTMLDivElement {
-  const left = h('div', { className: 'ds-settings-row-label' }, h('div', { className: 'ds-label' }, label));
-  if (desc) left.append(h('div', { className: 'ds-muted ds-settings-row-desc' }, desc));
-  return h('div', { className: 'ds-settings-row' }, left, h('div', { className: 'ds-settings-row-control' }, control));
+function settingsRow(label: string, control: HTMLElement): HTMLDivElement {
+  return h(
+    'div',
+    { className: 'ds-settings-row' },
+    h('div', { className: 'ds-settings-row-label' }, h('div', { className: 'ds-label' }, label)),
+    h('div', { className: 'ds-settings-row-control' }, control),
+  );
 }
 
 function errorText(e: unknown): string {
@@ -86,7 +94,6 @@ const themeSwitch = v.segmented({
   ],
   onChange: (id) => sw.setTheme(id),
 });
-sw.subscribe((s) => themeSwitch.set(s.themePref));
 
 const header = h(
   'header',
@@ -95,7 +102,7 @@ const header = h(
     'div',
     {},
     h('h1', { className: 'kb-title' }, 'Kobushi'),
-    h('p', { className: 'ds-muted kb-sub' }, 'Voice pitch shifting with classic algorithms, in plain TypeScript. Everything runs in this page; nothing is uploaded.'),
+    h('p', { className: 'ds-muted kb-sub' }, 'Voice pitch shifting with classic algorithms, in plain TypeScript. Everything runs in this page.'),
   ),
   themeSwitch,
 );
@@ -103,64 +110,70 @@ const header = h(
 // ── Source ────────────────────────────────────────────────────────────────
 
 const fileInput = h('input', { type: 'file', accept: 'audio/*,.wav', hidden: true });
-const drop = v.dropZone({ text: 'Drop an audio file here, or click to choose one', icon: 'file-earmark-music' });
-drop.tabIndex = 0;
-drop.setAttribute('role', 'button');
-drop.addEventListener('click', () => fileInput.click());
-drop.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Enter' || ev.key === ' ') {
-    ev.preventDefault();
-    fileInput.click();
-  }
-});
-drop.addEventListener('dragover', (ev) => {
-  ev.preventDefault();
-  drop.setActive(true);
-});
-drop.addEventListener('dragleave', () => drop.setActive(false));
-drop.addEventListener('drop', (ev) => {
-  ev.preventDefault();
-  drop.setActive(false);
-  const f = ev.dataTransfer?.files[0];
-  if (f) void loadFile(f);
-});
 fileInput.addEventListener('change', () => {
   const f = fileInput.files?.[0];
   if (f) void loadFile(f);
   fileInput.value = '';
 });
-
 const vibrato = h('input', { type: 'checkbox', className: 'sw-check-input' });
-const synthRow = h(
-  'div',
-  { className: 'sw-row sw-wrap sw-gap-3' },
-  v.button({ text: 'Use synthetic voice', icon: 'soundwave', onClick: useSynth }),
-  h('label', { className: 'sw-check' }, vibrato, h('span', { className: 'sw-check-text' }, '220 Hz with ±3 % vibrato (else 150 Hz steady)')),
-);
-const srcInfo = h('div', { className: 'ds-muted' }, 'No source loaded.');
-const origAudio = h('audio', { controls: true, className: 'kb-audio' });
+const srcInfo = h('div', { className: 'ds-muted kb-info' }, 'No source loaded.');
 
 const sourceBox = v.groupBox({ title: 'Source', icon: 'mic' });
-sourceBox.body.append(drop, fileInput, synthRow, srcInfo, origAudio);
+sourceBox.body.append(
+  h(
+    'div',
+    { className: 'sw-row sw-wrap sw-gap-3' },
+    v.button({ text: 'Teto: flat C4', icon: 'mic', onClick: () => void loadTeto(true) }),
+    v.button({ text: 'Teto: sung', icon: 'music-note-beamed', onClick: () => void loadTeto(false) }),
+    v.button({ text: 'Open file…', icon: 'folder2-open', onClick: () => fileInput.click() }),
+  ),
+  h(
+    'div',
+    { className: 'sw-row sw-wrap sw-gap-3' },
+    v.button({ text: 'Synthetic vowel', icon: 'soundwave', onClick: useSynth }),
+    h('label', { className: 'sw-check' }, vibrato, h('span', { className: 'sw-check-text' }, '220 Hz ±3 % vibrato')),
+  ),
+  fileInput,
+  srcInfo,
+  h('div', { className: 'ds-muted' }, 'You can also drop an audio file anywhere on the page.'),
+);
 
 // ── Shift ─────────────────────────────────────────────────────────────────
 
-const methodSel = h('select', { className: 'input-field ds-select' });
+const methodSel = h('select', { className: 'input-field ds-select kb-method' });
 for (const m of PITCH_SHIFT_METHODS) methodSel.append(h('option', { value: m }, METHOD_LABELS[m]));
+methodSel.addEventListener('change', () => autoRender());
+
+let targetKind: ShiftTarget['kind'] = 'melody';
+const targetSwitch = v.segmented<ShiftTarget['kind']>({
+  value: targetKind,
+  ariaLabel: 'Target',
+  options: [
+    { value: 'melody', icon: 'music-note-list', text: 'Melody' },
+    { value: 'semitones', icon: 'arrows-vertical', text: 'Fixed shift' },
+  ],
+  onChange: (k) => {
+    targetKind = k;
+    syncTarget();
+    autoRender();
+  },
+});
+const targetRow = settingsRow('Target', targetSwitch);
 
 const stSlider = h('input', { type: 'range', min: '-12', max: '12', step: '1', value: '5', className: 'daw-range kb-range' });
 const stLabel = h('span', { className: 'kb-st' });
-const updateSt = (): void => {
-  const st = Number(stSlider.value);
-  stLabel.textContent = `${st > 0 ? '+' : ''}${st} st`;
-};
-stSlider.addEventListener('input', updateSt);
-updateSt();
+stSlider.addEventListener('input', () => {
+  syncTarget();
+});
+stSlider.addEventListener('change', () => autoRender());
+const semitoneRow = settingsRow('Semitones', h('div', { className: 'sw-row sw-gap-3' }, stSlider, stLabel));
 
 const limitInput = h('input', { type: 'number', min: '0', step: '5', value: '30', className: 'input-field kb-limit' });
+let autoOn = true;
+const autoToggle = v.toggle({ checked: autoOn, label: 'Re-render on every change', onChange: (on) => (autoOn = on) });
 
-const processBtn = v.button({ text: 'Process', icon: 'play-fill', variant: 'primary', disabled: true, onClick: () => void processSource() });
-const busy = v.progressBar({ ariaLabel: 'Processing', class: 'kb-busy' });
+const processBtn = v.button({ text: 'Render', icon: 'play-fill', variant: 'primary', disabled: true, onClick: () => void render() });
+const busy = v.progressBar({ ariaLabel: 'Rendering', class: 'kb-busy' });
 busy.hidden = true;
 const statusSlot = h('div');
 const timing = h('div', { className: 'ds-muted kb-timing' });
@@ -168,36 +181,110 @@ const timing = h('div', { className: 'ds-muted kb-timing' });
 const shiftBox = v.groupBox({ title: 'Shift', icon: 'sliders' });
 shiftBox.body.append(
   settingsRow('Method', methodSel),
-  settingsRow('Semitones', h('div', { className: 'sw-row sw-gap-3' }, stSlider, stLabel)),
-  settingsRow('Process at most', h('div', { className: 'sw-row sw-gap-3' }, limitInput, h('span', { className: 'ds-muted' }, 's (0 = all)'))),
+  targetRow,
+  semitoneRow,
+  settingsRow('Render at most', h('div', { className: 'sw-row sw-gap-3' }, limitInput, h('span', { className: 'ds-muted' }, 's (0 = all)'))),
+  autoToggle,
   h('div', { className: 'sw-row sw-gap-3' }, processBtn, busy),
   statusSlot,
   timing,
 );
 
-// ── Result ────────────────────────────────────────────────────────────────
+// ── Pitch view + players ──────────────────────────────────────────────────
 
+const view = createPitchView({
+  onNotesChange: (notes) => {
+    if (!source?.melody) return;
+    source.melody = { ...source.melody, notes };
+    markStale();
+    autoRender();
+  },
+  onShiftChange: (st) => {
+    stSlider.value = String(st);
+    syncTarget();
+    autoRender();
+  },
+  onSeek: (t) => {
+    for (const a of players) a.currentTime = Math.min(t, Number.isFinite(a.duration) ? a.duration : t);
+    view.setPlayhead(t);
+  },
+});
+const applyColors = () => view.setColors(readTokens('--tl-'));
+sw.subscribe((s) => {
+  themeSwitch.set(s.themePref);
+  // The theme's CSS applies on the next frame.
+  requestAnimationFrame(applyColors);
+});
+
+const origAudio = h('audio', { controls: true, className: 'kb-audio' });
 const procAudio = h('audio', { controls: true, className: 'kb-audio' });
+const refAudio = h('audio', { controls: true, className: 'kb-audio', src: sungTakeUrl });
+const players = [origAudio, procAudio, refAudio];
+const player = (label: string, audio: HTMLAudioElement) => h('div', { className: 'kb-player' }, h('div', { className: 'ds-label' }, label), audio);
+const refPlayer = player('Sung take (reference)', refAudio);
 const download = h('a', { className: 'win-button', hidden: true }, v.iconText('download', 'Download WAV'));
-const resultBox = v.groupBox({ title: 'Result', icon: 'headphones' });
-resultBox.body.append(procAudio, h('div', { className: 'sw-row' }, download));
+
+const viewBox = v.groupBox({ title: 'Pitch', icon: 'graph-up', actions: [download] });
+viewBox.body.append(
+  view.root,
+  h('div', { className: 'kb-players' }, player('Source', origAudio), player('Output', procAudio), refPlayer),
+);
+
+// Playhead follows whichever player is running.
+let playingAudio: HTMLAudioElement | null = null;
+for (const a of players) {
+  a.addEventListener('play', () => {
+    for (const b of players) if (b !== a) b.pause();
+    playingAudio = a;
+    requestAnimationFrame(tick);
+  });
+  a.addEventListener('pause', () => view.setPlayhead(a.currentTime));
+}
+function tick(): void {
+  if (!playingAudio || playingAudio.paused) return;
+  view.setPlayhead(playingAudio.currentTime);
+  requestAnimationFrame(tick);
+}
 
 const footer = h(
   'p',
   { className: 'ds-muted kb-footer' },
   'TD-PSOLA (Moulines & Charpentier 1990), WSOLA (Verhelst & Roelands 1993), phase vocoder with identity phase locking ' +
     '(Laroche & Dolson 1999), envelope-corrected phase vocoder, LPC residual shifting (Makhoul 1975); f0 by YIN ' +
-    '(de Cheveigné & Kawahara 2002). ',
+    '(de Cheveigné & Kawahara 2002). Sample voice: Kasane Teto. ',
   h('a', { href: 'https://github.com/FuouM/Kobushi' }, 'Source on GitHub'),
 );
 
-document
-  .getElementById('app')!
-  .append(h('main', { className: 'kb-main' }, header, sourceBox.root, shiftBox.root, resultBox.root, footer));
+const main = h(
+  'main',
+  { className: 'kb-main' },
+  header,
+  h('div', { className: 'kb-controls' }, sourceBox.root, shiftBox.root),
+  viewBox.root,
+  footer,
+);
+document.getElementById('app')!.append(main);
+applyColors();
+
+// Drop a file anywhere.
+document.addEventListener('dragover', (ev) => {
+  ev.preventDefault();
+  main.classList.add('kb-dragging');
+});
+document.addEventListener('dragleave', (ev) => {
+  if (ev.relatedTarget === null) main.classList.remove('kb-dragging');
+});
+document.addEventListener('drop', (ev) => {
+  ev.preventDefault();
+  main.classList.remove('kb-dragging');
+  const f = ev.dataTransfer?.files[0];
+  if (f) void loadFile(f);
+});
 
 // ── State ─────────────────────────────────────────────────────────────────
 
-let source: { samples: Float32Array; sampleRate: number; name: string } | null = null;
+let source: { samples: Float32Array; sampleRate: number; name: string; melody?: Melody } | null = null;
+let referencePitch: PitchFrames | null = null;
 const urls = new Map<HTMLAudioElement, string>();
 
 function setStatus(text: string, tone: 'info' | 'error' = 'info'): void {
@@ -213,15 +300,54 @@ function play(audio: HTMLAudioElement, wav: Uint8Array): string {
   return url;
 }
 
-async function setSource(samples: Float32Array, sampleRate: number, name: string): Promise<void> {
-  source = { samples, sampleRate, name };
+const melodyMode = () => source?.melody !== undefined && targetKind === 'melody';
+
+/** Show the controls and the view's target for the current mode. */
+function syncTarget(): void {
+  const st = Number(stSlider.value);
+  stLabel.textContent = `${st > 0 ? '+' : ''}${st} st`;
+  targetRow.hidden = source?.melody === undefined;
+  semitoneRow.hidden = melodyMode();
+  view.update({ melody: melodyMode() ? source!.melody! : null, shift: melodyMode() ? null : st });
+}
+
+function markStale(): void {
+  view.update({ outputStale: true });
+}
+
+async function setSource(samples: Float32Array, sampleRate: number, name: string, melody?: Melody): Promise<void> {
+  source = { samples, sampleRate, name, melody };
+  procAudio.removeAttribute('src');
+  download.hidden = true;
+  refPlayer.hidden = !melody;
   play(origAudio, encodeWav(samples, sampleRate, 'pcm16'));
   const info = `${name}: ${(samples.length / sampleRate).toFixed(2)} s @ ${sampleRate} Hz`;
   srcInfo.textContent = `${info}, median f0 …`;
   processBtn.disabled = false;
   setStatus('');
-  const { f0 } = await run<'analyze'>({ kind: 'analyze', samples, sampleRate });
-  if (source.samples === samples) srcInfo.textContent = `${info}, median f0 ${Number.isFinite(f0) ? `${f0.toFixed(1)} Hz` : 'n/a'}`;
+  timing.textContent = '';
+  view.update({
+    duration: samples.length / sampleRate,
+    sampleRate,
+    source: { samples, sampleRate },
+    sourcePitch: null,
+    reference: melody ? referencePitch : null,
+    output: null,
+    outputPitch: null,
+    outputStale: false,
+  });
+  syncTarget();
+  view.setPlayhead(null);
+  const a = await run<'analyze'>({ kind: 'analyze', samples, sampleRate });
+  if (source.samples !== samples) return;
+  srcInfo.textContent = `${info}, median f0 ${Number.isFinite(a.f0) ? `${a.f0.toFixed(1)} Hz` : 'n/a'}`;
+  view.update({ sourcePitch: a.pitch });
+  if (melody && !referencePitch) {
+    const res = await fetch(sungTakeUrl);
+    const w = decodeWav(await res.arrayBuffer());
+    referencePitch = (await run<'analyze'>({ kind: 'analyze', samples: toMono(w.channels), sampleRate: w.sampleRate })).pitch;
+    if (source.samples === samples) view.update({ reference: referencePitch });
+  }
 }
 
 /** WAV goes through the library's decoder; other formats through the browser's. */
@@ -252,6 +378,21 @@ async function loadFile(f: File): Promise<void> {
   }
 }
 
+/** The bundled sample. The flat take carries the melody (aligned to its timing). */
+async function loadTeto(flat: boolean): Promise<void> {
+  const name = flat ? 'Teto, flat C4' : 'Teto, sung';
+  setStatus(`Loading ${name}…`);
+  try {
+    const res = await fetch(flat ? flatTakeUrl : sungTakeUrl);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const w = decodeWav(await res.arrayBuffer());
+    await setSource(toMono(w.channels), w.sampleRate, name, flat ? MELODY : undefined);
+    if (flat) await render();
+  } catch (e: unknown) {
+    setStatus(`Could not load ${name}: ${errorText(e)}`, 'error');
+  }
+}
+
 function useSynth(): void {
   const vib = vibrato.checked;
   const s = synthVoice({ sampleRate: 44100, f0: vib ? 220 : 150, vibratoDepth: vib ? 0.03 : 0 });
@@ -260,34 +401,64 @@ function useSynth(): void {
   );
 }
 
-async function processSource(): Promise<void> {
+// ── Rendering ─────────────────────────────────────────────────────────────
+
+let rendering = false;
+let rerender = false;
+
+function autoRender(): void {
   if (!source) return;
+  markStale();
+  if (autoOn) void render();
+}
+
+async function render(): Promise<void> {
+  if (!source) return;
+  if (rendering) {
+    rerender = true;
+    return;
+  }
+  rendering = true;
   const src = source;
   const method = methodSel.value as PitchShiftMethod;
   const st = Number(stSlider.value);
+  const target: ShiftTarget = melodyMode() ? { kind: 'melody', melody: src.melody! } : { kind: 'semitones', semitones: st };
+  const targetText = target.kind === 'melody' ? 'retuned to the melody' : `${st > 0 ? '+' : ''}${st} st`;
   const limitS = Number(limitInput.value);
   const samples =
     limitS > 0 && src.samples.length > limitS * src.sampleRate ? src.samples.subarray(0, Math.round(limitS * src.sampleRate)) : src.samples;
   const secs = samples.length / src.sampleRate;
-  processBtn.disabled = true;
   busy.hidden = false;
-  setStatus(`Processing ${secs.toFixed(1)} s with ${method}…`);
   try {
-    const r = await run<'shift'>({ kind: 'shift', samples, sampleRate: src.sampleRate, semitones: st, method });
+    const r = await run<'shift'>({ kind: 'shift', samples, sampleRate: src.sampleRate, target, method });
+    if (source !== src) return;
     const wav = encodeWav(r.output, src.sampleRate, 'pcm16');
+    const wasPlaying = !procAudio.paused;
+    const at = procAudio.currentTime;
     download.href = play(procAudio, wav);
-    const base = src.name.replace(/\.[^.]+$/, '').replace(/[^\w.-]+/g, '_');
-    download.download = `${base}_${method}_${st >= 0 ? '+' : ''}${st}st.wav`;
+    if (wasPlaying) {
+      procAudio.currentTime = at;
+      void procAudio.play();
+    }
+    const base = src.name.replace(/[^\w.-]+/g, '_');
+    download.download = `${base}_${method}_${target.kind === 'melody' ? 'melody' : `${st >= 0 ? '+' : ''}${st}st`}.wav`;
     download.hidden = false;
+    view.update({ output: { samples: r.output, sampleRate: src.sampleRate }, outputPitch: r.pitch, outputStale: rerender });
     timing.textContent =
-      `${method}, ${st > 0 ? '+' : ''}${st} st: ${r.ms.toFixed(0)} ms for ${secs.toFixed(2)} s ` +
+      `${method}, ${targetText}: ${r.ms.toFixed(0)} ms for ${secs.toFixed(2)} s ` +
       `(${(r.ms / secs).toFixed(0)} ms per second of audio). Output median f0 ${Number.isFinite(r.f0) ? `${r.f0.toFixed(1)} Hz` : 'n/a'}` +
       (r.peak > 0.999 ? `; peak ${r.peak.toFixed(2)} normalised.` : '.');
     setStatus('');
   } catch (e: unknown) {
     setStatus(`Error: ${errorText(e)}`, 'error');
   } finally {
-    processBtn.disabled = false;
+    rendering = false;
     busy.hidden = true;
+    if (rerender) {
+      rerender = false;
+      void render();
+    }
   }
 }
+
+void loadTeto(true);

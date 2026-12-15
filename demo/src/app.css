@@ -1,14 +1,24 @@
 @layer app {
   .kb-main {
-    max-width: 760px;
+    max-width: 1200px;
     margin: 0 auto;
     padding: var(--sw-space-5, 16px);
     display: flex;
     flex-direction: column;
     gap: var(--sw-space-4, 12px);
+    min-width: 0;
+  }
+  /* Components set display: flex/grid, which would override the hidden attribute. */
+  .kb-main [hidden] {
+    display: none;
+  }
+  .kb-main.kb-dragging {
+    outline: 2px dashed var(--sys-accent);
+    outline-offset: 4px;
   }
   .kb-header {
     display: flex;
+    flex-wrap: wrap;
     align-items: flex-start;
     justify-content: space-between;
     gap: var(--sw-space-4, 12px);
@@ -20,15 +30,38 @@
   .kb-sub {
     margin: 2px 0 0;
   }
+
+  /* Source and Shift side by side on wide screens, stacked below 900px. */
+  .kb-controls {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
+    gap: var(--sw-space-4, 12px);
+    align-items: start;
+  }
+  @media (max-width: 900px) {
+    .kb-controls {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  .kb-controls > .group-box {
+    margin: 0;
+    min-width: 0;
+  }
   .group-box > * + * {
     margin-top: var(--sw-space-3, 8px);
   }
-  .kb-audio {
-    display: block;
-    width: 100%;
+  .kb-info {
+    overflow-wrap: anywhere;
+  }
+  .kb-method {
+    max-width: 100%;
+  }
+  .ds-settings-row-control {
+    min-width: 0;
+    max-width: 100%;
   }
   .kb-range {
-    width: 240px;
+    width: min(240px, 50vw);
   }
   .kb-st {
     min-width: 4.5em;
@@ -49,10 +82,53 @@
   .kb-footer {
     margin: 0;
   }
-  [data-layout^="mobile"] .kb-header {
-    flex-direction: column;
+
+  /* Pitch view */
+  .kb-pv-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sw-space-2, 6px) var(--sw-space-4, 12px);
   }
-  [data-layout^="mobile"] .kb-range {
+  .kb-pv-swatch {
+    display: inline-block;
+    width: 12px;
+    height: 4px;
+    margin-right: 4px;
+    vertical-align: middle;
+  }
+  .kb-pv-canvas {
+    width: 100%;
+    min-width: 0;
+    border: 1px solid var(--tl-lane-border);
+  }
+  .kb-pv-canvas canvas {
+    display: block;
+    width: 100%;
+    touch-action: none;
+  }
+  .kb-players {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: var(--sw-space-3, 8px) var(--sw-space-4, 12px);
+  }
+  .kb-player[hidden] {
+    display: none;
+  }
+  .kb-audio {
+    display: block;
+    width: 100%;
+    margin-top: 2px;
+  }
+
+  [data-layout^="mobile"] .kb-main {
+    padding: var(--sw-space-3, 8px);
+  }
+  [data-layout^="mobile"] .ds-settings-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  [data-layout^="mobile"] .kb-range,
+  [data-layout^="mobile"] .kb-method {
     width: 100%;
   }
 }

@@ -1,19 +1,30 @@
 /** Runs analysis and pitch shifting off the main thread. */
 
-import { pitchShift, yin, medianVoicedF0 } from '../../src/index.ts';
-import type { WorkerRequest, WorkerResponse } from './protocol.ts';
+import { pitchShift, medianVoicedF0 } from '../../src/index.ts';
+import { f0Track } from '../../bench/metrics.ts';
+import { melodyF0, retuneCurve } from '../../bench/melody.ts';
+import type { PitchFrames, WorkerRequest, WorkerResponse } from './protocol.ts';
 
-/** Median voiced f0 of the first 20 s (NaN when nothing is voiced). */
-function medianF0(x: Float32Array, sr: number): number {
-  return medianVoicedF0(yin(x.subarray(0, Math.min(x.length, sr * 20)), sr, { fmin: 50, fmax: 900 }));
+/** f0 track (the benchmark's analysis) as frames with 0 = unvoiced, plus its median. */
+function analyze(x: Float32Array, sr: number): { f0: number; pitch: PitchFrames } {
+  const track = f0Track(x, sr);
+  const f0 = new Float32Array(track.f0.length);
+  for (let i = 0; i < f0.length; i++) f0[i] = track.voiced[i] ? track.f0[i] : 0;
+  return { f0: medianVoicedF0(track), pitch: { f0, hop: track.hop } };
 }
 
 function handle(req: WorkerRequest): { res: WorkerResponse; transfer: Transferable[] } {
   if (req.kind === 'analyze') {
-    return { res: { id: req.id, kind: 'analyze', f0: medianF0(req.samples, req.sampleRate) }, transfer: [] };
+    const a = analyze(req.samples, req.sampleRate);
+    return { res: { id: req.id, kind: 'analyze', ...a }, transfer: [a.pitch.f0.buffer] };
   }
   const t0 = performance.now();
-  const output = pitchShift(req.samples, req.sampleRate, req.semitones, { method: req.method });
+  const { samples, sampleRate, target } = req;
+  const semitones =
+    target.kind === 'semitones'
+      ? target.semitones
+      : retuneCurve(f0Track(samples, sampleRate), melodyF0(target.melody, sampleRate, samples.length));
+  const output = pitchShift(samples, sampleRate, semitones, { method: req.method });
   const ms = performance.now() - t0;
   let peak = 0;
   for (let i = 0; i < output.length; i++) peak = Math.max(peak, Math.abs(output[i]));
@@ -21,9 +32,10 @@ function handle(req: WorkerRequest): { res: WorkerResponse; transfer: Transferab
     const g = 0.999 / peak;
     for (let i = 0; i < output.length; i++) output[i] *= g;
   }
+  const a = analyze(output, sampleRate);
   return {
-    res: { id: req.id, kind: 'shift', output, ms, peak, f0: medianF0(output, req.sampleRate) },
-    transfer: [output.buffer],
+    res: { id: req.id, kind: 'shift', output, ms, peak, ...a },
+    transfer: [output.buffer, a.pitch.f0.buffer],
   };
 }
 
