@@ -194,10 +194,6 @@ const timing = h('div', { className: 'ds-muted kb-timing' });
 
 const shiftBox = v.groupBox({ title: 'Shift', icon: 'sliders' });
 shiftBox.body.append(
-  h('div', { className: 'ds-label' }, 'Method'),
-  methodList.el,
-  h('div', { className: 'ds-label' }, 'Pitch tracker'),
-  f0List.el,
   targetRow,
   semitoneRow,
   settingsRow('Render at most', h('div', { className: 'sw-row sw-gap-3' }, limitInput, h('span', { className: 'ds-muted' }, 's (0 = all)'))),
@@ -326,12 +322,18 @@ const footer = h(
   h('a', { href: 'https://github.com/FuouM/Kobushi' }, 'Source on GitHub'),
 );
 
+const algoBox = v.groupBox({ title: 'Algorithms', icon: 'cpu' });
+const picker = (label: string, el: HTMLElement) =>
+  h('section', { className: 'kb-algo' }, h('div', { className: 'ds-label' }, label), el);
+algoBox.body.append(h('div', { className: 'kb-algos' }, picker('Pitch shifter', methodList.el), picker('Pitch tracker', f0List.el)));
+
 const main = h(
   'main',
   { className: 'kb-main' },
   header,
   viewBox.root,
   h('div', { className: 'kb-controls' }, sourceBox.root, shiftBox.root),
+  algoBox.root,
   footer,
 );
 document.getElementById('app')!.append(main);

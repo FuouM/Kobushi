@@ -53,15 +53,30 @@
   .kb-info {
     overflow-wrap: anywhere;
   }
+  /* Algorithms: shifter and tracker pickers side by side when there is room. */
+  .kb-algos {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 540px), 1fr));
+    gap: var(--sw-space-4, 12px);
+  }
+  .kb-algo {
+    container-type: inline-size;
+    min-width: 0;
+  }
+  .kb-algo > * + * {
+    margin-top: var(--sw-space-2, 4px);
+  }
   /* Choice list + details (TODO(soulwindow): list primitive). */
   .kb-choice {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+    grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
     gap: var(--sw-space-3, 8px);
     align-items: start;
   }
-  [data-layout^='mobile'] .kb-choice {
-    grid-template-columns: minmax(0, 1fr);
+  @container (max-width: 440px) {
+    .kb-choice {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
   .kb-choice-list {
     display: flex;
@@ -77,10 +92,17 @@
   }
   .kb-choice-option {
     display: flex;
-    flex-direction: column;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    column-gap: var(--sw-space-3, 8px);
     padding: 3px var(--sw-space-3, 8px);
     cursor: pointer;
-    line-height: 1.25;
+    line-height: 1.3;
+  }
+  .kb-choice-name {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .kb-choice-option:hover {
     background: var(--sys-hover-bg);
@@ -101,6 +123,7 @@
     border: 1px solid var(--sys-border-light);
     padding: var(--sw-space-3, 8px);
     min-width: 0;
+    overflow-wrap: anywhere;
   }
   .kb-choice-title {
     font-weight: 600;
