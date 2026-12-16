@@ -48,6 +48,32 @@ export interface HnmOptions {
   maxVoicedFrequency?: number;
   /** f0 track (required). */
   f0Track?: F0Track;
+  /** Unvoiced harmonics in a row that end the voiced band (fix Fm). Default 2. */
+  voicingMisses?: number;
+  /**
+   * Formant shift as a frequency ratio: the new harmonics read the envelope
+   * at f/formantShift (1.2 ≈ formants up 3 st). Default 1.
+   */
+  formantShift?: number;
+  /** Gain on the (shifted) harmonic part. Default 1. */
+  harmonicGain?: number;
+  /** Gain on the noise part (breath, consonants, everything above Fm). Default 1; 0 gives a purely harmonic voice. */
+  noiseGain?: number;
+  /**
+   * Phases of the new harmonics. 'measured' (default): each takes the phase
+   * offset of the nearest analysed harmonic, keeping the pulse shape. 'zero':
+   * all harmonics in phase (a sharper, buzzier pulse).
+   */
+  phase?: 'measured' | 'zero';
+  /** Scale the harmonic amplitudes by √ratio so the loudness matches the input. Default true. */
+  loudnessCompensation?: boolean;
+}
+
+interface AnalysisConfig {
+  periods: number;
+  voicingRatio: number;
+  maxVoicedFrequency: number;
+  voicingMisses: number;
 }
 
 interface Frame {
@@ -59,7 +85,7 @@ interface Frame {
 
 const TWO_PI = 2 * Math.PI;
 
-function analyse(x: Float32Array, sr: number, centre: number, f0: number, opts: Required<Omit<HnmOptions, 'f0Track'>>): Frame {
+function analyse(x: Float32Array, sr: number, centre: number, f0: number, opts: AnalysisConfig): Frame {
   const len = Math.max(16, Math.round((opts.periods * sr) / f0)) | 1;
   const half = len >> 1;
   const w = hann(len, false);
@@ -97,7 +123,7 @@ function analyse(x: Float32Array, sr: number, centre: number, f0: number, opts: 
     if (band > 0 && peak >= opts.voicingRatio * band) {
       lastVoiced = k;
       misses = 0;
-    } else if (++misses === 2) {
+    } else if (++misses === opts.voicingMisses) {
       break;
     }
   }
@@ -234,7 +260,13 @@ export function hnmShift(x: Float32Array, sampleRate: number, ratio: number | Fl
     periods: opts.periods ?? 4,
     voicingRatio: opts.voicingRatio ?? 0.5,
     maxVoicedFrequency: opts.maxVoicedFrequency ?? 0.45 * sampleRate,
+    voicingMisses: Math.max(1, Math.round(opts.voicingMisses ?? 2)),
   };
+  const formantShift = opts.formantShift ?? 1;
+  const harmonicGain = opts.harmonicGain ?? 1;
+  const noiseGain = opts.noiseGain ?? 1;
+  const zeroPhase = opts.phase === 'zero';
+  const loudness = opts.loudnessCompensation ?? true;
   const hop = Math.max(1, Math.round(cfg.hopSeconds * sampleRate));
   const nFrames = Math.ceil(L / hop) + 1;
   const empty = new Float64Array(0);
@@ -292,12 +324,12 @@ export function hnmShift(x: Float32Array, sampleRate: number, ratio: number | Fl
     const K = Math.floor(fm / f1 - 0.5);
     const amp = new Float64Array(Math.max(0, K));
     const offset = new Float64Array(amp.length);
-    const gain = Math.sqrt(f1 / fr.f0);
+    const gain = loudness ? Math.sqrt(f1 / fr.f0) : 1;
     for (let k = 1; k <= amp.length; k++) {
-      const e = envelopeAt(fr, k * f1);
+      const e = envelopeAt(fr, formantShift === 1 ? k * f1 : (k * f1) / formantShift);
       amp[k - 1] = Number.isFinite(e) ? Math.exp(e) * gain : 0;
       const src = Math.min(fr.amp.length, Math.max(1, Math.round((k * f1) / fr.f0)));
-      offset[k - 1] = offsets[i][src - 1];
+      offset[k - 1] = zeroPhase ? 0 : offsets[i][src - 1];
     }
     return { amp, offset };
   };
@@ -313,6 +345,7 @@ export function hnmShift(x: Float32Array, sampleRate: number, ratio: number | Fl
     shiftedParams,
   );
   const y = new Float32Array(L);
-  for (let n = 0; n < L; n++) y[n] = hs[n] + noise[n];
+  if (harmonicGain === 1 && noiseGain === 1) for (let n = 0; n < L; n++) y[n] = hs[n] + noise[n];
+  else for (let n = 0; n < L; n++) y[n] = harmonicGain * hs[n] + noiseGain * noise[n];
   return y;
 }

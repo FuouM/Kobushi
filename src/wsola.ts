@@ -27,7 +27,7 @@
  * implementation is offline.
  */
 
-import { hann } from './fft.ts';
+import { makeWindow, type WindowShape } from './windows.ts';
 import { resampleByStep, resampleAt, timeMap, invertTimeMap, type SincOptions } from './resample.ts';
 
 export interface WsolaOptions {
@@ -37,11 +37,38 @@ export interface WsolaOptions {
   toleranceSeconds?: number;
   /** Options for the resampler used in pitch shifting. */
   resample?: SincOptions;
+  /** Frame window. Default 'hann'. */
+  window?: WindowShape;
+  /**
+   * Frames per frame length: synthesis hop = frame / overlap. Default 2 (the
+   * classic WSOLA layout, whose Hann frames sum to 1). Other values, or
+   * another window, normalise by the summed window.
+   */
+  overlap?: number;
+  /**
+   * How candidate segments are compared with the natural continuation.
+   * 'ncc' (default): cross-correlation normalised by the candidate's energy.
+   * 'xcorr': plain cross-correlation (favours loud candidates).
+   * 'amdf': smallest average magnitude difference (cheaper per lag, no products).
+   */
+  similarity?: 'ncc' | 'xcorr' | 'amdf';
+  /**
+   * 'coarse-fine' (default): every 4th lag on every 2nd sample, then the 9
+   * lags around the winner at full resolution. 'full': every lag, every sample
+   * (slower, never misses a narrow optimum).
+   */
+  search?: 'coarse-fine' | 'full';
 }
 
 function frameLength(sampleRate: number, opts: WsolaOptions): number {
   const N = Math.round((opts.frameSeconds ?? 0.03) * sampleRate);
   return Math.max(16, N % 2 ? N + 1 : N);
+}
+
+/** Synthesis hop for frame length N (N/2 with the default overlap). */
+function hopLength(N: number, opts: WsolaOptions): number {
+  const o = opts.overlap ?? 2;
+  return o === 2 ? N / 2 : Math.max(1, Math.round(N / o));
 }
 
 /** WSOLA time stretch. Output length = round(input.length * alpha). */
@@ -51,13 +78,14 @@ export function wsolaStretch(
   alpha: number,
   opts: WsolaOptions = {},
 ): Float32Array {
-  const Ha = frameLength(sampleRate, opts) / 2 / alpha;
+  const Ha = hopLength(frameLength(sampleRate, opts), opts) / alpha;
   return wsolaStretchMapped(x, sampleRate, Math.round(x.length * alpha), (k) => k * Ha, opts);
 }
 
 /**
  * WSOLA with an arbitrary time map: `nominalAt(k)` is the input time (samples)
- * of synthesis frame k, whose centre sits at k·Hs in the output (Hs = N/2).
+ * of synthesis frame k, whose centre sits at k·Hs in the output (Hs = N/2 by
+ * default, N/overlap in general).
  */
 function wsolaStretchMapped(
   x: Float32Array,
@@ -67,11 +95,16 @@ function wsolaStretchMapped(
   opts: WsolaOptions,
 ): Float32Array {
   const N = frameLength(sampleRate, opts);
-  const Hs = N / 2;
+  const Hs = hopLength(N, opts);
   const delta = Math.max(1, Math.round((opts.toleranceSeconds ?? 0.012) * sampleRate));
-  const pad = Hs; // so frame 0 is centred on sample 0
+  const pad = N / 2; // so frame 0 is centred on sample 0
   const L = x.length;
-  const w = hann(N, true);
+  const shape = opts.window ?? 'hann';
+  const w = makeWindow(shape, N, true);
+  // Hann frames at hop N/2 sum to 1; anything else is divided by the window sum.
+  const normalise = shape !== 'hann' || Hs !== N / 2;
+  const similarity = opts.similarity ?? 'ncc';
+  const fullSearch = opts.search === 'full';
 
   const xp = (i: number): number => {
     const j = i - pad;
@@ -83,8 +116,9 @@ function wsolaStretchMapped(
   for (let i = 0; i < Lp; i++) xpad[i] = xp(i);
 
   const ypad = new Float32Array(Lo + 2 * N);
+  const wsum = normalise ? new Float32Array(ypad.length) : null;
   const K = Math.ceil((Lo + pad) / Hs) + 1;
-  const ovl = Hs; // compare over the overlapping half-frame
+  const ovl = N - Hs; // compare over the overlapping part of the frame
   let prev = 0;
   for (let k = 0; k < K; k++) {
     let pos: number;
@@ -98,7 +132,7 @@ function wsolaStretchMapped(
       if (tmplStart + ovl > Lp || hi < lo) {
         pos = Math.max(0, Math.min(Lp - N, nominal));
       } else {
-        pos = bestMatch(xpad, tmplStart, ovl, lo, hi);
+        pos = bestMatch(xpad, tmplStart, ovl, lo, hi, similarity, fullSearch);
       }
     }
     const outStart = k * Hs;
@@ -107,19 +141,35 @@ function wsolaStretchMapped(
       if (o >= ypad.length) break;
       const s = pos + j;
       if (s < Lp) ypad[o] += w[j] * xpad[s];
+      if (wsum) wsum[o] += w[j];
     }
     prev = pos;
   }
+  if (wsum) for (let i = 0; i < ypad.length; i++) ypad[i] /= Math.max(wsum[i], 1e-3);
   return ypad.slice(pad, pad + Lo);
 }
 
 /**
- * Lag in [lo, hi] maximising normalised cross-correlation between
- * x[tmpl .. tmpl+len) and x[q .. q+len). Coarse pass on every 4th lag using
- * every 2nd sample, then a full-resolution pass around the winner.
+ * Lag in [lo, hi] whose segment x[q .. q+len) best matches x[tmpl .. tmpl+len)
+ * (normalised cross-correlation by default). Coarse pass on every 4th lag
+ * using every 2nd sample, then a full-resolution pass around the winner; or
+ * every lag at full resolution with `full`.
  */
-function bestMatch(x: Float32Array, tmpl: number, len: number, lo: number, hi: number): number {
+function bestMatch(
+  x: Float32Array,
+  tmpl: number,
+  len: number,
+  lo: number,
+  hi: number,
+  similarity: 'ncc' | 'xcorr' | 'amdf' = 'ncc',
+  full = false,
+): number {
   const score = (q: number, stride: number): number => {
+    if (similarity === 'amdf') {
+      let d = 0;
+      for (let n = 0; n < len; n += stride) d += Math.abs(x[tmpl + n] - x[q + n]);
+      return -d;
+    }
     let c = 0;
     let e = 0;
     for (let n = 0; n < len; n += stride) {
@@ -127,8 +177,21 @@ function bestMatch(x: Float32Array, tmpl: number, len: number, lo: number, hi: n
       c += x[tmpl + n] * v;
       e += v * v;
     }
+    if (similarity === 'xcorr') return c;
     return e > 1e-20 ? c / Math.sqrt(e) : 0;
   };
+  if (full) {
+    let best = lo;
+    let bestS = -Infinity;
+    for (let q = lo; q <= hi; q++) {
+      const s = score(q, 1);
+      if (s > bestS) {
+        bestS = s;
+        best = q;
+      }
+    }
+    return best;
+  }
   let best = lo;
   let bestS = -Infinity;
   for (let q = lo; q <= hi; q += 4) {
@@ -168,7 +231,7 @@ export function wsolaShift(
     return resampleByStep(stretched, ratio, x.length, opts.resample);
   }
   const tau = timeMap(ratio);
-  const Hs = frameLength(sampleRate, opts) / 2;
+  const Hs = hopLength(frameLength(sampleRate, opts), opts);
   const stretched = wsolaStretchMapped(x, sampleRate, Math.ceil(tau[x.length]), (k) => invertTimeMap(tau, k * Hs), opts);
   return resampleAt(stretched, tau, x.length, opts.resample);
 }
