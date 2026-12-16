@@ -132,17 +132,27 @@ function alignMarksToResidual(marks: PitchMarks, e: Float32Array): void {
   const P = marks.positions;
   const M = P.length;
   const lag = new Float32Array(M);
+  // The lag is the peak of e² summed over the mark and its voiced neighbours
+  // (±4 marks, aligned on the marks): one noisy residual peak can't pull a
+  // mark off its period-to-period position.
+  let acc = new Float64Array(0);
   for (let i = 0; i < M; i++) {
     if (!marks.voiced[i]) continue;
     const h = Math.floor(marks.period[i] / 2);
+    if (acc.length < 2 * h) acc = new Float64Array(2 * h);
+    acc.fill(0, 0, 2 * h);
+    for (let n = Math.max(0, i - 4); n <= Math.min(M - 1, i + 4); n++) {
+      if (!marks.voiced[n]) continue;
+      for (let d = -h; d < h; d++) {
+        const j = P[n] + d;
+        if (j >= 0 && j < e.length) acc[d + h] += e[j] * e[j];
+      }
+    }
     let best = 0;
     let bestV = -1;
     for (let d = -h; d < h; d++) {
-      const j = P[i] + d;
-      if (j < 0 || j >= e.length) continue;
-      const v = Math.abs(e[j]);
-      if (v > bestV) {
-        bestV = v;
+      if (acc[d + h] > bestV) {
+        bestV = acc[d + h];
         best = d;
       }
     }

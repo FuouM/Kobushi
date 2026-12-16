@@ -31,9 +31,8 @@ describe('retune the flat take to the melody', () => {
   }
 
   test('lpc keeps the excitation periodic on large shifts', () => {
-    // Pitch marks found on the residual (textbook LP-PSOLA) jitter and leave
-    // ~30 % of frames unvoiced; marks found on the signal and aligned to the
-    // residual's pulses stay near psola's level.
+    // Jittery pitch marks (period-to-period flips between peaks) left ~20–30 %
+    // of frames unvoiced; with the marks regularised lpc stays near psola.
     const s = scoreRetune(fx, midi, retuneNative(fx, midi, { method: 'lpc' }));
     assert.ok(s.vuvVsSungPct < 25, `V/UV mismatch ${s.vuvVsSungPct} %`);
   });
