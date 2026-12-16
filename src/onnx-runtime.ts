@@ -12,6 +12,7 @@
  * booleans in Uint8Array. Integer Div truncates.
  */
 
+import { heapF64, kernels, scratch } from './wasm/runtime.ts';
 import { readOnnx, type OnnxAttribute, type OnnxGraph, type OnnxNode, type OnnxTensor } from './onnx-proto.ts';
 
 export type DType = 'f32' | 'f64' | 'i64' | 'bool';
@@ -109,6 +110,41 @@ function elementwise(inputs: Tensor[], type: DType, f: (...v: number[]) => numbe
   return out;
 }
 
+/**
+ * Add / Sub / Mul on float or int tensors: the same values as `elementwise`,
+ * with one tight loop per operator instead of a callback per element.
+ */
+function arith(op: 'add' | 'sub' | 'mul', a: Tensor, b: Tensor): Tensor {
+  const dims = broadcastDims(a.dims, b.dims);
+  const out = tensor(a.type, dims);
+  const o = out.data as Float64Array;
+  const x = a.data as Float64Array;
+  const y = b.data as Float64Array;
+  const n = o.length;
+  if (x.length === n && y.length === n) {
+    if (op === 'add') for (let i = 0; i < n; i++) o[i] = x[i] + y[i];
+    else if (op === 'sub') for (let i = 0; i < n; i++) o[i] = x[i] - y[i];
+    else for (let i = 0; i < n; i++) o[i] = x[i] * y[i];
+  } else if (x.length === n && y.length === 1) {
+    const v = y[0];
+    if (op === 'add') for (let i = 0; i < n; i++) o[i] = x[i] + v;
+    else if (op === 'sub') for (let i = 0; i < n; i++) o[i] = x[i] - v;
+    else for (let i = 0; i < n; i++) o[i] = x[i] * v;
+  } else if (x.length === 1 && y.length === n) {
+    const v = x[0];
+    if (op === 'add') for (let i = 0; i < n; i++) o[i] = v + y[i];
+    else if (op === 'sub') for (let i = 0; i < n; i++) o[i] = v - y[i];
+    else for (let i = 0; i < n; i++) o[i] = v * y[i];
+  } else {
+    const ia = broadcastIndex(a.dims, dims);
+    const ib = broadcastIndex(b.dims, dims);
+    if (op === 'add') for (let i = 0; i < n; i++) o[i] = x[ia[i]] + y[ib[i]];
+    else if (op === 'sub') for (let i = 0; i < n; i++) o[i] = x[ia[i]] - y[ib[i]];
+    else for (let i = 0; i < n; i++) o[i] = x[ia[i]] * y[ib[i]];
+  }
+  return out;
+}
+
 const ints = (t: Tensor) => Array.from(t.data, (v) => Math.round(v));
 
 function attr(node: OnnxNode, name: string): OnnxAttribute | undefined {
@@ -134,23 +170,40 @@ function matmul(a: Tensor, b: Tensor): Tensor {
   const out = tensor(a.type, [...batch, M, N]);
   const ia = broadcastIndex(A.slice(0, -2), batch);
   const ib = broadcastIndex(B.slice(0, -2), batch);
-  const ad = a.data;
-  const bd = b.data;
-  const od = out.data;
-  const row = new Float64Array(N);
-  for (let p = 0; p < nb; p++) {
-    const ao = ia[p] * M * K;
-    const bo = ib[p] * K * N;
-    const oo = p * M * N;
-    for (let i = 0; i < M; i++) {
-      row.fill(0);
-      for (let k = 0; k < K; k++) {
-        const v = ad[ao + i * K + k];
-        if (v === 0) continue;
-        const bk = bo + k * N;
-        for (let j = 0; j < N; j++) row[j] += v * bd[bk + j];
+  const ad = a.data as Float64Array;
+  const bd = b.data as Float64Array;
+  const od = out.data as Float64Array;
+  const k = kernels();
+  if (k) {
+    // Same loop, row by row, in the WebAssembly kernel.
+    const aOff = scratch(8 * (ad.length + bd.length + od.length));
+    const bOff = aOff + 8 * ad.length;
+    const oOff = bOff + 8 * bd.length;
+    let h = heapF64();
+    h.set(ad, aOff / 8);
+    h.set(bd, bOff / 8);
+    h.fill(0, oOff / 8, oOff / 8 + od.length);
+    for (let p = 0; p < nb; p++) {
+      k.matmul(oOff + 8 * p * M * N, aOff + 8 * ia[p] * M * K, bOff + 8 * ib[p] * K * N, M, K, N);
+    }
+    h = heapF64();
+    od.set(h.subarray(oOff / 8, oOff / 8 + od.length));
+  } else {
+    const row = new Float64Array(N);
+    for (let p = 0; p < nb; p++) {
+      const ao = ia[p] * M * K;
+      const bo = ib[p] * K * N;
+      const oo = p * M * N;
+      for (let i = 0; i < M; i++) {
+        row.fill(0);
+        for (let k = 0; k < K; k++) {
+          const v = ad[ao + i * K + k];
+          if (v === 0) continue;
+          const bk = bo + k * N;
+          for (let j = 0; j < N; j++) row[j] += v * bd[bk + j];
+        }
+        od.set(row, oo + i * N);
       }
-      od.set(row, oo + i * N);
     }
   }
   if (a.dims.length === 1 || b.dims.length === 1) {
@@ -182,13 +235,22 @@ function conv(node: OnnxNode, x: Tensor, w: Tensor, bias?: Tensor): Tensor {
   const [ph, pw] = [pads[0], sp === 2 ? pads[1] : 0];
   const [sh, sw] = [str[0], sp === 2 ? str[1] : 1];
   const [dh, dw] = [dil[0], sp === 2 ? dil[1] : 1];
-  const xd = x.data;
-  const wd = w.data;
-  const od = out.data;
-  const acc = new Float64Array(OH * OW);
+  const xd = x.data as Float64Array;
+  const wd = w.data as Float64Array;
+  const od = out.data as Float64Array;
+  const bd = bias?.data as Float64Array | undefined;
+  // Unit column stride: each output row is an axpy, run in the WebAssembly
+  // kernel when available (x and the accumulator then live in kernel memory).
+  const k = sw === 1 ? kernels() : null;
+  const xOff = k ? scratch(8 * (C * H * W + OH * OW)) : 0;
+  const accOff = xOff + 8 * C * H * W;
+  const acc = k ? null : new Float64Array(OH * OW);
   for (let n = 0; n < Nb; n++) {
+    if (k) heapF64().set(xd.subarray(n * C * H * W, (n + 1) * C * H * W), xOff / 8);
     for (let m = 0; m < Mo; m++) {
-      acc.fill(bias ? bias.data[m] : 0);
+      const b0 = bd ? bd[m] : 0;
+      if (acc) acc.fill(b0);
+      else heapF64().fill(b0, accOff / 8, accOff / 8 + OH * OW);
       for (let c = 0; c < C; c++) {
         const xo = (n * C + c) * H * W;
         for (let kh = 0; kh < KH; kh++) {
@@ -202,19 +264,23 @@ function conv(node: OnnxNode, x: Tensor, w: Tensor, bias?: Tensor): Tensor {
             const offW = kw * dw - pw;
             const owLo = Math.max(0, Math.ceil(-offW / sw));
             const owHi = Math.min(OW, Math.floor((W - 1 - offW) / sw) + 1);
+            if (owHi <= owLo) continue;
             for (let oh = ohLo; oh < ohHi; oh++) {
               const xr = xo + (oh * sh + offH) * W + offW;
               const ar = oh * OW;
-              if (sw === 1) {
-                for (let ow = owLo; ow < owHi; ow++) acc[ar + ow] += wv * xd[xr + ow];
+              if (k) {
+                k.axpy(accOff + 8 * (ar + owLo), xOff + 8 * (xr - n * C * H * W + owLo), wv, owHi - owLo);
+              } else if (sw === 1) {
+                for (let ow = owLo; ow < owHi; ow++) acc![ar + ow] += wv * xd[xr + ow];
               } else {
-                for (let ow = owLo; ow < owHi; ow++) acc[ar + ow] += wv * xd[xr + ow * sw];
+                for (let ow = owLo; ow < owHi; ow++) acc![ar + ow] += wv * xd[xr + ow * sw];
               }
             }
           }
         }
       }
-      od.set(acc, (n * Mo + m) * OH * OW);
+      if (acc) od.set(acc, (n * Mo + m) * OH * OW);
+      else od.set(heapF64().subarray(accOff / 8, accOff / 8 + OH * OW), (n * Mo + m) * OH * OW);
     }
   }
   return out;
@@ -468,11 +534,11 @@ function runNode(node: OnnxNode, ins: (Tensor | undefined)[]): Tensor[] {
   const isInt = x?.type === 'i64';
   switch (node.opType) {
     case 'Add':
-      return [elementwise([x, ins[1]!], x.type, (a, b) => a + b)];
+      return [arith('add', x, ins[1]!)];
     case 'Sub':
-      return [elementwise([x, ins[1]!], x.type, (a, b) => a - b)];
+      return [arith('sub', x, ins[1]!)];
     case 'Mul':
-      return [elementwise([x, ins[1]!], x.type, (a, b) => a * b)];
+      return [arith('mul', x, ins[1]!)];
     case 'Div':
       return [elementwise([x, ins[1]!], x.type, isInt ? (a, b) => Math.trunc(a / b) : (a, b) => a / b)];
     case 'Max':
@@ -495,8 +561,13 @@ function runNode(node: OnnxNode, ins: (Tensor | undefined)[]): Tensor[] {
       return unary(Math.log);
     case 'Exp':
       return unary(Math.exp);
-    case 'Relu':
-      return unary((v) => (v > 0 ? v : 0));
+    case 'Relu': {
+      const out = tensor(x.type, x.dims);
+      const o = out.data as Float64Array;
+      const v = x.data as Float64Array;
+      for (let i = 0; i < o.length; i++) o[i] = v[i] > 0 ? v[i] : 0;
+      return [out];
+    }
     case 'Sigmoid':
       return unary((v) => 1 / (1 + Math.exp(-v)));
     case 'Clip': {

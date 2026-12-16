@@ -31,6 +31,8 @@ import { trackF0, type F0Method } from './f0.ts';
 import type { F0Track } from './yin.ts';
 
 export { FFT, getFFT, rfft, irfftHalf, hann, nextPowerOfTwo, princArg } from './fft.ts';
+export { setAcceleration, getAcceleration } from './wasm/runtime.ts';
+export type { AccelerationMode } from './wasm/runtime.ts';
 export { yin, smoothF0, f0PerSample, medianVoicedF0 } from './yin.ts';
 export type { F0Track, YinOptions } from './yin.ts';
 export { trackF0, F0_METHODS } from './f0.ts';
