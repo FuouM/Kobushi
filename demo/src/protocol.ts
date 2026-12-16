@@ -27,7 +27,7 @@ export type WorkerRequest =
       sampleRate: number;
       target: ShiftTarget;
       method: PitchShiftMethod;
-      /** Tracker for the shifter and the retune curve; 'default' = each method's own (and YIN for the curve). */
+      /** Tracker for the shifter and the retune curve; 'default' = the library default (SHS; Harvest in WORLD). */
       f0: F0Method | 'default';
       settings: MethodSettings;
     };

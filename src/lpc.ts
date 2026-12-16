@@ -32,7 +32,8 @@ import { pvShift, type PhaseVocoderOptions } from './phaseVocoder.ts';
 import { wsolaShift, type WsolaOptions } from './wsola.ts';
 import { getFFT } from './fft.ts';
 import { makeWindow, type WindowShape } from './windows.ts';
-import { yin, smoothF0, f0PerSample, type YinOptions } from './yin.ts';
+import { f0PerSample } from './yin.ts';
+import { trackF0 } from './f0.ts';
 
 export interface LpcOptions {
   /** Predictor order. Default round(sampleRate/1000) + 4. */
@@ -63,7 +64,6 @@ export interface LpcOptions {
   psola?: PsolaOptions;
   pv?: PhaseVocoderOptions;
   wsola?: WsolaOptions;
-  yin?: YinOptions;
   /** Analysis window. Default 'hann'. */
   window?: WindowShape;
   /** White-noise correction added to r[0] (relative), for conditioning. Default 1e-6 (−60 dB). */
@@ -377,7 +377,7 @@ export function lpcShift(
   } else if (residualShifter === 'wsola') {
     eShift = wsolaShift(e, sampleRate, ratio, opts.wsola);
   } else {
-    const track = opts.psola?.f0Track ?? smoothF0(yin(x, sampleRate, opts.yin));
+    const track = opts.psola?.f0Track ?? trackF0(x, sampleRate);
     // marks: 'residual' leaves `marks` undefined, so psolaShift places them on e.
     const hopU = Math.max(8, Math.round((opts.psola?.unvoicedHop ?? 0.005) * sampleRate));
     let marks = opts.psola?.marks;

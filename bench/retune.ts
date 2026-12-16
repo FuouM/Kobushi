@@ -15,8 +15,11 @@
  *              side) and the pieces are joined with 20 ms raised-cosine
  *              cross-fades. Target `midi` only (a continuous target has no
  *              constant pieces).
+ * The curve is measured with the library's default tracker (`trackF0`), the
+ * one the shifters use, so curve and shifter agree on the flat take's f0.
  * Scores: f0 against the target, voicing / envelope / log-spectral distance
- * against the sung take, ms per second of audio.
+ * against the sung take, ms per second of audio (output f0 measured with the
+ * benchmark's YIN, metrics.ts).
  *
  *   node --experimental-strip-types --no-warnings bench/retune.ts \
  *     [--fixture test/fixtures/teto-apple] [--shifters psola,wsola,...] [--out <dir for WAVs>]
@@ -25,7 +28,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decodeWav, encodeWav, toMono, f0PerSample, pitchShift, PITCH_SHIFT_METHODS, type PitchShiftOptions } from '../src/index.ts';
+import { decodeWav, encodeWav, toMono, f0PerSample, pitchShift, trackF0, PITCH_SHIFT_METHODS, type PitchShiftOptions } from '../src/index.ts';
 import { f0Track, referenceToTrack, f0Scores, envelopeDistance, logSpectralDistance } from './metrics.ts';
 import { melodyF0, retuneCurve, type Melody } from './melody.ts';
 
@@ -93,7 +96,7 @@ export function scoreRetune(fx: RetuneFixture, target: Float32Array, y: Float32A
 
 /** Native mode: the whole take in one call with a per-sample curve. */
 export function retuneNative(fx: RetuneFixture, target: Float32Array, opts: PitchShiftOptions): Float32Array {
-  const curve = retuneCurve(f0Track(fx.flat, fx.sampleRate), target);
+  const curve = retuneCurve(trackF0(fx.flat, fx.sampleRate), target);
   return pitchShift(fx.flat, fx.sampleRate, curve, opts);
 }
 
@@ -104,7 +107,7 @@ const SEGMENT_FADE_S = 0.02;
 export function retuneSegments(fx: RetuneFixture, opts: PitchShiftOptions): Float32Array {
   const { flat, sampleRate: sr, melody } = fx;
   const L = flat.length;
-  const curve = retuneCurve(f0Track(flat, sr), targetF0(fx, 'midi'));
+  const curve = retuneCurve(trackF0(flat, sr), targetF0(fx, 'midi'));
   const bounds = [0];
   for (const n of melody.notes.slice(1)) {
     const b = Math.round((n.start + melody.offset) * sr);

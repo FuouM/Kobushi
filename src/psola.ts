@@ -6,7 +6,7 @@
  * Speech Communication 9(5–6):453–467, 1990.
  *
  * Outline:
- *   1. f0 track from YIN (yin.ts), smoothed, interpolated to every sample.
+ *   1. f0 track (the default tracker, f0.ts, unless one is given), interpolated to every sample.
  *   2. Analysis pitch marks: inside voiced regions one mark per period, placed
  *      on the waveform's dominant-polarity peak (an epoch proxy) near the mark
  *      predicted from the previous one; in unvoiced regions marks sit on a
@@ -26,17 +26,17 @@
  *
  * Latency: needs the f0 of the current frame plus about one period of
  * look-ahead for grain extraction, so a streaming version can run at roughly
- * YIN frame length + 2 periods (≈ 40–50 ms at 44.1 kHz with the defaults).
+ * the tracker's frame + 2 periods (≈ 40–50 ms at 44.1 kHz with a causal
+ * frame tracker such as YIN; the default SHS decodes its path offline).
  */
 
-import { yin, smoothF0, f0PerSample, type F0Track, type YinOptions } from './yin.ts';
+import { f0PerSample, type F0Track } from './yin.ts';
+import { trackF0 } from './f0.ts';
 import { taper, type WindowShape } from './windows.ts';
 
 export interface PsolaOptions {
-  /** Precomputed f0 track (frame-based). If omitted, YIN runs on the input. */
+  /** Precomputed f0 track (frame-based). If omitted, the default tracker (`trackF0`) runs on the input. */
   f0Track?: F0Track;
-  /** Options passed to YIN when the track is computed here. */
-  yin?: YinOptions;
   /** Mark spacing in unvoiced regions, seconds. Default 0.005. */
   unvoicedHop?: number;
   /** Precomputed analysis marks (e.g. found on another, time-aligned signal). */
@@ -305,7 +305,7 @@ export function psolaShift(
   const y = new Float32Array(L);
   if (L === 0) return y;
   const hopU = Math.max(8, Math.round((opts.unvoicedHop ?? 0.005) * sampleRate));
-  const track = opts.f0Track ?? smoothF0(yin(x, sampleRate, opts.yin));
+  const track = opts.f0Track ?? trackF0(x, sampleRate);
   const f0s = f0PerSample(track, L);
   const marks = opts.marks ?? findPitchMarks(x, sampleRate, f0s, hopU, psolaMarkOptions(opts));
   const M = marks.positions.length;

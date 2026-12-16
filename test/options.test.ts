@@ -102,7 +102,9 @@ describe('every option keeps the length', () => {
           }
           assert.equal(y.length, SHORT.length, name);
           assert.ok(y.every(Number.isFinite), `${name} finite`);
-          assert.ok(rms(y) > 0.05 * rms(SHORT), `${name} not silent`);
+          // A gain of 0 mutes its part by design: muting the harmonics of a fully
+          // voiced vowel leaves only the small residual.
+          if (!(spec.key.endsWith('Gain') && v === 0)) assert.ok(rms(y) > 0.05 * rms(SHORT), `${name} not silent`);
         }
       }
     });

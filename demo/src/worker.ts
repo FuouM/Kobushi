@@ -5,7 +5,6 @@
  */
 
 import { pitchShift, medianVoicedF0, trackF0, OPTION_GROUP, type F0Track } from '../../src/index.ts';
-import { f0Track } from '../../bench/metrics.ts';
 import { notesCurve } from './notes.ts';
 import { CONTEXT, FADE, changedSpans, planSplice, sliceTrack, splice, spliceFrames } from './partial.ts';
 import type { PitchFrames, WorkerRequest, WorkerResponse } from './protocol.ts';
@@ -27,12 +26,16 @@ function medianFrames(f0: Float32Array): number {
   return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
 }
 
-/** The source's f0 tracks; they depend on the source and the tracker only. */
+/**
+ * The source's f0 tracks; they depend on the source and the tracker only.
+ * Display, notes and the retune curve use the library's default tracker
+ * (`trackF0` without a method) unless a tracker is chosen in the panel.
+ */
 interface Tracks {
   key: string;
-  /** Tracker chosen in the panel, passed to the shifter; undefined = each method's own. */
-  shifter: F0Track | undefined;
-  /** Track the retune curve is measured on. */
+  /** Tracker chosen in the panel; undefined = the default. */
+  chosen: F0Track | undefined;
+  /** Track the retune curve is measured on (and the shifter's, but WORLD's default is Harvest). */
   curve: F0Track;
 }
 
@@ -50,8 +53,8 @@ let last: Render | null = null;
 function sourceTracks(req: ShiftRequest): Tracks {
   const key = `${req.sourceId}:${req.samples.length}:${req.f0}`;
   if (tracks?.key !== key) {
-    const shifter = req.f0 === 'default' ? undefined : trackF0(req.samples, req.sampleRate, req.f0);
-    tracks = { key, shifter, curve: shifter ?? f0Track(req.samples, req.sampleRate) };
+    const chosen = req.f0 === 'default' ? undefined : trackF0(req.samples, req.sampleRate, req.f0);
+    tracks = { key, chosen, curve: chosen ?? trackF0(req.samples, req.sampleRate) };
   }
   return tracks;
 }
@@ -63,10 +66,12 @@ function shift(req: ShiftRequest): { res: WorkerResponse; transfer: Transferable
   const tr = sourceTracks(req);
   const curve = target.kind === 'semitones' ? target.semitones : notesCurve(tr.curve, target.melody, sampleRate, n);
   const opts = { method: req.method, preset: req.settings.preset, [OPTION_GROUP[req.method]]: req.settings.values };
+  // The default tracker's track is already here; WORLD's default (Harvest) runs inside the method.
+  const shifter = tr.chosen ?? (req.method === 'world' ? undefined : tr.curve);
   const render = (a: number, b: number) =>
     pitchShift(samples.subarray(a, b), sampleRate, typeof curve === 'number' ? curve : curve.subarray(a, b), {
       ...opts,
-      f0: tr.shifter && (a === 0 && b === n ? tr.shifter : sliceTrack(tr.shifter, a, b)),
+      f0: shifter && (a === 0 && b === n ? shifter : sliceTrack(shifter, a, b)),
     });
 
   const key = `${tr.key}|${req.method}|${JSON.stringify(req.settings)}`;
@@ -79,13 +84,13 @@ function shift(req: ShiftRequest): { res: WorkerResponse; transfer: Transferable
     // Same source and shifter: re-render where the curve changed, splicing into
     // the previous render in place (the spans' render ranges do not overlap).
     const minGap = 2 * Math.round((CONTEXT + FADE) * sampleRate);
-    const align = tr.shifter?.hop ?? 1;
+    const align = shifter?.hop ?? 1;
     for (const span of changedSpans(prev.curve, curve, minGap)) {
       const s = planSplice(span, n, sampleRate, align, prev.output);
       const seg = render(s.a, s.b);
       rendered += s.b - s.a;
       splice(prev.output, seg, s, sampleRate);
-      spliceFrames(prev.pitch.f0, prev.pitch.hop, pitchFrames(f0Track(seg, sampleRate)).f0, s.a, s.left, s.right);
+      spliceFrames(prev.pitch.f0, prev.pitch.hop, pitchFrames(trackF0(seg, sampleRate)).f0, s.a, s.left, s.right);
     }
     next = { ...prev, curve };
   } else if (prev?.key === key && curve === prev.curve) {
@@ -93,7 +98,7 @@ function shift(req: ShiftRequest): { res: WorkerResponse; transfer: Transferable
   } else {
     const out = render(0, n);
     rendered = n;
-    next = { key, curve, output: out, pitch: pitchFrames(f0Track(out, sampleRate)) };
+    next = { key, curve, output: out, pitch: pitchFrames(trackF0(out, sampleRate)) };
   }
   last = next;
   const ms = performance.now() - t0;
@@ -114,7 +119,7 @@ function shift(req: ShiftRequest): { res: WorkerResponse; transfer: Transferable
 
 function handle(req: WorkerRequest): { res: WorkerResponse; transfer: Transferable[] } {
   if (req.kind === 'shift') return shift(req);
-  const track = f0Track(req.samples, req.sampleRate);
+  const track = trackF0(req.samples, req.sampleRate);
   const pitch = pitchFrames(track);
   return { res: { id: req.id, kind: 'analyze', f0: medianVoicedF0(track), pitch }, transfer: [pitch.f0.buffer] };
 }

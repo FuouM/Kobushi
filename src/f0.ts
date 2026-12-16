@@ -1,10 +1,10 @@
 /**
  * f0.ts — one entry point for every f0 tracker in the library.
  *
- *   'yin'     YIN + median smoothing (de Cheveigné & Kawahara 2002); the default.
+ *   'yin'     YIN + median smoothing (de Cheveigné & Kawahara 2002).
  *   'swiftf0' SwiftF0 neural tracker (Nieradzik 2025, MIT), built-in ONNX interpreter.
  *   'ac'      autocorrelation + Viterbi path (Boersma 1993, as in Praat).
- *   'shs'     subharmonic summation + Viterbi path (Hermes 1988).
+ *   'shs'     subharmonic summation + Viterbi path (Hermes 1988); the default.
  *   'harvest' Harvest (Morise 2017), from the WORLD port.
  *
  * All return an F0Track (frame i centred on sample i·hop; f0 kept in
@@ -21,6 +21,14 @@ export type F0Method = 'yin' | 'swiftf0' | 'ac' | 'shs' | 'harvest';
 
 export const F0_METHODS: readonly F0Method[] = ['yin', 'swiftf0', 'ac', 'shs', 'harvest'];
 
+/**
+ * Tracker used when none is named, by `trackF0` and by every shifter that
+ * needs f0 (WORLD excepted: it uses Harvest). SHS: on vocadito's sung tracks
+ * 98.0 % raw pitch accuracy and 5.9 % voicing error against YIN's 94.2 % and
+ * 8.0 %, at about the same speed (bench/f0.ts).
+ */
+export const DEFAULT_F0: F0Method = 'shs';
+
 export interface F0Options {
   /** Lowest f0 searched, Hz. Default: each tracker's own (YIN 60, SwiftF0 46.875, ac 75, shs 50, harvest 71). */
   fmin?: number;
@@ -29,7 +37,7 @@ export interface F0Options {
 }
 
 /** Run the chosen f0 tracker over a whole signal. */
-export function trackF0(x: Float32Array, sampleRate: number, method: F0Method = 'yin', opts: F0Options = {}): F0Track {
+export function trackF0(x: Float32Array, sampleRate: number, method: F0Method = DEFAULT_F0, opts: F0Options = {}): F0Track {
   switch (method) {
     case 'yin':
       return smoothF0(yin(x, sampleRate, opts));

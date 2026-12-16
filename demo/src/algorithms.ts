@@ -26,7 +26,7 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     pros: 'Most accurate pitch on the MIDI target; cheap; natural timbre on clean voice.',
     cons: 'Depends on the pitch marks; noisy or breathy voices turn rough; voicing errors at note edges.',
     stats: [
-      ['Retune error', '2.6 cents, 4.2 % gross'],
+      ['Retune error', '1.3 cents, 4.1 % gross'],
       ['Speed', '≈ 150 ms per s'],
     ],
     source: 'Moulines & Charpentier 1990',
@@ -38,7 +38,7 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     pros: 'Fastest; robust to noise and polyphony.',
     cons: 'Formants move with the pitch (chipmunk / giant voice); least accurate on the MIDI target.',
     stats: [
-      ['Retune error', '7.7 cents, 15.9 % gross'],
+      ['Retune error', '5.1 cents, 7.7 % gross'],
       ['Speed', '≈ 120 ms per s'],
     ],
     source: 'Verhelst & Roelands 1993',
@@ -50,7 +50,7 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     pros: 'Smooth on sustained notes; handles any signal.',
     cons: 'Formants move; some phasiness and transient smearing.',
     stats: [
-      ['Retune error', '5.9 cents, 8.8 % gross'],
+      ['Retune error', '1.6 cents, 4.1 % gross'],
       ['Speed', '≈ 140 ms per s'],
     ],
     source: 'Flanagan & Golden 1966; Laroche & Dolson 1999',
@@ -62,7 +62,7 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     pros: 'Keeps formants; handles noisy parts better than PSOLA.',
     cons: 'Phasiness of the phase vocoder; envelope errors on high voices.',
     stats: [
-      ['Retune error', '6.2 cents, 11.9 % gross'],
+      ['Retune error', '2.0 cents, 4.3 % gross'],
       ['Speed', '≈ 190 ms per s'],
     ],
     source: 'Laroche & Dolson 1999; Röbel & Rodet 2005',
@@ -72,9 +72,9 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     tag: 'keeps formants',
     summary: 'Removes the vocal-tract filter by linear prediction, shifts the residual with PSOLA, re-applies the filter.',
     pros: 'Formant envelope kept exactly; clean on vowels.',
-    cons: 'Highest voicing error; buzzy on consonants.',
+    cons: 'More voicing errors than psola; buzzy on consonants.',
     stats: [
-      ['Retune error', '3.4 cents, 3.8 % gross'],
+      ['Retune error', '1.6 cents, 4.4 % gross'],
       ['Speed', '≈ 175 ms per s'],
     ],
     source: 'Makhoul 1975; Moulines & Laroche 1995',
@@ -86,7 +86,7 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     pros: 'Less phasiness than phase locking; closest envelope to the sung take among the vocoders.',
     cons: 'Pitch slightly less accurate than PSOLA on steps.',
     stats: [
-      ['Retune error', '6.5 cents, 9.4 % gross'],
+      ['Retune error', '2.0 cents, 4.4 % gross'],
       ['Speed', '≈ 200 ms per s'],
     ],
     source: 'Průša & Holighaus 2017',
@@ -98,7 +98,7 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     pros: 'Most accurate on the sung (glide and vibrato) target; good on mixed material.',
     cons: '120 ms blocks smear fast pitch changes; formant correction is coarser.',
     stats: [
-      ['Retune error', '3.7 cents, 7.8 % gross'],
+      ['Retune error', '4.7 cents, 5.5 % gross'],
       ['Speed', '≈ 220 ms per s'],
     ],
     source: 'Signalsmith Audio (MIT)',
@@ -110,7 +110,7 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     pros: 'Few gross pitch errors on the MIDI target; consonants untouched.',
     cons: 'Relies on the f0 track; slower.',
     stats: [
-      ['Retune error', '4.1 cents, 4.2 % gross'],
+      ['Retune error', '2.8 cents, 4.0 % gross'],
       ['Speed', '≈ 270 ms per s'],
     ],
     source: 'Stylianou 2001; McAulay & Quatieri 1986',
@@ -119,10 +119,10 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     label: 'WHiSP (new)',
     tag: 'keeps formants',
     summary: 'Measures the harmonics on a time axis warped to follow the pitch glide, then rebuilds them at the new pitch with each harmonic keeping its own phase; the breath and noise are added back.',
-    pros: 'Fewest gross pitch errors on the sung target; closest to the right answer on synthetic tests.',
-    cons: 'More gross errors than psola or hnm at hard note steps; relies on the f0 track; slower.',
+    pros: 'Fewest gross pitch errors on both retune targets; closest to the right answer on synthetic tests.',
+    cons: 'Relies on the f0 track; slower.',
     stats: [
-      ['Retune error', '5.8 cents, 5.0 % gross'],
+      ['Retune error', '2.1 cents, 3.4 % gross'],
       ['Speed', 'about the same as hnm'],
     ],
     source: 'New here; builds on Weruaga & Képesi 2007, Saratxaga et al. 2009, Stylianou 2001',
@@ -134,7 +134,7 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     pros: 'Full source–filter model; aperiodicity kept; Harvest tracks low and breathy voices.',
     cons: 'Slowest by far; vocoder colour on some voices.',
     stats: [
-      ['Retune error', '7.6 cents, 12.1 % gross'],
+      ['Retune error', '2.5 cents, 7.0 % gross'],
       ['Speed', '≈ 1.1 s per s'],
     ],
     source: 'Morise, Yokomori & Ozawa 2016',
@@ -144,10 +144,11 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
 export const F0_INFO: Record<F0Method | 'default', AlgorithmInfo> = {
   default: {
     label: "Method's default",
-    tag: 'YIN; Harvest for WORLD',
-    summary: 'Each shifter uses its own tracker: YIN, except WORLD which uses Harvest. The melody retune curve uses YIN.',
-    pros: 'Matches the published benchmark set-up.',
-    cons: 'YIN is the least accurate tracker here.',
+    tag: 'SHS; Harvest for WORLD',
+    summary:
+      'Each shifter uses the library default, subharmonic summation, except WORLD which uses Harvest. The pitch lines, the notes and the melody retune curve use SHS too.',
+    pros: 'Nearly SwiftF0’s accuracy on singing at YIN’s speed.',
+    cons: 'Coarser than autocorrelation within a note.',
     stats: [],
     source: '—',
   },

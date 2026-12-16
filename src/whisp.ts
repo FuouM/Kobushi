@@ -88,7 +88,7 @@ import { retimeResidual } from './retime.ts';
 import { f0PerSample, type F0Track } from './yin.ts';
 
 export interface WhispOptions {
-  /** f0 track (required; `pitchShift` supplies YIN by default). */
+  /** f0 track (required; `pitchShift` supplies the default tracker's, SHS). */
   f0Track?: F0Track;
   /** Analysis hop, seconds. Default 0.005. */
   hopSeconds?: number;

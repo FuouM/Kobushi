@@ -11,7 +11,7 @@
  *   J. Laroche and M. Dolson, "Improved phase vocoder time-scale modification
  *   of audio," IEEE Trans. Speech and Audio Processing 7(3):323–332, 1999.
  * Spectral envelope (formant preservation): harmonic-peak interpolation
- * (default, f0 from YIN), or iterative cepstral smoothing ("true envelope"):
+ * (default, f0 from the default tracker), or iterative cepstral smoothing ("true envelope"):
  *   S. Imai and Y. Abe, "Spectral envelope extraction by improved cepstral
  *   method," Trans. IECE Japan J62-A(4):217–223, 1979 (in Japanese);
  *   A. Röbel and X. Rodet, "Efficient spectral envelope estimation and its
@@ -61,7 +61,8 @@
 
 import { getFFT, nextPowerOfTwo, princArg } from './fft.ts';
 import { resampleByStep, resampleAt, timeMap, invertTimeMap, type SincOptions } from './resample.ts';
-import { yin, smoothF0, type F0Track, type YinOptions } from './yin.ts';
+import type { F0Track } from './yin.ts';
+import { trackF0 } from './f0.ts';
 import { PghiIntegrator } from './pghi.ts';
 import { makeWindow, type WindowShape } from './windows.ts';
 
@@ -75,7 +76,7 @@ export interface PhaseVocoderOptions {
   /**
    * Envelope estimator for formant preservation:
    *  'harmonic' (default) — log-amplitudes of the harmonic peaks (located
-   *     from a YIN f0 track) joined by linear interpolation; unvoiced frames
+   *     from the f0 track) joined by linear interpolation; unvoiced frames
    *     use plain cepstral smoothing of order sampleRate/1000.
    *  'true-envelope' — iterative cepstral smoothing (Röbel & Rodet 2005) of
    *     order ≈ 0.5·sampleRate/f0.
@@ -93,10 +94,8 @@ export interface PhaseVocoderOptions {
   envelopeIterations?: number;
   /** Upper clamp on the envelope correction gain, dB. Default 40. */
   maxEnvelopeGainDb?: number;
-  /** Precomputed f0 track for the envelope estimators. If omitted, YIN runs on the input. */
+  /** Precomputed f0 track for the envelope estimators. If omitted, the default tracker (`trackF0`) runs on the input. */
   f0Track?: F0Track;
-  /** YIN options for the f0 track used by the envelope estimators. */
-  yin?: YinOptions;
   /** Disable phase locking (plain per-bin phase vocoder). Default false. Same as `phaseLocking: 'none'`. */
   noPhaseLocking?: boolean;
   /**
@@ -310,7 +309,7 @@ function pvStretchMapped(
   const loudnessOn = opts.loudnessCompensation ?? true;
   const envMethod = opts.envelope ?? 'harmonic';
   const envIters = opts.envelopeIterations ?? 8;
-  const track = formant ? (opts.f0Track ?? smoothF0(yin(x, sampleRate, opts.yin))) : null;
+  const track = formant ? (opts.f0Track ?? trackF0(x, sampleRate)) : null;
   /** f0 (Hz) of the input around sample `centre`, 0 if unvoiced. */
   const f0At = (centre: number): number => {
     if (!track) return 0;

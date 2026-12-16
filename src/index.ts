@@ -33,7 +33,7 @@ import { signalsmithShift, type SignalsmithOptions } from './signalsmith.ts';
 import { worldShift, type WorldOptions } from './world/shift.ts';
 import { hnmShift, type HnmOptions } from './hnm.ts';
 import { whispShift, type WhispOptions } from './whisp.ts';
-import { trackF0, type F0Method, type F0Options } from './f0.ts';
+import { trackF0, DEFAULT_F0, type F0Method, type F0Options } from './f0.ts';
 import type { F0Track } from './yin.ts';
 import { FORMANT_SHIFT_METHODS, OPTION_GROUP, mergePreset, validateMethodOptions, type PitchShiftMethod } from './variants.ts';
 
@@ -42,7 +42,7 @@ export { setAcceleration, getAcceleration } from './wasm/runtime.ts';
 export type { AccelerationMode } from './wasm/runtime.ts';
 export { yin, smoothF0, f0PerSample, medianVoicedF0 } from './yin.ts';
 export type { F0Track, YinOptions } from './yin.ts';
-export { trackF0, F0_METHODS } from './f0.ts';
+export { trackF0, F0_METHODS, DEFAULT_F0 } from './f0.ts';
 export type { F0Method, F0Options } from './f0.ts';
 export { swiftF0 } from './swiftf0.ts';
 export { acPitch } from './ac-pitch.ts';
@@ -120,12 +120,12 @@ export interface PitchShiftOptions {
   method?: PitchShiftMethod;
   /**
    * f0 for the methods that use one (all but wsola and pv): a tracker name
-   * (run on the input) or a precomputed track. Default: YIN, except Harvest for 'world'.
+   * (run on the input) or a precomputed track. Default: SHS (`DEFAULT_F0`), except Harvest for 'world'.
    */
   f0?: F0Method | F0Track;
   /**
    * Search range for the f0 tracker (fmin / fmax, Hz): used with a tracker
-   * name in `f0`, and without `f0` by the method's default tracker (YIN;
+   * name in `f0`, and without `f0` by the method's default tracker (SHS;
    * Harvest for 'world'). Default: each tracker's own range.
    */
   f0Range?: F0Options;
@@ -204,7 +204,7 @@ export function pitchShift(
   if (usesF0 && opts.f0 !== undefined) {
     f0Track = typeof opts.f0 === 'string' ? trackF0(input, sampleRate, opts.f0, opts.f0Range) : opts.f0;
   } else if (usesF0 && opts.f0Range && method !== 'world') {
-    f0Track = trackF0(input, sampleRate, 'yin', opts.f0Range);
+    f0Track = trackF0(input, sampleRate, DEFAULT_F0, opts.f0Range);
   }
   const psola: PsolaOptions | undefined = f0Track ? { ...opts.psola, f0Track } : opts.psola;
   switch (method) {
@@ -223,19 +223,19 @@ export function pitchShift(
     case 'signalsmith':
       return signalsmithShift(input, sampleRate, ratio, {
         ...opts.signalsmith,
-        f0Track: f0Track ?? opts.signalsmith?.f0Track ?? trackF0(input, sampleRate, 'yin'),
+        f0Track: f0Track ?? opts.signalsmith?.f0Track ?? trackF0(input, sampleRate),
       });
     case 'hnm':
       return hnmShift(input, sampleRate, ratio, {
         ...opts.hnm,
-        f0Track: f0Track ?? opts.hnm?.f0Track ?? trackF0(input, sampleRate, 'yin'),
+        f0Track: f0Track ?? opts.hnm?.f0Track ?? trackF0(input, sampleRate),
       });
     case 'world':
       return worldShift(input, sampleRate, ratio, f0Track ? { ...opts.world, f0Track } : opts.world);
     case 'whisp':
       return whispShift(input, sampleRate, ratio, {
         ...opts.whisp,
-        f0Track: f0Track ?? opts.whisp?.f0Track ?? trackF0(input, sampleRate, 'yin'),
+        f0Track: f0Track ?? opts.whisp?.f0Track ?? trackF0(input, sampleRate),
       });
     default: {
       const never: never = method;

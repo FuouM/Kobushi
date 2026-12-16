@@ -44,55 +44,55 @@
   "ptdb": {
    "hnm": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 15.09,
-    "grossPitchErrorPct": 9.667,
-    "vuvErrorPct": 16.32,
-    "envelopeLsdDb": 1.478,
-    "hnrDeltaDb": -2.196,
-    "roundTripLsdDb": 3.58,
-    "roundTripSiSdrDb": -9.749,
+    "f0MedianAbsCents": 13.21,
+    "grossPitchErrorPct": 5.31,
+    "vuvErrorPct": 11.95,
+    "envelopeLsdDb": 1.602,
+    "hnrDeltaDb": -0.03881,
+    "roundTripLsdDb": 3.974,
+    "roundTripSiSdrDb": -17.24,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 57.23
+    "msPerSecond": 90.77
    },
    "lpc": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 15.19,
-    "grossPitchErrorPct": 13.04,
-    "vuvErrorPct": 16.32,
-    "envelopeLsdDb": 1.083,
-    "hnrDeltaDb": -2.47,
-    "roundTripLsdDb": 2.976,
-    "roundTripSiSdrDb": -5.406,
+    "f0MedianAbsCents": 11.91,
+    "grossPitchErrorPct": 6.69,
+    "vuvErrorPct": 12.32,
+    "envelopeLsdDb": 1.373,
+    "hnrDeltaDb": -0.8565,
+    "roundTripLsdDb": 3.845,
+    "roundTripSiSdrDb": -12.27,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 107.3
+    "msPerSecond": 143.9
    },
    "pghi": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 7.422,
-    "grossPitchErrorPct": 4.309,
-    "vuvErrorPct": 11.2,
-    "envelopeLsdDb": 4.5,
-    "hnrDeltaDb": -0.4945,
-    "roundTripLsdDb": 7.025,
-    "roundTripSiSdrDb": -19.14,
+    "f0MedianAbsCents": 7.172,
+    "grossPitchErrorPct": 3.698,
+    "vuvErrorPct": 11.12,
+    "envelopeLsdDb": 4.409,
+    "hnrDeltaDb": -0.06701,
+    "roundTripLsdDb": 6.973,
+    "roundTripSiSdrDb": -18.64,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 131.7
+    "msPerSecond": 153.9
    },
    "psola": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 14.22,
-    "grossPitchErrorPct": 11.82,
-    "vuvErrorPct": 15.28,
-    "envelopeLsdDb": 1.097,
-    "hnrDeltaDb": -2.218,
-    "roundTripLsdDb": 2.96,
-    "roundTripSiSdrDb": -5.306,
+    "f0MedianAbsCents": 11.88,
+    "grossPitchErrorPct": 6.377,
+    "vuvErrorPct": 10.82,
+    "envelopeLsdDb": 1.423,
+    "hnrDeltaDb": 0.2535,
+    "roundTripLsdDb": 3.824,
+    "roundTripSiSdrDb": -13.01,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 41.65
+    "msPerSecond": 67.01
    },
    "pv": {
     "lengthOkPct": 100,
@@ -105,46 +105,46 @@
     "roundTripSiSdrDb": -20.73,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 54.45
+    "msPerSecond": 59.26
    },
    "pv-formant": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 7.601,
-    "grossPitchErrorPct": 4.683,
-    "vuvErrorPct": 10.86,
-    "envelopeLsdDb": 4.589,
-    "hnrDeltaDb": 0.2043,
-    "roundTripLsdDb": 7.3,
-    "roundTripSiSdrDb": -19.44,
+    "f0MedianAbsCents": 7.63,
+    "grossPitchErrorPct": 4.185,
+    "vuvErrorPct": 10.78,
+    "envelopeLsdDb": 4.552,
+    "hnrDeltaDb": 0.03866,
+    "roundTripLsdDb": 7.244,
+    "roundTripSiSdrDb": -19.96,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 96.94
+    "msPerSecond": 120.3
    },
    "signalsmith": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 7.414,
-    "grossPitchErrorPct": 4.38,
-    "vuvErrorPct": 11.61,
-    "envelopeLsdDb": 5.297,
-    "hnrDeltaDb": -0.02758,
-    "roundTripLsdDb": 8.131,
-    "roundTripSiSdrDb": -19.4,
+    "f0MedianAbsCents": 9.768,
+    "grossPitchErrorPct": 2.869,
+    "vuvErrorPct": 30.64,
+    "envelopeLsdDb": 5.041,
+    "hnrDeltaDb": -0.005229,
+    "roundTripLsdDb": 8.269,
+    "roundTripSiSdrDb": -18.73,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 141.6
+    "msPerSecond": 172.8
    },
    "whisp": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 7.323,
-    "grossPitchErrorPct": 2.42,
-    "vuvErrorPct": 16.28,
-    "envelopeLsdDb": 1.027,
-    "hnrDeltaDb": -2.402,
-    "roundTripLsdDb": 2.161,
-    "roundTripSiSdrDb": -7.191,
+    "f0MedianAbsCents": 8.035,
+    "grossPitchErrorPct": 2.722,
+    "vuvErrorPct": 12.41,
+    "envelopeLsdDb": 1.289,
+    "hnrDeltaDb": -0.645,
+    "roundTripLsdDb": 2.774,
+    "roundTripSiSdrDb": -8.546,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 117.3
+    "msPerSecond": 169.5
    },
    "world": {
     "lengthOkPct": 100,
@@ -157,7 +157,7 @@
     "roundTripSiSdrDb": -22.21,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 589
+    "msPerSecond": 603
    },
    "wsola": {
     "lengthOkPct": 100,
@@ -170,61 +170,61 @@
     "roundTripSiSdrDb": -20.41,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 46.72
+    "msPerSecond": 49.87
    }
   },
   "vctk": {
    "hnm": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 9.53,
-    "grossPitchErrorPct": 2.642,
-    "vuvErrorPct": 6.59,
-    "envelopeLsdDb": 1.173,
-    "hnrDeltaDb": -1.711,
-    "roundTripLsdDb": 3.061,
-    "roundTripSiSdrDb": -10.62,
+    "f0MedianAbsCents": 6.898,
+    "grossPitchErrorPct": 1.543,
+    "vuvErrorPct": 4.02,
+    "envelopeLsdDb": 1.331,
+    "hnrDeltaDb": -0.2862,
+    "roundTripLsdDb": 3.485,
+    "roundTripSiSdrDb": -15.39,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 56.38
+    "msPerSecond": 82.73
    },
    "lpc": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 10.28,
-    "grossPitchErrorPct": 6.3,
-    "vuvErrorPct": 7.596,
-    "envelopeLsdDb": 0.9222,
-    "hnrDeltaDb": -2.541,
-    "roundTripLsdDb": 2.913,
-    "roundTripSiSdrDb": -6.533,
+    "f0MedianAbsCents": 7.218,
+    "grossPitchErrorPct": 2.81,
+    "vuvErrorPct": 6.026,
+    "envelopeLsdDb": 1.175,
+    "hnrDeltaDb": -1.124,
+    "roundTripLsdDb": 3.471,
+    "roundTripSiSdrDb": -11.26,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 107.9
+    "msPerSecond": 135.8
    },
    "pghi": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 4.591,
-    "grossPitchErrorPct": 0.995,
-    "vuvErrorPct": 4.291,
-    "envelopeLsdDb": 4.401,
-    "hnrDeltaDb": -0.1832,
-    "roundTripLsdDb": 7.113,
-    "roundTripSiSdrDb": -16.93,
+    "f0MedianAbsCents": 4.558,
+    "grossPitchErrorPct": 1.05,
+    "vuvErrorPct": 4.243,
+    "envelopeLsdDb": 4.358,
+    "hnrDeltaDb": 0.03246,
+    "roundTripLsdDb": 7.145,
+    "roundTripSiSdrDb": -16.1,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 133.5
+    "msPerSecond": 156.3
    },
    "psola": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 9.612,
-    "grossPitchErrorPct": 4.391,
-    "vuvErrorPct": 6.36,
-    "envelopeLsdDb": 0.9363,
-    "hnrDeltaDb": -1.421,
-    "roundTripLsdDb": 2.905,
-    "roundTripSiSdrDb": -6.844,
+    "f0MedianAbsCents": 5.978,
+    "grossPitchErrorPct": 2.121,
+    "vuvErrorPct": 4.461,
+    "envelopeLsdDb": 1.212,
+    "hnrDeltaDb": 0.2057,
+    "roundTripLsdDb": 3.41,
+    "roundTripSiSdrDb": -11.52,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 42.48
+    "msPerSecond": 65.37
    },
    "pv": {
     "lengthOkPct": 100,
@@ -237,46 +237,46 @@
     "roundTripSiSdrDb": -18.24,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 60.05
+    "msPerSecond": 61.49
    },
    "pv-formant": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 4.621,
-    "grossPitchErrorPct": 0.8182,
-    "vuvErrorPct": 6.278,
-    "envelopeLsdDb": 4.554,
-    "hnrDeltaDb": 0.3316,
-    "roundTripLsdDb": 7.336,
-    "roundTripSiSdrDb": -17.97,
+    "f0MedianAbsCents": 4.596,
+    "grossPitchErrorPct": 0.7908,
+    "vuvErrorPct": 5.927,
+    "envelopeLsdDb": 4.466,
+    "hnrDeltaDb": 0.6118,
+    "roundTripLsdDb": 7.312,
+    "roundTripSiSdrDb": -18.79,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 99.94
+    "msPerSecond": 120.9
    },
    "signalsmith": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 4.683,
-    "grossPitchErrorPct": 0.7864,
-    "vuvErrorPct": 5.639,
-    "envelopeLsdDb": 6.543,
-    "hnrDeltaDb": -0.08493,
-    "roundTripLsdDb": 8.855,
-    "roundTripSiSdrDb": -18.45,
+    "f0MedianAbsCents": null,
+    "grossPitchErrorPct": null,
+    "vuvErrorPct": 29.12,
+    "envelopeLsdDb": null,
+    "hnrDeltaDb": null,
+    "roundTripLsdDb": null,
+    "roundTripSiSdrDb": null,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 138.4
+    "msPerSecond": 159.6
    },
    "whisp": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 5.07,
-    "grossPitchErrorPct": 0.7313,
-    "vuvErrorPct": 6.519,
-    "envelopeLsdDb": 0.8602,
-    "hnrDeltaDb": -1.785,
-    "roundTripLsdDb": 2.009,
-    "roundTripSiSdrDb": -8.685,
+    "f0MedianAbsCents": 5.103,
+    "grossPitchErrorPct": 1.455,
+    "vuvErrorPct": 4.324,
+    "envelopeLsdDb": 1.089,
+    "hnrDeltaDb": -0.689,
+    "roundTripLsdDb": 2.54,
+    "roundTripSiSdrDb": -9.181,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 122.7
+    "msPerSecond": 188.7
    },
    "world": {
     "lengthOkPct": 100,
@@ -289,7 +289,7 @@
     "roundTripSiSdrDb": -20.22,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 560.6
+    "msPerSecond": 612.7
    },
    "wsola": {
     "lengthOkPct": 100,
@@ -302,61 +302,61 @@
     "roundTripSiSdrDb": -18.62,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 48.16
+    "msPerSecond": 47.61
    }
   },
   "vocalset": {
    "hnm": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 4.094,
-    "grossPitchErrorPct": 0.843,
-    "vuvErrorPct": 3.005,
-    "envelopeLsdDb": 5.528,
-    "hnrDeltaDb": -0.9813,
-    "roundTripLsdDb": 9.595,
-    "roundTripSiSdrDb": -21.92,
+    "f0MedianAbsCents": 2.239,
+    "grossPitchErrorPct": 0.4299,
+    "vuvErrorPct": 1.336,
+    "envelopeLsdDb": 5.114,
+    "hnrDeltaDb": -1.202,
+    "roundTripLsdDb": 8.104,
+    "roundTripSiSdrDb": -17.05,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 98.38
+    "msPerSecond": 115.2
    },
    "lpc": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 4.433,
-    "grossPitchErrorPct": 2.618,
-    "vuvErrorPct": 4.215,
-    "envelopeLsdDb": 4.025,
-    "hnrDeltaDb": -3.613,
-    "roundTripLsdDb": 9.662,
-    "roundTripSiSdrDb": -25.14,
+    "f0MedianAbsCents": 2.575,
+    "grossPitchErrorPct": 3.087,
+    "vuvErrorPct": 3.255,
+    "envelopeLsdDb": 4.01,
+    "hnrDeltaDb": -3.787,
+    "roundTripLsdDb": 8.503,
+    "roundTripSiSdrDb": -24.24,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 107.7
+    "msPerSecond": 121
    },
    "pghi": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 1.227,
-    "grossPitchErrorPct": 0.4752,
-    "vuvErrorPct": 1.419,
-    "envelopeLsdDb": 7.115,
-    "hnrDeltaDb": -2.399,
-    "roundTripLsdDb": 6.831,
-    "roundTripSiSdrDb": -16.27,
+    "f0MedianAbsCents": 1.241,
+    "grossPitchErrorPct": 0.4056,
+    "vuvErrorPct": 1.21,
+    "envelopeLsdDb": 7.256,
+    "hnrDeltaDb": -2.412,
+    "roundTripLsdDb": 6.753,
+    "roundTripSiSdrDb": -13.65,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 113
+    "msPerSecond": 122.8
    },
    "psola": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 4.533,
-    "grossPitchErrorPct": 1.291,
-    "vuvErrorPct": 2.546,
-    "envelopeLsdDb": 4.35,
-    "hnrDeltaDb": -2.151,
-    "roundTripLsdDb": 9.792,
-    "roundTripSiSdrDb": -24.95,
+    "f0MedianAbsCents": 2.201,
+    "grossPitchErrorPct": 0.7745,
+    "vuvErrorPct": 1.336,
+    "envelopeLsdDb": 4.308,
+    "hnrDeltaDb": -2.502,
+    "roundTripLsdDb": 8.372,
+    "roundTripSiSdrDb": -18.35,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 47.04
+    "msPerSecond": 58.52
    },
    "pv": {
     "lengthOkPct": 100,
@@ -369,46 +369,46 @@
     "roundTripSiSdrDb": -10.11,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 48.07
+    "msPerSecond": 51.2
    },
    "pv-formant": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 1.029,
-    "grossPitchErrorPct": 0.4283,
-    "vuvErrorPct": 1.711,
-    "envelopeLsdDb": 7.942,
-    "hnrDeltaDb": -1.742,
-    "roundTripLsdDb": 7.8,
-    "roundTripSiSdrDb": -12.74,
+    "f0MedianAbsCents": 1.02,
+    "grossPitchErrorPct": 0.4231,
+    "vuvErrorPct": 1.503,
+    "envelopeLsdDb": 8.015,
+    "hnrDeltaDb": -1.774,
+    "roundTripLsdDb": 7.723,
+    "roundTripSiSdrDb": -11.67,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 83.03
+    "msPerSecond": 97.31
    },
    "signalsmith": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 1.771,
-    "grossPitchErrorPct": 0.4771,
-    "vuvErrorPct": 1.252,
-    "envelopeLsdDb": 10.09,
-    "hnrDeltaDb": -1.446,
-    "roundTripLsdDb": 10.11,
-    "roundTripSiSdrDb": -20.71,
+    "f0MedianAbsCents": 1.757,
+    "grossPitchErrorPct": 0.5674,
+    "vuvErrorPct": 1.586,
+    "envelopeLsdDb": 10.13,
+    "hnrDeltaDb": -1.44,
+    "roundTripLsdDb": 10.02,
+    "roundTripSiSdrDb": -18.88,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 132.1
+    "msPerSecond": 145.1
    },
    "whisp": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 1.346,
-    "grossPitchErrorPct": 0.1756,
-    "vuvErrorPct": 3.005,
-    "envelopeLsdDb": 4.878,
-    "hnrDeltaDb": -1.292,
-    "roundTripLsdDb": 6.768,
-    "roundTripSiSdrDb": -13.81,
+    "f0MedianAbsCents": 1.384,
+    "grossPitchErrorPct": 0.3998,
+    "vuvErrorPct": 1.461,
+    "envelopeLsdDb": 4.744,
+    "hnrDeltaDb": -1.237,
+    "roundTripLsdDb": 6.342,
+    "roundTripSiSdrDb": -2.26,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 183.1
+    "msPerSecond": 214.1
    },
    "world": {
     "lengthOkPct": 100,
@@ -421,7 +421,7 @@
     "roundTripSiSdrDb": -16.65,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 724.2
+    "msPerSecond": 744.7
    },
    "wsola": {
     "lengthOkPct": 100,
@@ -434,61 +434,61 @@
     "roundTripSiSdrDb": -16.48,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 41.08
+    "msPerSecond": 44.44
    }
   },
   "vocadito": {
    "hnm": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 9.99,
-    "grossPitchErrorPct": 6.749,
-    "vuvErrorPct": 12.73,
-    "envelopeLsdDb": 2.982,
-    "hnrDeltaDb": -1.088,
-    "roundTripLsdDb": 6.615,
-    "roundTripSiSdrDb": -20.24,
+    "f0MedianAbsCents": 7.834,
+    "grossPitchErrorPct": 3.106,
+    "vuvErrorPct": 8.848,
+    "envelopeLsdDb": 2.786,
+    "hnrDeltaDb": -1.273,
+    "roundTripLsdDb": 6.576,
+    "roundTripSiSdrDb": -20.83,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 92.32
+    "msPerSecond": 106.5
    },
    "lpc": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 12.06,
-    "grossPitchErrorPct": 11.92,
-    "vuvErrorPct": 14.98,
-    "envelopeLsdDb": 2.142,
-    "hnrDeltaDb": -2.977,
-    "roundTripLsdDb": 6.692,
-    "roundTripSiSdrDb": -18,
+    "f0MedianAbsCents": 9.728,
+    "grossPitchErrorPct": 7.364,
+    "vuvErrorPct": 12.15,
+    "envelopeLsdDb": 2.124,
+    "hnrDeltaDb": -2.914,
+    "roundTripLsdDb": 6.701,
+    "roundTripSiSdrDb": -22.11,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 108
+    "msPerSecond": 123.8
    },
    "pghi": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 7.277,
-    "grossPitchErrorPct": 4.258,
+    "f0MedianAbsCents": 7.294,
+    "grossPitchErrorPct": 4.243,
     "vuvErrorPct": 9.015,
-    "envelopeLsdDb": 4.556,
-    "hnrDeltaDb": -2.566,
-    "roundTripLsdDb": 7.064,
-    "roundTripSiSdrDb": -16.98,
+    "envelopeLsdDb": 4.599,
+    "hnrDeltaDb": -2.294,
+    "roundTripLsdDb": 7.063,
+    "roundTripSiSdrDb": -17.02,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 113.4
+    "msPerSecond": 124.8
    },
    "psola": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 12.3,
-    "grossPitchErrorPct": 9.552,
-    "vuvErrorPct": 12.48,
-    "envelopeLsdDb": 2.157,
-    "hnrDeltaDb": -0.7175,
-    "roundTripLsdDb": 6.63,
-    "roundTripSiSdrDb": -17.66,
+    "f0MedianAbsCents": 9.111,
+    "grossPitchErrorPct": 4.887,
+    "vuvErrorPct": 9.14,
+    "envelopeLsdDb": 2.204,
+    "hnrDeltaDb": -0.9687,
+    "roundTripLsdDb": 6.527,
+    "roundTripSiSdrDb": -18.77,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 50.01
+    "msPerSecond": 61.19
    },
    "pv": {
     "lengthOkPct": 100,
@@ -501,46 +501,46 @@
     "roundTripSiSdrDb": -15.77,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 49.05
+    "msPerSecond": 51.45
    },
    "pv-formant": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 7.614,
-    "grossPitchErrorPct": 4.657,
-    "vuvErrorPct": 8.973,
-    "envelopeLsdDb": 5.11,
-    "hnrDeltaDb": -1.679,
-    "roundTripLsdDb": 7.912,
-    "roundTripSiSdrDb": -18.52,
+    "f0MedianAbsCents": 7.615,
+    "grossPitchErrorPct": 4.304,
+    "vuvErrorPct": 8.932,
+    "envelopeLsdDb": 5.154,
+    "hnrDeltaDb": -1.247,
+    "roundTripLsdDb": 7.907,
+    "roundTripSiSdrDb": -15.15,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 85.89
+    "msPerSecond": 100.6
    },
    "signalsmith": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 6.845,
-    "grossPitchErrorPct": 3.601,
-    "vuvErrorPct": 9.098,
-    "envelopeLsdDb": 6.442,
-    "hnrDeltaDb": -1.661,
-    "roundTripLsdDb": 9.893,
-    "roundTripSiSdrDb": -21.1,
+    "f0MedianAbsCents": 6.877,
+    "grossPitchErrorPct": 2.787,
+    "vuvErrorPct": 11.31,
+    "envelopeLsdDb": 6.455,
+    "hnrDeltaDb": -1.182,
+    "roundTripLsdDb": 9.709,
+    "roundTripSiSdrDb": -21.97,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 134.1
+    "msPerSecond": 147.9
    },
    "whisp": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 7.06,
-    "grossPitchErrorPct": 3.922,
-    "vuvErrorPct": 12.73,
-    "envelopeLsdDb": 2.356,
-    "hnrDeltaDb": -1.235,
-    "roundTripLsdDb": 4.933,
-    "roundTripSiSdrDb": -16.1,
+    "f0MedianAbsCents": 7.122,
+    "grossPitchErrorPct": 3.713,
+    "vuvErrorPct": 9.265,
+    "envelopeLsdDb": 2.368,
+    "hnrDeltaDb": -1.017,
+    "roundTripLsdDb": 4.975,
+    "roundTripSiSdrDb": -12.88,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 230.8
+    "msPerSecond": 255.8
    },
    "world": {
     "lengthOkPct": 100,
@@ -553,7 +553,7 @@
     "roundTripSiSdrDb": -19.95,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 673
+    "msPerSecond": 691.5
    },
    "wsola": {
     "lengthOkPct": 100,
@@ -566,61 +566,61 @@
     "roundTripSiSdrDb": -16.81,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 41.07
+    "msPerSecond": 41.84
    }
   },
   "synthetic": {
    "hnm": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 9.592,
+    "f0MedianAbsCents": 6.488,
     "grossPitchErrorPct": 0,
-    "vuvErrorPct": 4.125,
-    "envelopeLsdDb": 7.219,
-    "hnrDeltaDb": -3.793,
-    "roundTripLsdDb": 10.93,
-    "roundTripSiSdrDb": -18.1,
+    "vuvErrorPct": 2,
+    "envelopeLsdDb": 6.891,
+    "hnrDeltaDb": -2.532,
+    "roundTripLsdDb": 6.631,
+    "roundTripSiSdrDb": -15.4,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 181.2
+    "msPerSecond": 203
    },
    "lpc": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 11.37,
+    "f0MedianAbsCents": 8.053,
     "grossPitchErrorPct": 0,
-    "vuvErrorPct": 3.875,
-    "envelopeLsdDb": 6.199,
-    "hnrDeltaDb": -8.729,
-    "roundTripLsdDb": 10.14,
-    "roundTripSiSdrDb": -16.96,
+    "vuvErrorPct": 2.5,
+    "envelopeLsdDb": 6.127,
+    "hnrDeltaDb": -8.191,
+    "roundTripLsdDb": 7.38,
+    "roundTripSiSdrDb": -9.257,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 114.8
+    "msPerSecond": 136.4
    },
    "pghi": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 6.166,
+    "f0MedianAbsCents": 6.01,
     "grossPitchErrorPct": 0,
-    "vuvErrorPct": 2.375,
-    "envelopeLsdDb": 6.654,
-    "hnrDeltaDb": -6.099,
-    "roundTripLsdDb": 9.539,
-    "roundTripSiSdrDb": -5.899,
+    "vuvErrorPct": 2.25,
+    "envelopeLsdDb": 6.66,
+    "hnrDeltaDb": -6.067,
+    "roundTripLsdDb": 9.565,
+    "roundTripSiSdrDb": -6.515,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 105
+    "msPerSecond": 129.1
    },
    "psola": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 11.59,
+    "f0MedianAbsCents": 7.918,
     "grossPitchErrorPct": 0,
-    "vuvErrorPct": 3.875,
-    "envelopeLsdDb": 6.189,
-    "hnrDeltaDb": -3.843,
-    "roundTripLsdDb": 13.17,
-    "roundTripSiSdrDb": -19.07,
+    "vuvErrorPct": 2.375,
+    "envelopeLsdDb": 5.489,
+    "hnrDeltaDb": -3.345,
+    "roundTripLsdDb": 11.28,
+    "roundTripSiSdrDb": -9.353,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 35.24
+    "msPerSecond": 48.94
    },
    "pv": {
     "lengthOkPct": 100,
@@ -633,46 +633,46 @@
     "roundTripSiSdrDb": -6.74,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 52.26
+    "msPerSecond": 54.62
    },
    "pv-formant": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 6.034,
+    "f0MedianAbsCents": 6.035,
     "grossPitchErrorPct": 0,
-    "vuvErrorPct": 2,
-    "envelopeLsdDb": 7.65,
-    "hnrDeltaDb": -5.881,
-    "roundTripLsdDb": 10.47,
-    "roundTripSiSdrDb": -6.298,
+    "vuvErrorPct": 2.125,
+    "envelopeLsdDb": 7.655,
+    "hnrDeltaDb": -5.91,
+    "roundTripLsdDb": 10.54,
+    "roundTripSiSdrDb": -8.058,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 87.64
+    "msPerSecond": 107.7
    },
    "signalsmith": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 3.088,
+    "f0MedianAbsCents": 3.133,
     "grossPitchErrorPct": 0,
-    "vuvErrorPct": 2.125,
-    "envelopeLsdDb": 11.01,
-    "hnrDeltaDb": -7.633,
-    "roundTripLsdDb": 23.53,
-    "roundTripSiSdrDb": -21.25,
+    "vuvErrorPct": 2.25,
+    "envelopeLsdDb": 10.68,
+    "hnrDeltaDb": -7.704,
+    "roundTripLsdDb": 24.26,
+    "roundTripSiSdrDb": -18.34,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 134.6
+    "msPerSecond": 157.2
    },
    "whisp": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 5.227,
+    "f0MedianAbsCents": 5.094,
     "grossPitchErrorPct": 0,
-    "vuvErrorPct": 3.875,
-    "envelopeLsdDb": 6.623,
-    "hnrDeltaDb": -2.787,
-    "roundTripLsdDb": 7.2,
-    "roundTripSiSdrDb": -16.41,
+    "vuvErrorPct": 2.25,
+    "envelopeLsdDb": 6.492,
+    "hnrDeltaDb": -2.886,
+    "roundTripLsdDb": 6.618,
+    "roundTripSiSdrDb": -3.24,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 298.6
+    "msPerSecond": 326.1
    },
    "world": {
     "lengthOkPct": 100,
@@ -685,7 +685,7 @@
     "roundTripSiSdrDb": -18.92,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 660.7
+    "msPerSecond": 695.5
    },
    "wsola": {
     "lengthOkPct": 100,
@@ -698,61 +698,61 @@
     "roundTripSiSdrDb": -8.357,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 28.01
+    "msPerSecond": 33.74
    }
   },
   "teto": {
    "hnm": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 5.912,
-    "grossPitchErrorPct": 4.028,
-    "vuvErrorPct": 7.012,
-    "envelopeLsdDb": 3.927,
-    "hnrDeltaDb": -0.05826,
-    "roundTripLsdDb": 8.34,
-    "roundTripSiSdrDb": -35.06,
+    "f0MedianAbsCents": 4.244,
+    "grossPitchErrorPct": 1.584,
+    "vuvErrorPct": 4.549,
+    "envelopeLsdDb": 3.778,
+    "hnrDeltaDb": -0.3832,
+    "roundTripLsdDb": 7.673,
+    "roundTripSiSdrDb": -23.09,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 88.42
+    "msPerSecond": 105.2
    },
    "lpc": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 4.662,
-    "grossPitchErrorPct": 4.414,
-    "vuvErrorPct": 14.07,
-    "envelopeLsdDb": 3.532,
-    "hnrDeltaDb": -2.178,
-    "roundTripLsdDb": 8.392,
-    "roundTripSiSdrDb": -24.74,
+    "f0MedianAbsCents": 3.004,
+    "grossPitchErrorPct": 2.408,
+    "vuvErrorPct": 11.73,
+    "envelopeLsdDb": 3.461,
+    "hnrDeltaDb": -2.33,
+    "roundTripLsdDb": 7.97,
+    "roundTripSiSdrDb": -23.89,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 110.4
+    "msPerSecond": 123.9
    },
    "pghi": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 2.01,
-    "grossPitchErrorPct": 0.8865,
-    "vuvErrorPct": 5.092,
-    "envelopeLsdDb": 5.83,
-    "hnrDeltaDb": -0.7668,
-    "roundTripLsdDb": 6.533,
-    "roundTripSiSdrDb": -21.81,
+    "f0MedianAbsCents": 1.982,
+    "grossPitchErrorPct": 0.9472,
+    "vuvErrorPct": 3.923,
+    "envelopeLsdDb": 5.861,
+    "hnrDeltaDb": -0.7873,
+    "roundTripLsdDb": 6.526,
+    "roundTripSiSdrDb": -21.22,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 113.2
+    "msPerSecond": 120.3
    },
    "psola": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 4.326,
-    "grossPitchErrorPct": 3.922,
-    "vuvErrorPct": 7.429,
-    "envelopeLsdDb": 2.988,
-    "hnrDeltaDb": -0.4081,
-    "roundTripLsdDb": 8.125,
-    "roundTripSiSdrDb": -22.08,
+    "f0MedianAbsCents": 2.672,
+    "grossPitchErrorPct": 0.8634,
+    "vuvErrorPct": 6.636,
+    "envelopeLsdDb": 2.981,
+    "hnrDeltaDb": -0.8792,
+    "roundTripLsdDb": 7.569,
+    "roundTripSiSdrDb": -29.08,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 47.3
+    "msPerSecond": 59.31
    },
    "pv": {
     "lengthOkPct": 100,
@@ -765,46 +765,46 @@
     "roundTripSiSdrDb": -16.54,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 46.45
+    "msPerSecond": 49.01
    },
    "pv-formant": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 1.64,
-    "grossPitchErrorPct": 0.6082,
-    "vuvErrorPct": 4.967,
-    "envelopeLsdDb": 6.45,
-    "hnrDeltaDb": -0.2334,
-    "roundTripLsdDb": 7.501,
-    "roundTripSiSdrDb": -20.6,
+    "f0MedianAbsCents": 1.646,
+    "grossPitchErrorPct": 0.6541,
+    "vuvErrorPct": 3.965,
+    "envelopeLsdDb": 6.492,
+    "hnrDeltaDb": -0.1806,
+    "roundTripLsdDb": 7.527,
+    "roundTripSiSdrDb": -17.98,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 85.1
+    "msPerSecond": 97.97
    },
    "signalsmith": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 2.316,
-    "grossPitchErrorPct": 0.9649,
-    "vuvErrorPct": 5.968,
-    "envelopeLsdDb": 8.004,
-    "hnrDeltaDb": -1.044,
-    "roundTripLsdDb": 9.236,
-    "roundTripSiSdrDb": -24.27,
+    "f0MedianAbsCents": 2.336,
+    "grossPitchErrorPct": 1.029,
+    "vuvErrorPct": 5.927,
+    "envelopeLsdDb": 8.008,
+    "hnrDeltaDb": -1.029,
+    "roundTripLsdDb": 9.226,
+    "roundTripSiSdrDb": -23.13,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 133.2
+    "msPerSecond": 147
    },
    "whisp": {
     "lengthOkPct": 100,
-    "f0MedianAbsCents": 2.114,
-    "grossPitchErrorPct": 0.7976,
-    "vuvErrorPct": 10.18,
-    "envelopeLsdDb": 3.179,
-    "hnrDeltaDb": -0.3326,
-    "roundTripLsdDb": 5.936,
-    "roundTripSiSdrDb": -20.57,
+    "f0MedianAbsCents": 2.124,
+    "grossPitchErrorPct": 0.8886,
+    "vuvErrorPct": 6.26,
+    "envelopeLsdDb": 3.166,
+    "hnrDeltaDb": -0.3846,
+    "roundTripLsdDb": 5.775,
+    "roundTripSiSdrDb": -16.01,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 214.9
+    "msPerSecond": 229.4
    },
    "world": {
     "lengthOkPct": 100,
@@ -817,7 +817,7 @@
     "roundTripSiSdrDb": -18.66,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 656.2
+    "msPerSecond": 718.3
    },
    "wsola": {
     "lengthOkPct": 100,
@@ -830,7 +830,7 @@
     "roundTripSiSdrDb": -18.9,
     "utmos": null,
     "utmosDelta": null,
-    "msPerSecond": 40.13
+    "msPerSecond": 44.7
    }
   }
  }
