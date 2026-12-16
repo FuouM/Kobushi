@@ -32,6 +32,7 @@ import {
   kPi,
   matlabRound,
   nuttallWindow,
+  halfSpectrum,
   type HalfSpectrum,
 } from './common.ts';
 
@@ -74,35 +75,62 @@ function getWaveformAndSpectrum(x: Float32Array, yLength: number, fftSize: numbe
   return { y, spec: forwardReal(y, fftSize) };
 }
 
+/** Work buffers for getFilteredSignal, per FFT size (one band at a time). */
+interface FilterWork {
+  B: HalfSpectrum;
+  prod: HalfSpectrum;
+  filtered: Float64Array;
+  out: Float64Array;
+}
+const filterWork = new Map<number, FilterWork>();
+
+/** Band-pass the signal around boundaryF0; the result (valid to yLength) is reused by the next call. */
 function getFilteredSignal(boundaryF0: number, fftSize: number, fs: number, ySpec: HalfSpectrum, yLength: number): Float64Array {
+  let w = filterWork.get(fftSize);
+  if (!w) {
+    w = { B: halfSpectrum(fftSize), prod: halfSpectrum(fftSize), filtered: new Float64Array(fftSize), out: new Float64Array(fftSize) };
+    filterWork.set(fftSize, w);
+  }
   const half = matlabRound((fs / boundaryF0) * 2);
   const bp = nuttallWindow(half * 2 + 1);
   for (let i = -half; i <= half; ++i) bp[i + half] *= Math.cos((2 * kPi * boundaryF0 * i) / fs);
-  const B = forwardReal(bp, fftSize);
+  const B = forwardReal(bp, fftSize, bp.length, w.B);
   const n = fftSize / 2;
-  const prod: HalfSpectrum = { re: new Float64Array(n + 1), im: new Float64Array(n + 1) };
+  const pr = w.prod.re;
+  const pi = w.prod.im;
+  const yr = ySpec.re;
+  const yi = ySpec.im;
+  const br = B.re;
+  const bi = B.im;
   for (let i = 0; i <= n; ++i) {
-    prod.re[i] = ySpec.re[i] * B.re[i] - ySpec.im[i] * B.im[i];
-    prod.im[i] = ySpec.re[i] * B.im[i] + ySpec.im[i] * B.re[i];
+    pr[i] = yr[i] * br[i] - yi[i] * bi[i];
+    pi[i] = yr[i] * bi[i] + yi[i] * br[i];
   }
-  const filtered = inverseRealUnnormalized(prod, fftSize);
+  const filtered = inverseRealUnnormalized(w.prod, fftSize, w.filtered);
   const bias = half + 1;
-  const out = new Float64Array(fftSize);
-  for (let i = 0; i < yLength; ++i) out[i] = filtered[i + bias];
+  const out = w.out;
+  out.set(filtered.subarray(bias, bias + yLength));
   return out;
 }
 
+let edgeBuf = new Int32Array(0);
+
 function zeroCrossingEngine(s: Float64Array, yLength: number, fs: number): IntervalSet {
-  const edges: number[] = [];
-  for (let i = 0; i < yLength - 1; ++i) if (0 < s[i] && s[i + 1] <= 0) edges.push(i + 1);
-  const count = edges.length;
+  if (edgeBuf.length < yLength) edgeBuf = new Int32Array(yLength);
+  const edges = edgeBuf;
+  let count = 0;
+  for (let i = 0; i < yLength - 1; ++i) if (0 < s[i] && s[i + 1] <= 0) edges[count++] = i + 1;
   const locations = new Float64Array(Math.max(0, count - 1));
   const intervals = new Float64Array(Math.max(0, count - 1));
   if (count < 2) return { locations, intervals, count: 0 };
-  const fine = edges.map((e) => e - s[e - 1] / (s[e] - s[e - 1]));
+  let e = edges[0];
+  let prev = e - s[e - 1] / (s[e] - s[e - 1]);
   for (let i = 0; i < count - 1; ++i) {
-    intervals[i] = fs / (fine[i + 1] - fine[i]);
-    locations[i] = (fine[i] + fine[i + 1]) / 2 / fs;
+    e = edges[i + 1];
+    const fine = e - s[e - 1] / (s[e] - s[e - 1]);
+    intervals[i] = fs / (fine - prev);
+    locations[i] = (prev + fine) / 2 / fs;
+    prev = fine;
   }
   return { locations, intervals, count: count - 1 };
 }
@@ -174,6 +202,32 @@ function overlapCandidates(f0Length: number, n: number, cands: Float64Array[]): 
   }
 }
 
+/** cos/sin(2πk/n) for k < n, per n (refinedF0's DFT kernels and window phases). */
+const unitCircle = new Map<number, { c: Float64Array; s: Float64Array }>();
+function circle(n: number): { c: Float64Array; s: Float64Array } {
+  let t = unitCircle.get(n);
+  if (!t) {
+    t = { c: new Float64Array(n), s: new Float64Array(n) };
+    for (let k = 0; k < n; k++) {
+      t.c[k] = Math.cos((2 * kPi * k) / n);
+      t.s[k] = Math.sin((2 * kPi * k) / n);
+    }
+    unitCircle.set(n, t);
+  }
+  return t;
+}
+
+let refineA = new Float64Array(0);
+let refineB = new Float64Array(0);
+
+/**
+ * Instantaneous-frequency refinement of one candidate (harvest.cpp
+ * GetRefinedF0). WORLD takes two FFTs of the windowed frame and reads only the
+ * ≤ 6 bins at the harmonics; this evaluates those bins directly as DFT sums
+ * (exact twiddles from a table), which is the same quantity with different
+ * rounding (≈1e-13 relative) and ~20× less work. The Blackman window's phase is
+ * split as cos(φ0 + 2πi/L) so it needs no per-sample Math.cos.
+ */
 function refinedF0(y: Float64Array, yLength: number, fs: number, position: number, f0: number, f0Floor: number, f0Ceil: number): [number, number] {
   if (f0 <= 0) return [0, 0];
   const halfLen = Math.trunc((1.5 * fs) / f0 + 1);
@@ -181,37 +235,62 @@ function refinedF0(y: Float64Array, yLength: number, fs: number, position: numbe
   const baseLength = halfLen * 2 + 1;
   const fftSize = Math.trunc(Math.pow(2, 2 + Math.trunc(Math.log(halfLen * 2 + 1) / kLog2)));
   const basicIndex = matlabRound((position - halfLen / fs) * fs + 0.001);
-  const mainWin = new Float64Array(baseLength);
-  for (let i = 0; i < baseLength; ++i) {
-    const t = (basicIndex + i - 1) / fs - position;
-    mainWin[i] = 0.42 + 0.5 * Math.cos((2 * kPi * t) / windowLengthInTime) + 0.08 * Math.cos((4 * kPi * t) / windowLengthInTime);
+  if (refineA.length < baseLength) {
+    refineA = new Float64Array(baseLength);
+    refineB = new Float64Array(baseLength);
   }
-  const diffWin = new Float64Array(baseLength);
-  diffWin[0] = -mainWin[1] / 2;
-  for (let i = 1; i < baseLength - 1; ++i) diffWin[i] = -(mainWin[i + 1] - mainWin[i - 1]) / 2;
-  diffWin[baseLength - 1] = mainWin[baseLength - 2] / 2;
-  const a = new Float64Array(baseLength);
-  const b = new Float64Array(baseLength);
+  const a = refineA;
+  const b = refineB;
+  // Main window w[i] = 0.42 + 0.5·cos θi + 0.08·cos 2θi, θi = 2π((basicIndex + i − 1)/fs − position)/W.
+  const phi0 = (2 * kPi * ((basicIndex - 1) / fs - position)) / windowLengthInTime;
+  const cp = Math.cos(phi0);
+  const sp = Math.sin(phi0);
+  const win = circle(baseLength);
+  // Keep the main window in b for the difference below.
+  for (let i = 0; i < baseLength; ++i) {
+    const c = cp * win.c[i] - sp * win.s[i];
+    b[i] = 0.42 + 0.5 * c + 0.08 * (2 * c * c - 1);
+  }
+  // a = x·w, b = x·(−dw/di) (central differences, one-sided at the ends).
+  let prev = b[0];
   for (let i = 0; i < baseLength; ++i) {
     const v = y[Math.max(0, Math.min(yLength - 1, basicIndex + i - 1))];
-    a[i] = v * mainWin[i];
-    b[i] = v * diffWin[i];
+    const cur = b[i];
+    const d = i === 0 ? -b[1] / 2 : i === baseLength - 1 ? prev / 2 : -(b[i + 1] - prev) / 2;
+    a[i] = v * cur;
+    b[i] = v * d;
+    prev = cur;
   }
-  const M = forwardReal(a, fftSize);
-  const D = forwardReal(b, fftSize);
+  const tw = circle(fftSize);
+  const mask = fftSize - 1;
   const nh = Math.min(Math.trunc(fs / 2 / f0), 6);
   let num = 0;
   let den = 0;
   let score = 0;
-  for (let i = 0; i < nh; ++i) {
-    const idx = matlabRound(((f0 * fftSize) / fs) * (i + 1));
-    const power = M.re[idx] * M.re[idx] + M.im[idx] * M.im[idx];
-    const numI = M.re[idx] * D.im[idx] - M.im[idx] * D.re[idx];
+  for (let h = 0; h < nh; ++h) {
+    const idx = matlabRound(((f0 * fftSize) / fs) * (h + 1));
+    // M = Σ a[i]·e^{−2πi·idx·i/N}, D likewise for b.
+    let mr = 0;
+    let mi = 0;
+    let dr = 0;
+    let di = 0;
+    let j = 0;
+    for (let i = 0; i < baseLength; ++i) {
+      const c = tw.c[j];
+      const s = tw.s[j];
+      mr += a[i] * c;
+      mi -= a[i] * s;
+      dr += b[i] * c;
+      di -= b[i] * s;
+      j = (j + idx) & mask;
+    }
+    const power = mr * mr + mi * mi;
+    const numI = mr * di - mi * dr;
     const inst = power === 0 ? 0 : (idx * fs) / fftSize + ((numI / power) * fs) / 2 / kPi;
     const amp = Math.sqrt(power);
     num += amp * inst;
-    den += amp * (i + 1);
-    score += Math.abs((inst / (i + 1) - f0) / f0);
+    den += amp * (h + 1);
+    score += Math.abs((inst / (h + 1) - f0) / f0);
   }
   const refined = num / (den + kMySafeGuardMinimum);
   const sc = 1 / (score / nh + kMySafeGuardMinimum);

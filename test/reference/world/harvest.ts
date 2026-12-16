@@ -1,0 +1,511 @@
+/**
+ * world/harvest.ts — Harvest f0 estimator.
+ *
+ *   M. Morise, "Harvest: A high-performance fundamental frequency estimator
+ *   from speech signals," Proc. Interspeech 2017, pp. 2321–2325.
+ *
+ * TypeScript port of harvest.cpp from WORLD by Masanori Morise
+ * (https://github.com/mmorise/World). Copyright (c) 2010 M. Morise. All rights
+ * reserved. Redistribution and use in source and binary forms, with or without
+ * modification, are permitted under the modified BSD license reproduced in
+ * THIRD_PARTY_NOTICES.md (WORLD section).
+ *
+ * Outline: band-pass the (decimated) signal around 40 bands per octave; in
+ * each band, zero crossings, peaks and dips give four interval-based f0
+ * estimates whose agreement makes an f0 candidate; candidates are refined by
+ * instantaneous frequency over 6 harmonics, unreliable ones dropped, the
+ * contour fixed in four steps (rapid changes, short voiced runs, extension
+ * along continuity, short gaps) and smoothed by a zero-phase Butterworth.
+ */
+
+import type { F0Track } from '../../../src/yin.ts';
+import {
+  decimate,
+  forwardReal,
+  getSuitableFFTSize,
+  interp1,
+  inverseRealUnnormalized,
+  kCeilF0,
+  kFloorF0,
+  kLog2,
+  kMySafeGuardMinimum,
+  kPi,
+  matlabRound,
+  nuttallWindow,
+  type HalfSpectrum,
+} from './common.ts';
+
+export interface HarvestOptions {
+  /** Hz. Default 71 (WORLD kFloorF0). */
+  fmin?: number;
+  /** Hz. Default 800 (WORLD kCeilF0). */
+  fmax?: number;
+  /** Frame period, ms. Default 5. */
+  framePeriod?: number;
+}
+
+interface IntervalSet {
+  locations: Float64Array;
+  intervals: Float64Array;
+  count: number;
+}
+
+function getWaveformAndSpectrum(x: Float32Array, yLength: number, fftSize: number, r: number): { y: Float64Array; spec: HalfSpectrum } {
+  const y = new Float64Array(fftSize);
+  const xLength = x.length;
+  if (r === 1) {
+    for (let i = 0; i < xLength; ++i) y[i] = x[i];
+  } else {
+    const lag = Math.ceil(140 / r) * r;
+    const newLength = xLength + lag * 2;
+    const newX = new Float64Array(newLength);
+    for (let i = 0; i < lag; ++i) newX[i] = x[0];
+    for (let i = lag; i < lag + xLength; ++i) newX[i] = x[i - lag];
+    for (let i = lag + xLength; i < newLength; ++i) newX[i] = x[xLength - 1];
+    const newY = new Float64Array(newLength);
+    decimate(newX, r, newY);
+    for (let i = 0; i < yLength; ++i) y[i] = newY[lag / r + i];
+  }
+  let mean = 0;
+  for (let i = 0; i < yLength; ++i) mean += y[i];
+  mean /= yLength;
+  for (let i = 0; i < yLength; ++i) y[i] -= mean;
+  for (let i = yLength; i < fftSize; ++i) y[i] = 0;
+  return { y, spec: forwardReal(y, fftSize) };
+}
+
+function getFilteredSignal(boundaryF0: number, fftSize: number, fs: number, ySpec: HalfSpectrum, yLength: number): Float64Array {
+  const half = matlabRound((fs / boundaryF0) * 2);
+  const bp = nuttallWindow(half * 2 + 1);
+  for (let i = -half; i <= half; ++i) bp[i + half] *= Math.cos((2 * kPi * boundaryF0 * i) / fs);
+  const B = forwardReal(bp, fftSize);
+  const n = fftSize / 2;
+  const prod: HalfSpectrum = { re: new Float64Array(n + 1), im: new Float64Array(n + 1) };
+  for (let i = 0; i <= n; ++i) {
+    prod.re[i] = ySpec.re[i] * B.re[i] - ySpec.im[i] * B.im[i];
+    prod.im[i] = ySpec.re[i] * B.im[i] + ySpec.im[i] * B.re[i];
+  }
+  const filtered = inverseRealUnnormalized(prod, fftSize);
+  const bias = half + 1;
+  const out = new Float64Array(fftSize);
+  for (let i = 0; i < yLength; ++i) out[i] = filtered[i + bias];
+  return out;
+}
+
+function zeroCrossingEngine(s: Float64Array, yLength: number, fs: number): IntervalSet {
+  const edges: number[] = [];
+  for (let i = 0; i < yLength - 1; ++i) if (0 < s[i] && s[i + 1] <= 0) edges.push(i + 1);
+  const count = edges.length;
+  const locations = new Float64Array(Math.max(0, count - 1));
+  const intervals = new Float64Array(Math.max(0, count - 1));
+  if (count < 2) return { locations, intervals, count: 0 };
+  const fine = edges.map((e) => e - s[e - 1] / (s[e] - s[e - 1]));
+  for (let i = 0; i < count - 1; ++i) {
+    intervals[i] = fs / (fine[i + 1] - fine[i]);
+    locations[i] = (fine[i] + fine[i + 1]) / 2 / fs;
+  }
+  return { locations, intervals, count: count - 1 };
+}
+
+function fourZeroCrossings(s: Float64Array, yLength: number, fs: number): IntervalSet[] {
+  const negative = zeroCrossingEngine(s, yLength, fs);
+  for (let i = 0; i < yLength; ++i) s[i] = -s[i];
+  const positive = zeroCrossingEngine(s, yLength, fs);
+  for (let i = 0; i < yLength - 1; ++i) s[i] = s[i] - s[i + 1];
+  const peak = zeroCrossingEngine(s, yLength - 1, fs);
+  for (let i = 0; i < yLength - 1; ++i) s[i] = -s[i];
+  const dip = zeroCrossingEngine(s, yLength - 1, fs);
+  return [negative, positive, peak, dip];
+}
+
+function f0CandidateContour(zc: IntervalSet[], boundaryF0: number, f0Floor: number, f0Ceil: number, tp: Float64Array, out: Float64Array): void {
+  const n = tp.length;
+  if (zc.some((z) => z.count - 2 <= 0)) {
+    out.fill(0);
+    return;
+  }
+  const sets = zc.map((z) => {
+    const yi = new Float64Array(n);
+    interp1(z.locations, z.intervals, z.count, tp, n, yi);
+    return yi;
+  });
+  const upper = boundaryF0 * 1.1;
+  const lower = boundaryF0 * 0.9;
+  for (let i = 0; i < n; ++i) {
+    const c = (sets[0][i] + sets[1][i] + sets[2][i] + sets[3][i]) / 4;
+    out[i] = c > upper || c < lower || c > f0Ceil || c < f0Floor ? 0 : c;
+  }
+}
+
+function detectOfficialCandidates(raw: Float64Array[], nCh: number, f0Length: number, maxCand: number, cands: Float64Array[]): number {
+  let numberOfCandidates = 0;
+  const vuv = new Int32Array(nCh);
+  const st = new Int32Array(nCh);
+  const ed = new Int32Array(nCh);
+  for (let i = 0; i < f0Length; ++i) {
+    for (let j = 0; j < nCh; ++j) vuv[j] = raw[j][i] > 0 ? 1 : 0;
+    vuv[0] = vuv[nCh - 1] = 0;
+    let sections = 0;
+    for (let j = 1; j < nCh; ++j) {
+      const d = vuv[j] - vuv[j - 1];
+      if (d === 1) st[sections] = j;
+      if (d === -1) ed[sections++] = j;
+    }
+    let n = 0;
+    for (let s = 0; s < sections; ++s) {
+      if (ed[s] - st[s] < 10) continue;
+      let f = 0;
+      for (let j = st[s]; j < ed[s]; ++j) f += raw[j][i];
+      cands[i][n++] = f / (ed[s] - st[s]);
+    }
+    for (let k = n; k < maxCand; ++k) cands[i][k] = 0;
+    numberOfCandidates = Math.max(numberOfCandidates, n);
+  }
+  return numberOfCandidates;
+}
+
+function overlapCandidates(f0Length: number, n: number, cands: Float64Array[]): void {
+  const N = 3;
+  for (let i = 1; i <= N; ++i) {
+    for (let j = 0; j < n; ++j) {
+      for (let k = i; k < f0Length; ++k) cands[k][j + n * i] = cands[k - i][j];
+      for (let k = 0; k < f0Length - i; ++k) cands[k][j + n * (i + N)] = cands[k + i][j];
+    }
+  }
+}
+
+function refinedF0(y: Float64Array, yLength: number, fs: number, position: number, f0: number, f0Floor: number, f0Ceil: number): [number, number] {
+  if (f0 <= 0) return [0, 0];
+  const halfLen = Math.trunc((1.5 * fs) / f0 + 1);
+  const windowLengthInTime = (2 * halfLen + 1) / fs;
+  const baseLength = halfLen * 2 + 1;
+  const fftSize = Math.trunc(Math.pow(2, 2 + Math.trunc(Math.log(halfLen * 2 + 1) / kLog2)));
+  const basicIndex = matlabRound((position - halfLen / fs) * fs + 0.001);
+  const mainWin = new Float64Array(baseLength);
+  for (let i = 0; i < baseLength; ++i) {
+    const t = (basicIndex + i - 1) / fs - position;
+    mainWin[i] = 0.42 + 0.5 * Math.cos((2 * kPi * t) / windowLengthInTime) + 0.08 * Math.cos((4 * kPi * t) / windowLengthInTime);
+  }
+  const diffWin = new Float64Array(baseLength);
+  diffWin[0] = -mainWin[1] / 2;
+  for (let i = 1; i < baseLength - 1; ++i) diffWin[i] = -(mainWin[i + 1] - mainWin[i - 1]) / 2;
+  diffWin[baseLength - 1] = mainWin[baseLength - 2] / 2;
+  const a = new Float64Array(baseLength);
+  const b = new Float64Array(baseLength);
+  for (let i = 0; i < baseLength; ++i) {
+    const v = y[Math.max(0, Math.min(yLength - 1, basicIndex + i - 1))];
+    a[i] = v * mainWin[i];
+    b[i] = v * diffWin[i];
+  }
+  const M = forwardReal(a, fftSize);
+  const D = forwardReal(b, fftSize);
+  const nh = Math.min(Math.trunc(fs / 2 / f0), 6);
+  let num = 0;
+  let den = 0;
+  let score = 0;
+  for (let i = 0; i < nh; ++i) {
+    const idx = matlabRound(((f0 * fftSize) / fs) * (i + 1));
+    const power = M.re[idx] * M.re[idx] + M.im[idx] * M.im[idx];
+    const numI = M.re[idx] * D.im[idx] - M.im[idx] * D.re[idx];
+    const inst = power === 0 ? 0 : (idx * fs) / fftSize + ((numI / power) * fs) / 2 / kPi;
+    const amp = Math.sqrt(power);
+    num += amp * inst;
+    den += amp * (i + 1);
+    score += Math.abs((inst / (i + 1) - f0) / f0);
+  }
+  const refined = num / (den + kMySafeGuardMinimum);
+  const sc = 1 / (score / nh + kMySafeGuardMinimum);
+  if (refined < f0Floor || refined > f0Ceil || sc < 2.5) return [0, 0];
+  return [refined, sc];
+}
+
+function selectBestF0(reference: number, cands: Float64Array, n: number, allowedRange: number): [number, number] {
+  let best = 0;
+  let bestError = allowedRange;
+  for (let i = 0; i < n; ++i) {
+    const e = Math.abs(reference - cands[i]) / reference;
+    if (e > bestError) continue;
+    best = cands[i];
+    bestError = e;
+  }
+  return [best, bestError];
+}
+
+function removeUnreliable(f0Length: number, n: number, cands: Float64Array[], scores: Float64Array[]): void {
+  const tmp = cands.map((c) => c.slice());
+  for (let i = 1; i < f0Length - 1; ++i) {
+    for (let j = 0; j < n; ++j) {
+      const ref = cands[i][j];
+      if (ref === 0) continue;
+      const e1 = selectBestF0(ref, tmp[i + 1], n, 1)[1];
+      const e2 = selectBestF0(ref, tmp[i - 1], n, 1)[1];
+      if (Math.min(e1, e2) <= 0.05) continue;
+      cands[i][j] = 0;
+      scores[i][j] = 0;
+    }
+  }
+}
+
+function boundaryList(f0: ArrayLike<number>, f0Length: number): number[] {
+  const out: number[] = [];
+  const vuv = new Int32Array(f0Length);
+  for (let i = 0; i < f0Length; ++i) vuv[i] = f0[i] > 0 ? 1 : 0;
+  vuv[0] = vuv[f0Length - 1] = 0;
+  for (let i = 1; i < f0Length; ++i) {
+    if (vuv[i] - vuv[i - 1] !== 0) out.push(i - (out.length % 2));
+  }
+  return out;
+}
+
+function multiChannelF0(f0: Float64Array, f0Length: number, bl: number[]): Float64Array[] {
+  const out: Float64Array[] = [];
+  for (let i = 0; i < bl.length / 2; ++i) {
+    const c = new Float64Array(f0Length);
+    for (let j = bl[i * 2]; j <= bl[i * 2 + 1]; ++j) c[j] = f0[j];
+    out.push(c);
+  }
+  return out;
+}
+
+function extendF0(origin: number, lastPoint: number, shift: number, cands: Float64Array[], n: number, allowedRange: number, ext: Float64Array): number {
+  const threshold = 4;
+  let tmpF0 = ext[origin];
+  let shiftedOrigin = origin;
+  const distance = Math.abs(lastPoint - origin);
+  let count = 0;
+  for (let i = 0; i <= distance; ++i) {
+    const idx = origin + shift * i + shift;
+    ext[idx] = selectBestF0(tmpF0, cands[idx], n, allowedRange)[0];
+    if (ext[idx] === 0) {
+      count++;
+    } else {
+      tmpF0 = ext[idx];
+      count = 0;
+      shiftedOrigin = idx;
+    }
+    if (count === threshold) break;
+  }
+  return shiftedOrigin;
+}
+
+function searchScore(f0: number, cands: Float64Array, scores: Float64Array, n: number): number {
+  let s = 0;
+  for (let i = 0; i < n; ++i) if (f0 === cands[i] && s < scores[i]) s = scores[i];
+  return s;
+}
+
+function fixStep3(f0Step2: Float64Array, f0Length: number, n: number, cands: Float64Array[], allowedRange: number, scores: Float64Array[]): Float64Array {
+  const out = f0Step2.slice();
+  const bl = boundaryList(f0Step2, f0Length);
+  const sections = bl.length / 2;
+  const channels = multiChannelF0(f0Step2, f0Length, bl);
+  // Extend(): extend each section both ways along candidate continuity.
+  const threshold = 100;
+  for (let i = 0; i < sections; ++i) {
+    const ed = extendF0(bl[i * 2 + 1], Math.min(f0Length - 2, bl[i * 2 + 1] + threshold), 1, cands, n, allowedRange, channels[i]);
+    const st = extendF0(bl[i * 2], Math.max(1, bl[i * 2] - threshold), -1, cands, n, allowedRange, channels[i]);
+    bl[i * 2 + 1] = ed;
+    bl[i * 2] = st;
+  }
+  // ExtendSub(): keep sections long enough for their mean f0 (in place, like the C swap).
+  let count = 0;
+  let meanF0 = 0;
+  for (let i = 0; i < sections; ++i) {
+    const st = bl[i * 2];
+    const ed = bl[i * 2 + 1];
+    for (let j = st; j < ed; ++j) meanF0 += channels[i][j];
+    meanF0 /= ed - st;
+    if (2200 / meanF0 < ed - st) {
+      [channels[count], channels[i]] = [channels[i], channels[count]];
+      [bl[count * 2], bl[i * 2]] = [bl[i * 2], bl[count * 2]];
+      [bl[count * 2 + 1], bl[i * 2 + 1]] = [bl[i * 2 + 1], bl[count * 2 + 1]];
+      count++;
+    }
+  }
+  if (count === 0) return out;
+  // MergeF0().
+  const order = Array.from({ length: count }, (_, i) => i);
+  for (let i = 1; i < count; ++i) {
+    for (let j = i - 1; j >= 0; --j) {
+      if (bl[order[j] * 2] > bl[order[i] * 2]) [order[i], order[j]] = [order[j], order[i]];
+      else break;
+    }
+  }
+  for (let i = 0; i < f0Length; ++i) out[i] = channels[0][i];
+  for (let i = 1; i < count; ++i) {
+    const o = order[i];
+    if (bl[o * 2] - bl[1] > 0) {
+      for (let j = bl[o * 2]; j <= bl[o * 2 + 1]; ++j) out[j] = channels[o][j];
+      bl[0] = bl[o * 2];
+      bl[1] = bl[o * 2 + 1];
+    } else {
+      const [st1, ed1, st2, ed2] = [bl[0], bl[1], bl[o * 2], bl[o * 2 + 1]];
+      if (st1 <= st2 && ed1 >= ed2) {
+        bl[1] = ed1;
+        continue;
+      }
+      let s1 = 0;
+      let s2 = 0;
+      for (let k = st2; k <= ed1; ++k) {
+        s1 += searchScore(out[k], cands[k], scores[k], n);
+        s2 += searchScore(channels[o][k], cands[k], scores[k], n);
+      }
+      if (s1 > s2) for (let k = ed1; k <= ed2; ++k) out[k] = channels[o][k];
+      else for (let k = st2; k <= ed2; ++k) out[k] = channels[o][k];
+      bl[1] = ed2;
+    }
+  }
+  return out;
+}
+
+function fixF0Contour(cands: Float64Array[], scores: Float64Array[], f0Length: number, n: number): Float64Array {
+  // SearchF0Base.
+  const base = new Float64Array(f0Length);
+  for (let i = 0; i < f0Length; ++i) {
+    let best = 0;
+    for (let j = 0; j < n; ++j) {
+      if (scores[i][j] > best) {
+        base[i] = cands[i][j];
+        best = scores[i][j];
+      }
+    }
+  }
+  // Step 1: rapid changes → 0.
+  const step1 = new Float64Array(f0Length);
+  const allowed1 = 0.008;
+  for (let i = 2; i < f0Length; ++i) {
+    if (base[i] === 0) continue;
+    const ref = base[i - 1] * 2 - base[i - 2];
+    step1[i] = Math.abs((base[i] - ref) / ref) > allowed1 && Math.abs(base[i] - base[i - 1]) / base[i - 1] > allowed1 ? 0 : base[i];
+  }
+  // Step 2: short voiced runs removed.
+  const step2 = step1.slice();
+  const bl2 = boundaryList(step1, f0Length);
+  for (let i = 0; i < bl2.length / 2; ++i) {
+    if (bl2[i * 2 + 1] - bl2[i * 2] >= 6) continue;
+    for (let j = bl2[i * 2]; j <= bl2[i * 2 + 1]; ++j) step2[j] = 0;
+  }
+  // Step 3: extension along continuity.
+  const step3 = fixStep3(step2, f0Length, n, cands, 0.18, scores);
+  // Step 4: short unvoiced gaps filled by a line.
+  const step4 = step3.slice();
+  const bl4 = boundaryList(step3, f0Length);
+  for (let i = 0; i < bl4.length / 2 - 1; ++i) {
+    const distance = bl4[(i + 1) * 2] - bl4[i * 2 + 1] - 1;
+    if (distance >= 9) continue;
+    const t0 = step3[bl4[i * 2 + 1]] + 1;
+    const t1 = step3[bl4[(i + 1) * 2]] - 1;
+    const coef = (t1 - t0) / (distance + 1);
+    let c = 1;
+    for (let j = bl4[i * 2 + 1] + 1; j <= bl4[(i + 1) * 2] - 1; ++j) step4[j] = t0 + coef * c++;
+  }
+  return step4;
+}
+
+function smoothF0Contour(f0: Float64Array, f0Length: number): Float64Array {
+  const b = [0.0078202080334971724, 0.015640416066994345];
+  const a = [1.7347257688092754, -0.76600660094326412];
+  const lag = 300;
+  const n = f0Length + lag * 2;
+  const contour = new Float64Array(n);
+  contour.set(f0, lag);
+  const smoothed = new Float64Array(f0Length);
+  const bl = boundaryList(contour, n);
+  const channels = multiChannelF0(contour, n, bl);
+  const tmp = new Float64Array(n);
+  for (let s = 0; s < bl.length / 2; ++s) {
+    const x = channels[s];
+    const st = bl[s * 2];
+    const ed = bl[s * 2 + 1];
+    for (let i = 0; i < st; ++i) x[i] = x[st];
+    for (let i = ed + 1; i < n; ++i) x[i] = x[ed];
+    let w0 = 0;
+    let w1 = 0;
+    for (let i = 0; i < n; ++i) {
+      const wt = x[i] + a[0] * w0 + a[1] * w1;
+      tmp[n - i - 1] = b[0] * wt + b[1] * w0 + b[0] * w1;
+      w1 = w0;
+      w0 = wt;
+    }
+    w0 = w1 = 0;
+    for (let i = 0; i < n; ++i) {
+      const wt = tmp[i] + a[0] * w0 + a[1] * w1;
+      contour[n - i - 1] = b[0] * wt + b[1] * w0 + b[0] * w1;
+      w1 = w0;
+      w0 = wt;
+    }
+    for (let j = st; j <= ed; ++j) smoothed[j - lag] = contour[j];
+  }
+  return smoothed;
+}
+
+function harvestGeneralBody(x: Float32Array, fs: number, framePeriod: number, f0Floor: number, f0Ceil: number, channelsInOctave: number, speed: number): Float64Array {
+  const adjFloor = f0Floor * 0.9;
+  const adjCeil = f0Ceil * 1.1;
+  const nCh = 1 + Math.trunc((Math.log(adjCeil / adjFloor) / kLog2) * channelsInOctave);
+  const boundaries = Array.from({ length: nCh }, (_, i) => adjFloor * Math.pow(2, (i + 1) / channelsInOctave));
+  const r = Math.max(Math.min(speed, 12), 1);
+  const yLength = Math.ceil(x.length / r);
+  const actualFs = fs / r;
+  const fftSize = getSuitableFFTSize(yLength + 5 + 2 * Math.trunc((2 * actualFs) / boundaries[0]));
+  const { y, spec } = getWaveformAndSpectrum(x, yLength, fftSize, r);
+  const f0Length = Math.trunc((1000 * x.length) / fs / framePeriod) + 1;
+  const tp = new Float64Array(f0Length);
+  for (let i = 0; i < f0Length; ++i) tp[i] = (i * framePeriod) / 1000;
+
+  const overlap = 7;
+  const maxCand = matlabRound(nCh / 10) * overlap;
+  const raw = boundaries.map((bf) => {
+    const filtered = getFilteredSignal(bf, fftSize, actualFs, spec, yLength);
+    const zc = fourZeroCrossings(filtered, yLength, actualFs);
+    const out = new Float64Array(f0Length);
+    f0CandidateContour(zc, bf, f0Floor, f0Ceil, tp, out);
+    return out;
+  });
+  const cands = Array.from({ length: f0Length }, () => new Float64Array(maxCand));
+  const n = detectOfficialCandidates(raw, nCh, f0Length, maxCand, cands) * overlap;
+  overlapCandidates(f0Length, n / overlap, cands);
+
+  const scores = Array.from({ length: f0Length }, () => new Float64Array(maxCand));
+  for (let i = 0; i < f0Length; i++) {
+    for (let j = 0; j < n; ++j) {
+      const [f, s] = refinedF0(y, yLength, actualFs, tp[i], cands[i][j], f0Floor, f0Ceil);
+      cands[i][j] = f;
+      scores[i][j] = s;
+    }
+  }
+  removeUnreliable(f0Length, n, cands, scores);
+  return smoothF0Contour(fixF0Contour(cands, scores, f0Length, n), f0Length);
+}
+
+/** Harvest over a whole signal; frame i is at i·framePeriod ms (f0 = 0 where unvoiced). */
+export function harvestRaw(x: Float32Array, fs: number, opts: HarvestOptions = {}): { f0: Float64Array; framePeriod: number } {
+  const f0Floor = opts.fmin ?? kFloorF0;
+  const f0Ceil = opts.fmax ?? kCeilF0;
+  const framePeriod = opts.framePeriod ?? 5;
+  const speed = matlabRound(fs / 8000);
+  const channelsInOctave = 40;
+  if (framePeriod === 1) return { f0: harvestGeneralBody(x, fs, 1, f0Floor, f0Ceil, channelsInOctave, speed), framePeriod };
+  const basic = harvestGeneralBody(x, fs, 1, f0Floor, f0Ceil, channelsInOctave, speed);
+  const f0Length = Math.trunc((1000 * x.length) / fs / framePeriod) + 1;
+  const f0 = new Float64Array(f0Length);
+  for (let i = 0; i < f0Length; ++i) f0[i] = basic[Math.min(basic.length - 1, matlabRound(i * framePeriod))];
+  return { f0, framePeriod };
+}
+
+/** Harvest as an F0Track (unvoiced frames keep the nearest voiced f0, `voiced` = 0). */
+export function harvest(x: Float32Array, sampleRate: number, opts: HarvestOptions = {}): F0Track {
+  const { f0: raw, framePeriod } = harvestRaw(x, sampleRate, opts);
+  const n = raw.length;
+  const f0 = new Float32Array(n);
+  const voiced = new Uint8Array(n);
+  const aperiodicity = new Float32Array(n);
+  let last = 0;
+  for (let i = 0; i < n; i++) {
+    voiced[i] = raw[i] > 0 ? 1 : 0;
+    if (voiced[i]) last = raw[i];
+    f0[i] = voiced[i] ? raw[i] : last;
+    aperiodicity[i] = voiced[i] ? 0 : 1;
+  }
+  return { f0, voiced, aperiodicity, hop: (framePeriod / 1000) * sampleRate, sampleRate };
+}

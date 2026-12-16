@@ -33,12 +33,17 @@ const out2 = pitchShift(input, 44100, +5, { method: 'hnm', f0: 'swiftf0' });
 
 `semitones` may also be a per-sample `Float32Array` (a pitch curve), for every method.
 `f0` picks the tracker for every method that uses one (all but wsola and pv); by
-default they use YIN, and WORLD uses Harvest.
+default they use YIN, and WORLD uses Harvest. For WORLD, `f0: 'swiftf0'` (or
+`worldShift(x, sr, ratio, { f0Method: 'swiftf0' })`) takes f0 from SwiftF0
+instead; any F0Track is put on WORLD's 5 ms grid by `f0TrackToWorld`
+(interpolated inside voiced stretches, 0 where unvoiced). Harvest stays the
+default: on the fixtures it is now both faster and slightly more accurate
+(`npm run bench:world-f0`).
 
 Also exported: `trackF0` and the trackers (`yin`, `swiftF0`, `acPitch`,
 `shsPitch`, `harvest`), `decodeWav` / `encodeWav` / `toMono`, `synthVoice`,
 `resampleRate`, the per-method functions (`psolaShift`, `wsolaShift`, `pvShift`,
-`lpcShift`, `signalsmithShift`, `hnmShift`, `worldShift`) with their option
+`lpcShift`, `signalsmithShift`, `hnmShift`, `worldShift`, plus `f0TrackToWorld`) with their option
 types, WORLD's `cheapTrick` / `d4c` / `worldSynthesis`, and the FFT / LPC
 building blocks.
 
@@ -64,6 +69,7 @@ npm run check             # all three
 npm run bench -- --data synthetic
 npm run bench:retune      # real-voice retune benchmark (all methods, fixture below)
 npm run bench:speed       # ms per second of audio for every method (-- --js for the JavaScript path)
+npm run bench:world-f0    # WORLD with Harvest vs SwiftF0 f0: accuracy, output quality, speed
 node --experimental-strip-types --no-warnings bench/f0.ts [--vocadito <dir>]   # f0 tracker benchmark
 npm run demo              # Vite dev server for demo/ (run `npm install` in demo/ first)
 ```
@@ -187,7 +193,7 @@ them, with the plain JavaScript loops as the fallback:
   phasor instead of one `cos` per harmonic per sample (JavaScript, both paths).
 
 The kernels are written in TypeScript (`src/wasm/kernels.ts`) and assembled
-into a ~1.3 KB module at first use by a tiny encoder (`src/wasm/emit.ts`), so
+into a ~2 KB module at first use by a tiny encoder (`src/wasm/emit.ts`), so
 there is no toolchain, no build step and no binary in the repository. They do
 the same arithmetic in the same order as the JavaScript loops, without fused
 multiply-add, so **both paths give bit-identical output** (checked by
@@ -213,16 +219,40 @@ ms per second of audio, real-voice fixture, +4 st, Node 22, one core of a
 | pghi | 127 | 97 | 82 | 1.5× |
 | signalsmith | 145 | 104 | 86 | 1.7× |
 | hnm | 192 | 109 | 100 | 1.9× |
-| world | 1444 | 1166 | 1051 | 1.4× |
+| world | 1444 | 520 | 340 | 4.2× |
 | f0 yin | 48 | 33 | 22 | 2.2× |
 | f0 swiftf0 | 637 | 550 | 179 | 3.6× |
 | f0 ac | 87 | 46 | 32 | 2.7× |
 | f0 shs | 25 | 22 | 22 | 1.1× |
-| f0 harvest | 618 | 487 | 454 | 1.4× |
+| f0 harvest | 618 | 140 | 127 | 4.9× |
 
 "before" is the code before the kernels. wsola and shs do little FFT work, so
-they barely change; WORLD's remaining time is Harvest's per-channel
-whole-signal filtering and D4C, which are memory-bound.
+they barely change. The world and harvest rows include the WORLD speed-up
+below; the other rows are from the kernel change and move by ±10 % between runs.
+
+### WORLD
+
+WORLD was mostly copying and allocating around small FFTs, not computing.
+Per stage, ms per second of audio on the same fixture, WebAssembly path:
+
+| Stage | before | after | speed-up | output |
+|---|---:|---:|---:|---|
+| Harvest f0 | 829 | 125 | 6.6× | f0 within 1e-13 relative, same voicing |
+| CheapTrick | 56 | 35 | 1.6× | bit-identical |
+| D4C | 350 | 129 | 2.7× | within 1e-15 |
+| synthesis | 122 | 63 | 1.9× | bit-identical |
+| whole shift | 1402 | 325 | 4.3× | within 1.5e-8, same length |
+
+What changed: the real FFTs WORLD uses run straight from and into WORLD's own
+buffers (no split ↔ interleaved copies, no per-call allocations); the FFT
+kernel now works on split real/imaginary arrays and does two radix-4
+butterflies per SIMD step (about 30 % faster per transform, same results);
+Harvest's refinement step computes its window from a cosine table and the few
+harmonic bins it needs as direct sums instead of two 65536-point FFTs per
+frame; D4C caches its windows and uses a selection instead of a full sort;
+CheapTrick and synthesis reuse their buffers and lifters.
+`test/world-reference.test.ts` runs a frozen copy of the old code next to the
+new one and holds it to the tolerances above.
 
 ## Tests
 
@@ -355,7 +385,7 @@ placeholders `{in}`, `{out}`, `{st}`, `{ratio}`, `{sr}`:
 * hnm: harmonics are measured one by one (not jointly), so closely spaced
   harmonics of low voices leak into each other; the noise residual keeps any
   harmonic energy the analysis missed at the original pitch.
-* world is about 1.1 s per second of audio; signalsmith's 120 ms blocks smear
+* world is about 0.35 s per second of audio; signalsmith's 120 ms blocks smear
   fast pitch changes.
 * Tested on synthetic vowels and one real (synthesised-singer) voice; no listening tests yet.
 
