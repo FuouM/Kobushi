@@ -68,33 +68,55 @@ export class FFT {
     this.transform(re, im, -1, 1 / this.size);
   }
 
+  /** Twiddle and bit-reversal tables in kernel memory (twiddles in the kernel's paired layout). */
+  private wasmTables(): { tw: number; rev: number } {
+    let t = wasmTables.get(this.size);
+    if (!t) {
+      // Stages with q ≥ 2 run two butterflies (k, k+1) per SIMD step and read
+      // their twiddles as (w1r, w1r′, w1i, w1i′, w2r, w2r′, w2i, w2i′).
+      const src = this.tw;
+      const tw = new Float64Array(src.length);
+      let off = 0;
+      for (let q = this.log2 & 1 ? 2 : 1; q < this.size; q *= 4) {
+        if (q === 1) {
+          tw.set(src.subarray(off, off + 4), off);
+        } else {
+          for (let k = 0; k < q; k += 2) {
+            const a = off + 4 * k;
+            for (let c = 0; c < 4; c++) {
+              tw[a + 2 * c] = src[a + c];
+              tw[a + 2 * c + 1] = src[a + 4 + c];
+            }
+          }
+        }
+        off += 4 * q;
+      }
+      t = { tw: permanentF64(tw), rev: permanentU32(this.rev) };
+      wasmTables.set(this.size, t);
+    }
+    return t;
+  }
+
   private transform(re: Float64Array, im: Float64Array, sg: number, scale: number): void {
     const n = this.size;
     const k = n >= WASM_MIN_SIZE ? kernels() : null;
     if (k) {
-      let t = wasmTables.get(n);
-      if (!t) {
-        t = { tw: permanentF64(this.tw), rev: permanentU32(this.rev) };
-        wasmTables.set(n, t);
-      }
-      const z = scratch(16 * n);
-      let h = heapF64();
+      const t = this.wasmTables();
+      // Layout: source re, source im, result re, result im (n doubles each).
+      const z = scratch(32 * n);
       const o = z / 8;
-      for (let i = 0; i < n; i++) {
-        h[o + 2 * i] = re[i];
-        h[o + 2 * i + 1] = im[i];
-      }
-      k.fft(z, t.tw, t.rev, n, this.log2, sg);
+      let h = heapF64();
+      h.set(re, o);
+      h.set(im, o + n);
+      k.fft(z + 16 * n, z + 24 * n, z, 0, t.tw, t.rev, n, this.log2, sg);
       h = heapF64();
       if (scale === 1) {
-        for (let i = 0; i < n; i++) {
-          re[i] = h[o + 2 * i];
-          im[i] = h[o + 2 * i + 1];
-        }
+        re.set(h.subarray(o + 2 * n, o + 3 * n));
+        im.set(h.subarray(o + 3 * n, o + 4 * n));
       } else {
         for (let i = 0; i < n; i++) {
-          re[i] = h[o + 2 * i] * scale;
-          im[i] = h[o + 2 * i + 1] * scale;
+          re[i] = h[o + 2 * n + i] * scale;
+          im[i] = h[o + 3 * n + i] * scale;
         }
       }
       return;
@@ -106,6 +128,40 @@ export class FFT {
         im[i] *= scale;
       }
     }
+  }
+
+  /**
+   * Unscaled transform of `size` complex values from `src` into split
+   * `re`/`im` (sign 1 = forward, −1 = inverse without the 1/N). `src` holds
+   * the input either interleaved (re, im, re, im, …) or split (all re, then
+   * all im), 2·size values. Same arithmetic, in the same order, as
+   * forward/inverse, so results match them bit for bit; it only saves the
+   * copies, which cost more than the butterflies at the sizes WORLD uses.
+   */
+  transformInto(src: Float64Array, interleaved: boolean, sign: 1 | -1, re: Float64Array, im: Float64Array): void {
+    const n = this.size;
+    const k = n >= WASM_MIN_SIZE ? kernels() : null;
+    if (k) {
+      const t = this.wasmTables();
+      const z = scratch(32 * n);
+      const o = z / 8;
+      heapF64().set(src.length === 2 * n ? src : src.subarray(0, 2 * n), o);
+      k.fft(z + 16 * n, z + 24 * n, z, interleaved ? 1 : 0, t.tw, t.rev, n, this.log2, sign);
+      const h = heapF64();
+      re.set(h.subarray(o + 2 * n, o + 3 * n));
+      im.set(h.subarray(o + 3 * n, o + 4 * n));
+      return;
+    }
+    if (interleaved) {
+      for (let i = 0; i < n; i++) {
+        re[i] = src[2 * i];
+        im[i] = src[2 * i + 1];
+      }
+    } else {
+      re.set(src.subarray(0, n));
+      im.set(src.subarray(n, 2 * n));
+    }
+    this.transformJs(re, im, sign);
   }
 
   private transformJs(re: Float64Array, im: Float64Array, sg: number): void {

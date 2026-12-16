@@ -116,6 +116,11 @@ export interface WhispOptions {
   maxHarmonicHz?: number;
   /** Multiply the harmonic part by √ratio. Default true. */
   loudnessCompensation?: boolean;
+  /**
+   * Formant shift as a frequency ratio: the new harmonics read the envelope at
+   * f/formantShift (1.2 ≈ formants up 3 st). Default 1.
+   */
+  formantShift?: number;
 }
 
 const TWO_PI = 2 * Math.PI;
@@ -547,6 +552,7 @@ export function whispShift(input: Float32Array, sampleRate: number, ratio: numbe
     residual: opts.residual ?? 'keep',
     maxHarmonicHz: Math.min(opts.maxHarmonicHz ?? 0.45 * sr, 0.49 * sr),
     loudnessCompensation: opts.loudnessCompensation ?? true,
+    formantShift: opts.formantShift ?? 1,
   };
   if (n === 0) return new Float32Array(0);
   const rAt = typeof ratio === 'number' ? () => ratio : (s: number) => ratio[Math.min(ratio.length - 1, Math.max(0, s))];
@@ -604,7 +610,7 @@ export function whispShift(input: Float32Array, sampleRate: number, ratio: numbe
     const ph = sf ? minimumPhase(fr, sr) : EMPTY;
     for (let k = 1; k <= Kn; k++) {
       const hz = k * f0n;
-      const e = envelopeAt(fr, hz);
+      const e = envelopeAt(fr, o.formantShift === 1 ? hz : hz / o.formantShift);
       amp[k - 1] = Math.exp(e.logA) * e.g * loud;
       const near = Math.max(1, Math.min(K, Math.round(hz / fr.f0)));
       // 'source' / 'source-filter': harmonic k keeps the relative phase of

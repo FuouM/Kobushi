@@ -34,14 +34,59 @@ const out2 = pitchShift(input, 44100, +5, { method: 'hnm', f0: 'swiftf0' });
 
 `semitones` may also be a per-sample `Float32Array` (a pitch curve), for every method.
 `f0` picks the tracker for every method that uses one (all but wsola and pv); by
-default they use YIN, and WORLD uses Harvest.
+default they use YIN, and WORLD uses Harvest. For WORLD, `f0: 'swiftf0'` (or
+`worldShift(x, sr, ratio, { f0Method: 'swiftf0' })`) takes f0 from SwiftF0
+instead; any F0Track is put on WORLD's 5 ms grid by `f0TrackToWorld`
+(interpolated inside voiced stretches, 0 where unvoiced). Harvest stays the
+default: on the fixtures it is now both faster and slightly more accurate
+(`npm run bench:world-f0`).
 
 Also exported: `trackF0` and the trackers (`yin`, `swiftF0`, `acPitch`,
 `shsPitch`, `harvest`), `decodeWav` / `encodeWav` / `toMono`, `synthVoice`,
 `resampleRate`, the per-method functions (`psolaShift`, `wsolaShift`, `pvShift`,
-`lpcShift`, `signalsmithShift`, `hnmShift`, `worldShift`, `whispShift`) with their option
+`lpcShift`, `signalsmithShift`, `hnmShift`, `worldShift`, `whispShift`, plus `f0TrackToWorld`) with their option
 types, WORLD's `cheapTrick` / `d4c` / `worldSynthesis`, and the FFT / LPC
 building blocks.
+
+### Options, presets and formant shift
+
+Every method has a tunable option group (`psola`, `wsola`, `pv` for pv /
+pv-formant / pghi, `lpc`, `signalsmith`, `hnm`, `world`, `whisp`) and named presets.
+With no options, or `preset: 'default'`, the output is exactly what it was
+before these options existed. Every option keeps the output length equal to
+the input length.
+
+```ts
+// A named variant, with your own options merged on top of it.
+pitchShift(input, 44100, -5, { method: 'pv-formant', preset: 'transients', pv: { fftSize: 4096 } });
+
+// Formants moved independently of the pitch (1.2 ≈ formants up 3 st).
+pitchShift(input, 44100, +5, { method: 'hnm', formantShift: 0.9 });
+
+// f0 search range for the tracker (and WORLD's Harvest).
+pitchShift(input, 44100, -12, { method: 'psola', f0Range: { fmin: 50, fmax: 400 } });
+```
+
+`METHOD_OPTIONS[method]` lists each option with its label, description,
+range and default, `METHOD_PRESETS[method]` the presets; the demo builds its
+controls from the same tables. Out-of-range values throw a `RangeError`.
+
+| Method | Options | Presets |
+|---|---|---|
+| psola | grain window shape, grain length (periods), grain selection (nearest / interpolate), mark regularisation, mark search window, mark polarity, unvoiced hop, formant shift | smooth, textbook, dry |
+| wsola | frame, search tolerance, overlap, window shape, similarity (NCC / cross-correlation / AMDF), search (coarse-fine / full) | precise, low-voice, amdf |
+| pv, pv-formant, pghi | FFT size, overlap, window shape, transients (phase reset) and their threshold; pv and pv-formant: phase locking (identity / scaled / none), peak neighbours and threshold; pv-formant and pghi: envelope (harmonic / true envelope / cepstral), its order, iterations and gain limit, loudness compensation, formant shift; pghi: tolerance | pv: hi-res, short, transients, scaled, unlocked; pv-formant: true-envelope, cepstral, hi-res, transients, scaled; pghi: hi-res, true-envelope, transients |
+| lpc | order, frame, hop, window shape, pre-emphasis, residual shifter (psola / pv / pghi / wsola), marks, bandwidth expansion, lag window, noise floor, coefficient sub-block, formant shift | lp-psola, pv-residual, pghi-residual, wsola-residual, soft |
+| signalsmith | block, interval, tonality limit, formant compensation, loudness compensation, formant base frequency, formant shift | cheaper, no-formants, all-tonal |
+| hnm | hop, window (periods), voicing ratio, voicing misses, max voiced frequency, harmonic and noise gains, phase (measured / zero), loudness compensation, formant shift | harmonic-only, breathy, zero-phase, long-window |
+| whisp | hop, window (4 or 8 periods), harmonic phases (source / source-filter / nearest), chirp warping, f0 refinement, residual (keep / pitch-sync), max harmonic frequency, loudness compensation, formant shift | pitch-sync-residual, short-window, hnm-phase |
+| world | frame period, CheapTrick q1, D4C threshold, aperiodicity scale, formant shift (plus `fftSize` and the Harvest range in code) | breathy, clean, smooth-envelope |
+
+`formantShift` works for every method except wsola and pv, which move the
+formants with the pitch by construction. How each method does it: psola
+resamples each grain; pv-formant / pghi read the envelope at f/φ; lpc fits a
+new all-pole model to the model spectrum read at f/φ; signalsmith uses the
+library's formant factor; hnm, world and whisp read their envelopes at f/φ.
 
 ## CLI
 
@@ -66,6 +111,7 @@ npm run bench -- --data synthetic
 npm run bench:retune      # real-voice retune benchmark (all methods, fixture below)
 npm run bench:speed       # ms per second of audio for every method (-- --js for the JavaScript path)
 npm run bench:truth       # synthetic ground-truth benchmark (-- --variants adds WHiSP's options)
+npm run bench:world-f0    # WORLD with Harvest vs SwiftF0 f0: accuracy, output quality, speed
 node --experimental-strip-types --no-warnings bench/f0.ts [--vocadito <dir>]   # f0 tracker benchmark
 npm run demo              # Vite dev server for demo/ (run `npm install` in demo/ first)
 ```
@@ -88,6 +134,8 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 | `fft.ts` | Radix-2 complex FFT/IFFT (in place, precomputed twiddles, cached per size), real-FFT helpers, Hann and Kaiser windows | Cooley & Tukey 1965 |
 | `yin.ts` | YIN f0 estimator: difference function (via FFT), cumulative-mean-normalised difference, absolute threshold, parabolic interpolation; frame track + voicing; median smoothing; sub-octave check | de Cheveigné & Kawahara 2002 |
 | `psola.ts` | TD-PSOLA: pitch marks on dominant-polarity peaks guided by the YIN track, asymmetric Hann grains to neighbouring marks (≈ 2 periods), synthesis marks at T/ratio, unvoiced grains on a fixed 5 ms hop (cross-faded by voiced coverage) | Moulines & Charpentier 1990 |
+| `windows.ts` | Window shapes (Hann, Hamming, Blackman, Blackman–Harris, triangular) for the options below | Harris 1978 |
+| `variants.ts` | Option tables, presets and validation for every method | — |
 | `wsola.ts` | WSOLA time stretch (30 ms frames, ±12 ms similarity search) + resampling → pitch shift (formants move) | Verhelst & Roelands 1993 |
 | `resample.ts` | Kaiser-windowed-sinc resampler (tabulated kernel, anti-aliasing when decimating), plus linear | Smith & Gossett 1984; Kaiser 1974 |
 | `phaseVocoder.ts` | STFT phase vocoder time stretch with identity phase locking, then resampling. `preserveFormants`: per-frame envelope E(f), magnitudes × E(r·f)/E(f) before resampling, × √r for equal loudness | Flanagan & Golden 1966; Dolson 1986; Laroche & Dolson 1999; Röbel & Rodet 2005 |
@@ -162,7 +210,7 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
   (`'source'` default, `'source-filter'`, `'nearest'` = hnm's rule), `warp`
   (chirp-warped analysis, default on), `refineF0` (default on), `residual`
   (`'keep'` default = hnm's rule, `'pitch-sync'`), `periods` (8 default, or 4),
-  `hopSeconds`, `maxHarmonicHz`, `loudnessCompensation`.
+  `hopSeconds`, `maxHarmonicHz`, `loudnessCompensation`, `formantShift`.
 
 ### WHiSP, a new method
 
@@ -232,7 +280,7 @@ port would need:
 | signalsmith | 120 ms block, 30 ms interval (library's input + output latency) | ≈ 120 ms |
 | hnm | f0 look-ahead + half a 4-period window + one 5 ms frame | ≈ 45 ms at 100 Hz |
 | world | Harvest filters the whole signal at once | not streamable as ported |
-| whisp | f0 look-ahead + half a 4-period window + one 5 ms frame (chirp rate) + one 5 ms frame (phase interpolation) + one period of residual grain | ≈ 60 ms at 100 Hz |
+| whisp | f0 look-ahead + half an 8-period window + one 5 ms frame (chirp rate) + one 5 ms frame (phase interpolation) | ≈ 70 ms at 100 Hz |
 
 Wall-clock cost: see [Speed](#speed).
 
@@ -247,7 +295,7 @@ them, with the plain JavaScript loops as the fallback:
   phasor instead of one `cos` per harmonic per sample (JavaScript, both paths).
 
 The kernels are written in TypeScript (`src/wasm/kernels.ts`) and assembled
-into a ~1.3 KB module at first use by a tiny encoder (`src/wasm/emit.ts`), so
+into a ~2 KB module at first use by a tiny encoder (`src/wasm/emit.ts`), so
 there is no toolchain, no build step and no binary in the repository. They do
 the same arithmetic in the same order as the JavaScript loops, without fused
 multiply-add, so **both paths give bit-identical output** (checked by
@@ -273,17 +321,41 @@ ms per second of audio, real-voice fixture, +4 st, Node 22, one core of a
 | pghi | 127 | 97 | 82 | 1.5× |
 | signalsmith | 145 | 104 | 86 | 1.7× |
 | hnm | 192 | 109 | 100 | 1.9× |
-| whisp | – | 129 | 111 | – |
-| world | 1444 | 1166 | 1051 | 1.4× |
+| world | 1444 | 520 | 340 | 4.2× |
+| whisp | – | 127 | 105 | – |
 | f0 yin | 48 | 33 | 22 | 2.2× |
 | f0 swiftf0 | 637 | 550 | 179 | 3.6× |
 | f0 ac | 87 | 46 | 32 | 2.7× |
 | f0 shs | 25 | 22 | 22 | 1.1× |
-| f0 harvest | 618 | 487 | 454 | 1.4× |
+| f0 harvest | 618 | 140 | 127 | 4.9× |
 
 "before" is the code before the kernels. wsola and shs do little FFT work, so
-they barely change; whisp is new, so it has no "before". WORLD's remaining time is Harvest's per-channel
-whole-signal filtering and D4C, which are memory-bound.
+they barely change; whisp is new, so it has no "before". The world and harvest rows include the WORLD speed-up
+below; the other rows are from the kernel change and move by ±10 % between runs.
+
+### WORLD
+
+WORLD was mostly copying and allocating around small FFTs, not computing.
+Per stage, ms per second of audio on the same fixture, WebAssembly path:
+
+| Stage | before | after | speed-up | output |
+|---|---:|---:|---:|---|
+| Harvest f0 | 829 | 125 | 6.6× | f0 within 1e-13 relative, same voicing |
+| CheapTrick | 56 | 35 | 1.6× | bit-identical |
+| D4C | 350 | 129 | 2.7× | within 1e-15 |
+| synthesis | 122 | 63 | 1.9× | bit-identical |
+| whole shift | 1402 | 325 | 4.3× | within 1.5e-8, same length |
+
+What changed: the real FFTs WORLD uses run straight from and into WORLD's own
+buffers (no split ↔ interleaved copies, no per-call allocations); the FFT
+kernel now works on split real/imaginary arrays and does two radix-4
+butterflies per SIMD step (about 30 % faster per transform, same results);
+Harvest's refinement step computes its window from a cosine table and the few
+harmonic bins it needs as direct sums instead of two 65536-point FFTs per
+frame; D4C caches its windows and uses a selection instead of a full sort;
+CheapTrick and synthesis reuse their buffers and lifters.
+`test/world-reference.test.ts` runs a frozen copy of the old code next to the
+new one and holds it to the tolerances above.
 
 ## Tests
 
@@ -305,8 +377,12 @@ option of `pitchShift`, roughness: PSOLA's pitch marks on the real take
 change by < 10 % of a period from one period to the next (95th percentile), and
 psola and lpc keep the harmonics-to-noise ratio within 3.5 dB of the input at
 +5 st on the real take and on noisy synthetic voices (jittery marks cost 4–10 dB),
-and bit-identical output from the WebAssembly and JavaScript paths for every
-method and tracker.
+bit-identical output from the WebAssembly and JavaScript paths for every
+method and tracker, and for the options (`test/options.test.ts`): explicit
+defaults and the default preset give bit-identical output, every option at
+its extremes keeps the length and stays finite, every preset lands within 3 %
+of the target f0, `formantShift` 1.25 / 0.8 moves F1 up / down without moving
+the pitch, and bad values throw.
 
 ## Real-voice retune benchmark
 
@@ -486,7 +562,7 @@ placeholders `{in}`, `{out}`, `{st}`, `{ratio}`, `{sr}`:
   curve it makes more gross pitch errors than psola, lpc or hnm (5.0 % vs
   3.0–4.1 % on the MIDI target); the 8-period window (≈ 73 ms at 110 Hz) blurs
   fast changes in a low voice; tuned on synthetic voices and one real take.
-* world is about 1.1 s per second of audio; signalsmith's 120 ms blocks smear
+* world is about 0.35 s per second of audio; signalsmith's 120 ms blocks smear
   fast pitch changes.
 * Tested on synthetic vowels and one real (synthesised-singer) voice; no listening tests yet.
 

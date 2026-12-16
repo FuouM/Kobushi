@@ -27,9 +27,11 @@
  * Latency: LPC frame (25 ms) + the residual shifter's latency.
  */
 
-import { hann } from './fft.ts';
-import { psolaShift, findPitchMarks, type PsolaOptions, type PitchMarks } from './psola.ts';
+import { psolaShift, findPitchMarks, psolaMarkOptions, type PsolaOptions, type PitchMarks } from './psola.ts';
 import { pvShift, type PhaseVocoderOptions } from './phaseVocoder.ts';
+import { wsolaShift, type WsolaOptions } from './wsola.ts';
+import { getFFT } from './fft.ts';
+import { makeWindow, type WindowShape } from './windows.ts';
 import { yin, smoothF0, f0PerSample, type YinOptions } from './yin.ts';
 
 export interface LpcOptions {
@@ -43,8 +45,12 @@ export interface LpcOptions {
   preEmphasis?: number;
   /** Coefficient update interval in samples. Default 32. */
   subBlock?: number;
-  /** How to shift the residual. Default 'psola'. */
-  residualShifter?: 'psola' | 'pv';
+  /**
+   * How to shift the residual. Default 'psola'. The residual is close to
+   * white, so shifters that move formants are fine here: 'pv' (phase
+   * vocoder), 'pghi' (phase vocoder with PGHI phases) and 'wsola' all work.
+   */
+  residualShifter?: 'psola' | 'pv' | 'pghi' | 'wsola';
   /**
    * Where the PSOLA residual shifter places its pitch marks.
    * 'signal' (default): the mark sequence is found on the input waveform,
@@ -56,7 +62,30 @@ export interface LpcOptions {
   marks?: 'signal' | 'residual';
   psola?: PsolaOptions;
   pv?: PhaseVocoderOptions;
+  wsola?: WsolaOptions;
   yin?: YinOptions;
+  /** Analysis window. Default 'hann'. */
+  window?: WindowShape;
+  /** White-noise correction added to r[0] (relative), for conditioning. Default 1e-6 (−60 dB). */
+  noiseFloor?: number;
+  /**
+   * Gaussian lag window on the autocorrelation, bandwidth in Hz (as in speech
+   * codecs): smooths sharp formant peaks and very narrow resonances. Default 0 (off).
+   */
+  lagWindowHz?: number;
+  /**
+   * Bandwidth expansion γ: a_k ← γ^k·a_k on both filters, which widens every
+   * resonance (softer, less "ringing" formants). Default 1 (off); 0.98–0.995 is typical.
+   */
+  bandwidthExpansion?: number;
+  /**
+   * Formant shift as a frequency ratio (1.2 ≈ formants up 3 st). Per frame,
+   * the all-pole model's power spectrum is read at f/formantShift and a new
+   * all-pole model of the same order is fitted to it (its autocorrelation →
+   * Levinson–Durbin); that model is the synthesis filter, and the residual
+   * is rescaled so each frame keeps its energy. Default 1 (the input's filter).
+   */
+  formantShift?: number;
 }
 
 export interface LevinsonResult {
@@ -115,12 +144,63 @@ export function autocorrelation(frame: Float64Array, p: number, r: Float64Array)
   }
 }
 
-/** LPC analysis of one windowed frame. */
-export function lpcFrame(frame: Float64Array, order: number): LevinsonResult {
+/**
+ * LPC analysis of one windowed frame. `noiseFloor` is the white-noise
+ * correction (default 1e-6, −60 dB); `lagWindow`, if given, multiplies
+ * r[1..order] (e.g. a Gaussian lag window).
+ */
+export function lpcFrame(frame: Float64Array, order: number, noiseFloor = 1e-6, lagWindow?: Float64Array): LevinsonResult {
   const r = new Float64Array(order + 1);
   autocorrelation(frame, order, r);
-  r[0] *= 1 + 1e-6; // white-noise correction (−60 dB) for conditioning
+  r[0] *= 1 + noiseFloor; // white-noise correction for conditioning
+  if (lagWindow) for (let i = 1; i <= order; i++) r[i] *= lagWindow[i];
   return levinson(r, order);
+}
+
+/**
+ * Fit an order-p all-pole model to the power spectrum of `model` (error/|A|²)
+ * read at f/factor (held above the top). Returns the new reflection
+ * coefficients and error, and both models' zero-lag autocorrelations (r0, r0w)
+ * computed the same way, for the gain.
+ */
+function warpAllPole(model: LevinsonResult, p: number, factor: number, nfft: number): { k: Float64Array; error: number; r0: number; r0w: number } {
+  const half = nfft >> 1;
+  const fft = getFFT(nfft);
+  const re = new Float64Array(nfft);
+  const im = new Float64Array(nfft);
+  for (let i = 0; i <= p; i++) re[i] = model.a[i];
+  fft.forward(re, im);
+  const P = new Float64Array(half + 1);
+  for (let b = 0; b <= half; b++) P[b] = model.error / Math.max(1e-30, re[b] * re[b] + im[b] * im[b]);
+  const autocorr = (spec: (b: number) => number): Float64Array => {
+    re.fill(0);
+    im.fill(0);
+    for (let b = 0; b <= half; b++) re[b] = spec(b);
+    for (let b = 1; b < half; b++) re[nfft - b] = re[b];
+    fft.inverse(re, im);
+    return re.slice(0, p + 1);
+  };
+  const r0 = autocorr((b) => P[b])[0];
+  const rw = autocorr((b) => {
+    const src = b / factor;
+    const i0 = Math.floor(src);
+    if (i0 >= half) return P[half];
+    const t = src - i0;
+    return P[i0] + t * (P[i0 + 1] - P[i0]);
+  });
+  rw[0] *= 1 + 1e-9;
+  const fit = levinson(rw, p);
+  return { k: fit.k, error: fit.error, r0, r0w: rw[0] };
+}
+
+/** Gaussian lag window exp(−½(2π·bw·i/sr)²), i = 0..order. */
+function gaussianLagWindow(order: number, bandwidthHz: number, sampleRate: number): Float64Array {
+  const w = new Float64Array(order + 1);
+  for (let i = 0; i <= order; i++) {
+    const a = (2 * Math.PI * bandwidthHz * i) / sampleRate;
+    w[i] = Math.exp(-0.5 * a * a);
+  }
+  return w;
 }
 
 /**
@@ -189,41 +269,88 @@ export function lpcShift(
   const hop = Math.max(1, Math.round((opts.hopSeconds ?? 0.005) * sampleRate));
   const pre = opts.preEmphasis ?? 0.97;
   const sub = Math.max(1, opts.subBlock ?? 32);
+  const noiseFloor = opts.noiseFloor ?? 1e-6;
+  const lagWin = opts.lagWindowHz ? gaussianLagWindow(p, opts.lagWindowHz, sampleRate) : undefined;
+  const gamma = opts.bandwidthExpansion ?? 1;
+  const formantShift = opts.formantShift ?? 1;
+  const win = makeWindow(opts.window ?? 'hann', N, false);
+  const nFrames = Math.floor(L / hop) + 1;
+  const preEmphasise = (s: ArrayLike<number>): Float64Array => {
+    const out = new Float64Array(s.length);
+    for (let i = 0; i < s.length; i++) out[i] = s[i] - (i > 0 ? pre * s[i - 1] : 0);
+    return out;
+  };
+  // Frame-wise reflection coefficients of the input (frame f centred on
+  // f·hop), and with formantShift those of the warped synthesis models plus
+  // the per-frame residual gain √(r0·err_w / (err·r0_w)): the residual has
+  // power ≈ err, and 1/A_w turns power err_w into r0_w.
+  const ks: Float64Array[] = [];
+  const ksSyn: Float64Array[] = [];
+  const frameGain: number[] = [];
+  const nfftWarp = Math.max(512, 1 << Math.ceil(Math.log2(8 * p)));
+  const analyseFrames = (sig: Float64Array): void => {
+    const Ls = sig.length;
+    const frame = new Float64Array(N);
+    for (let f = 0; f < nFrames; f++) {
+      // Keep the window inside the signal at the edges (zero-padded edge frames
+      // give abrupt coefficient changes that the synthesis filter turns into clicks).
+      const start = Ls > N ? Math.max(0, Math.min(Ls - N, f * hop - N / 2)) : f * hop - N / 2;
+      for (let i = 0; i < N; i++) {
+        const j = start + i;
+        frame[i] = j >= 0 && j < Ls ? sig[j] * win[i] : 0;
+      }
+      const res = lpcFrame(frame, p, noiseFloor, lagWin);
+      ks.push(res.k);
+      if (formantShift !== 1) {
+        const w = warpAllPole(res, p, formantShift, nfftWarp);
+        ksSyn.push(w.k);
+        const g2 = res.error > 0 && w.r0w > 0 ? (w.r0 * w.error) / (res.error * w.r0w) : 1;
+        frameGain.push(Math.sqrt(Math.max(0, g2)));
+      }
+    }
+  };
+  /** Direct-form coefficients per sub-block, interpolated in the reflection domain. */
+  const blockCoefficients = (ks: Float64Array[]): Float64Array[] => {
+    const nBlocks = Math.ceil(L / sub);
+    const coeffs: Float64Array[] = [];
+    const kInterp = new Float64Array(p + 1);
+    for (let b = 0; b < nBlocks; b++) {
+      const centre = b * sub + sub / 2;
+      const fpos = Math.min(nFrames - 1, centre / hop);
+      const f0i = Math.floor(fpos);
+      const f1i = Math.min(nFrames - 1, f0i + 1);
+      const t = fpos - f0i;
+      for (let i = 1; i <= p; i++) kInterp[i] = ks[f0i][i] * (1 - t) + ks[f1i][i] * t;
+      const a = new Float64Array(p + 1);
+      reflectionToDirect(kInterp, p, a);
+      if (gamma !== 1) {
+        let g = 1;
+        for (let i = 1; i <= p; i++) a[i] *= g *= gamma;
+      }
+      coeffs.push(a);
+    }
+    return coeffs;
+  };
 
   // 1. Pre-emphasis.
-  const xp = new Float64Array(L);
-  for (let i = 0; i < L; i++) xp[i] = x[i] - (i > 0 ? pre * x[i - 1] : 0);
+  const xp = preEmphasise(x);
 
   // 2. Frame-wise reflection coefficients; frame f centred on f*hop.
-  const nFrames = Math.floor(L / hop) + 1;
-  const ks: Float64Array[] = [];
-  const win = hann(N, false);
-  const frame = new Float64Array(N);
-  for (let f = 0; f < nFrames; f++) {
-    // Keep the window inside the signal at the edges (zero-padded edge frames
-    // give abrupt coefficient changes that the synthesis filter turns into clicks).
-    const start = L > N ? Math.max(0, Math.min(L - N, f * hop - N / 2)) : f * hop - N / 2;
-    for (let i = 0; i < N; i++) {
-      const j = start + i;
-      frame[i] = j >= 0 && j < L ? xp[j] * win[i] : 0;
-    }
-    ks.push(lpcFrame(frame, p).k);
-  }
-
   // 3. Interpolated direct-form coefficients per sub-block.
-  const nBlocks = Math.ceil(L / sub);
-  const coeffs: Float64Array[] = [];
-  const kInterp = new Float64Array(p + 1);
-  for (let b = 0; b < nBlocks; b++) {
-    const centre = b * sub + sub / 2;
-    const fpos = Math.min(nFrames - 1, centre / hop);
-    const f0i = Math.floor(fpos);
-    const f1i = Math.min(nFrames - 1, f0i + 1);
-    const t = fpos - f0i;
-    for (let i = 1; i <= p; i++) kInterp[i] = ks[f0i][i] * (1 - t) + ks[f1i][i] * t;
-    const a = new Float64Array(p + 1);
-    reflectionToDirect(kInterp, p, a);
-    coeffs.push(a);
+  analyseFrames(xp);
+  const coeffs = blockCoefficients(ks);
+  // Synthesis filter: the input's, or the warped models' with formantShift.
+  const coeffsSyn = formantShift === 1 ? coeffs : blockCoefficients(ksSyn);
+  let synGain: Float64Array | null = null;
+  if (formantShift !== 1) {
+    const g = frameGain;
+    synGain = new Float64Array(L);
+    for (let n = 0; n < L; n++) {
+      const fpos = Math.min(nFrames - 1, n / hop);
+      const f0i = Math.floor(fpos);
+      const t = fpos - f0i;
+      synGain[n] = g[f0i] * (1 - t) + g[Math.min(nFrames - 1, f0i + 1)] * t;
+    }
   }
 
   // 4. Inverse filter → residual.
@@ -238,15 +365,20 @@ export function lpcShift(
 
   // 5. Shift the residual. f0 comes from the original signal (more reliable).
   let eShift: Float32Array;
-  if ((opts.residualShifter ?? 'psola') === 'pv') {
+  const residualShifter = opts.residualShifter ?? 'psola';
+  if (residualShifter === 'pv') {
     eShift = pvShift(e, sampleRate, ratio, opts.pv);
+  } else if (residualShifter === 'pghi') {
+    eShift = pvShift(e, sampleRate, ratio, { ...opts.pv, phase: 'pghi', preserveFormants: false });
+  } else if (residualShifter === 'wsola') {
+    eShift = wsolaShift(e, sampleRate, ratio, opts.wsola);
   } else {
     const track = opts.psola?.f0Track ?? smoothF0(yin(x, sampleRate, opts.yin));
     // marks: 'residual' leaves `marks` undefined, so psolaShift places them on e.
     const hopU = Math.max(8, Math.round((opts.psola?.unvoicedHop ?? 0.005) * sampleRate));
     let marks = opts.psola?.marks;
     if (!marks && (opts.marks ?? 'signal') === 'signal') {
-      marks = findPitchMarks(x, sampleRate, f0PerSample(track, L), hopU);
+      marks = findPitchMarks(x, sampleRate, f0PerSample(track, L), hopU, psolaMarkOptions(opts.psola ?? {}));
       alignMarksToResidual(marks, e);
     }
     eShift = psolaShift(e, sampleRate, ratio, { ...opts.psola, f0Track: track, marks });
@@ -255,8 +387,8 @@ export function lpcShift(
   // 6. Synthesis filter 1/A(z), then de-emphasis 1/(1 − a z⁻¹).
   const yp = new Float64Array(L);
   for (let n = 0; n < L; n++) {
-    const a = coeffs[Math.floor(n / sub)];
-    let acc = eShift[n];
+    const a = coeffsSyn[Math.floor(n / sub)];
+    let acc = synGain ? eShift[n] * synGain[n] : eShift[n];
     const m = Math.min(p, n);
     for (let j = 1; j <= m; j++) acc -= a[j] * yp[n - j];
     yp[n] = acc;

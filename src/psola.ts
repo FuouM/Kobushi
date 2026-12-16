@@ -30,6 +30,7 @@
  */
 
 import { yin, smoothF0, f0PerSample, type F0Track, type YinOptions } from './yin.ts';
+import { taper, type WindowShape } from './windows.ts';
 
 export interface PsolaOptions {
   /** Precomputed f0 track (frame-based). If omitted, YIN runs on the input. */
@@ -40,6 +41,53 @@ export interface PsolaOptions {
   unvoicedHop?: number;
   /** Precomputed analysis marks (e.g. found on another, time-aligned signal). */
   marks?: PitchMarks;
+  /** Grain window shape (each half stretched to its own length). Default 'hann'. */
+  window?: WindowShape;
+  /**
+   * Longest half-grain, in local periods: each grain reaches to its
+   * neighbouring marks but no further than this. Default 1.5. Smaller values
+   * (≈ 1) give drier, more separated pulses; larger ones keep more of the
+   * ringing at big downward shifts.
+   */
+  maxGrainPeriods?: number;
+  /**
+   * Peak search window around the predicted next epoch, ± this fraction of a
+   * period. Default 0.3.
+   */
+  markSearch?: number;
+  /** Waveform polarity whose peaks become marks. Default 'auto' (the stronger one in voiced parts). */
+  markPolarity?: 'auto' | 'positive' | 'negative';
+  /**
+   * Remove the period-to-period jitter of the peak picks (see
+   * `regularizeMarks`). Default true; false gives the raw peak picks
+   * (textbook PSOLA, rougher on real voice).
+   */
+  regularizeMarks?: boolean;
+  /**
+   * Which analysis grain each synthesis mark copies.
+   * 'nearest' (default): the grain of the nearest analysis mark (grains are
+   *   repeated or skipped).
+   * 'interpolate': a cross-fade of the two analysis grains around the
+   *   synthesis mark, weighted by its position between them (smoother
+   *   timbre changes, slightly softer pulses).
+   */
+  grainSelection?: 'nearest' | 'interpolate';
+  /**
+   * Formant shift as a frequency ratio (1.2 ≈ +3 st of formants, a smaller /
+   * younger-sounding vocal tract). Voiced grains are resampled by this factor
+   * before they are overlap-added. Default 1 (formants kept).
+   */
+  formantShift?: number;
+}
+
+/** Options for `findPitchMarks`. */
+export interface PitchMarkOptions {
+  /** Default 0.3; see PsolaOptions.markSearch. */
+  search?: number;
+  /** Default 'auto'. */
+  polarity?: 'auto' | 'positive' | 'negative';
+  /** Default true. */
+  regularize?: boolean;
 }
 
 export interface PitchMarks {
@@ -59,17 +107,24 @@ export function findPitchMarks(
   sampleRate: number,
   f0s: Float32Array,
   unvoicedHop: number,
+  opts: PitchMarkOptions = {},
 ): PitchMarks {
   const L = x.length;
+  const search = opts.search ?? 0.3;
   // Pick the waveform polarity whose peaks are strongest in voiced parts.
-  let maxPos = 0;
-  let maxNeg = 0;
-  for (let i = 0; i < L; i++) {
-    if (f0s[i] <= 0) continue;
-    if (x[i] > maxPos) maxPos = x[i];
-    if (-x[i] > maxNeg) maxNeg = -x[i];
+  let sign: number;
+  if (opts.polarity === 'positive') sign = 1;
+  else if (opts.polarity === 'negative') sign = -1;
+  else {
+    let maxPos = 0;
+    let maxNeg = 0;
+    for (let i = 0; i < L; i++) {
+      if (f0s[i] <= 0) continue;
+      if (x[i] > maxPos) maxPos = x[i];
+      if (-x[i] > maxNeg) maxNeg = -x[i];
+    }
+    sign = maxNeg > maxPos ? -1 : 1;
   }
-  const sign = maxNeg > maxPos ? -1 : 1;
 
   const pos: number[] = [];
   const voi: number[] = [];
@@ -84,8 +139,8 @@ export function findPitchMarks(
       let hi: number;
       if (prevVoicedMark >= 0) {
         // Search around the predicted next epoch.
-        lo = Math.round(p - 0.3 * T);
-        hi = Math.round(p + 0.3 * T);
+        lo = Math.round(p - search * T);
+        hi = Math.round(p + search * T);
         lo = Math.max(lo, prevVoicedMark + Math.round(0.5 * T));
       } else {
         // First mark of a voiced run: strongest peak within one period.
@@ -126,7 +181,7 @@ export function findPitchMarks(
     voiced: Uint8Array.from(voi),
     period: Float32Array.from(per),
   };
-  regularizeMarks(marks, L);
+  if (opts.regularize ?? true) regularizeMarks(marks, L);
   return marks;
 }
 
@@ -204,8 +259,12 @@ export function psolaShift(
   const hopU = Math.max(8, Math.round((opts.unvoicedHop ?? 0.005) * sampleRate));
   const track = opts.f0Track ?? smoothF0(yin(x, sampleRate, opts.yin));
   const f0s = f0PerSample(track, L);
-  const marks = opts.marks ?? findPitchMarks(x, sampleRate, f0s, hopU);
+  const marks = opts.marks ?? findPitchMarks(x, sampleRate, f0s, hopU, psolaMarkOptions(opts));
   const M = marks.positions.length;
+  const shape = opts.window ?? 'hann';
+  const capPeriods = opts.maxGrainPeriods ?? 1.5;
+  const formant = opts.formantShift ?? 1;
+  const interpolate = opts.grainSelection === 'interpolate';
   if (M === 0) {
     y.set(x);
     return y;
@@ -217,7 +276,7 @@ export function psolaShift(
   for (let i = 0; i < M; i++) {
     const m = marks.positions[i];
     const T = marks.period[i];
-    const cap = marks.voiced[i] ? 1.5 * T : hopU;
+    const cap = marks.voiced[i] ? capPeriods * T : hopU;
     const dl = i > 0 ? m - marks.positions[i - 1] : T;
     const dr = i < M - 1 ? marks.positions[i + 1] - m : T;
     left[i] = Math.max(2, Math.min(dl, cap));
@@ -240,8 +299,20 @@ export function psolaShift(
     const m = marks.positions[k];
     if (marks.voiced[k]) {
       const r = Math.max(1e-3, ratioAt(ts));
-      overlapAddGrain(x, y, m, Math.round(ts), left[k], right[k], cov, null);
-      ts += marks.period[k] / r;
+      // 'interpolate': the two voiced marks around ts, if there are two.
+      const k0 = marks.positions[k] <= ts ? k : k - 1;
+      if (interpolate && k0 >= 0 && k0 + 1 < M && marks.voiced[k0] && marks.voiced[k0 + 1]) {
+        const p0 = marks.positions[k0];
+        const p1 = marks.positions[k0 + 1];
+        const t = Math.min(1, Math.max(0, (ts - p0) / Math.max(1, p1 - p0)));
+        const dst = Math.round(ts);
+        overlapAddGrain(x, y, p0, dst, left[k0], right[k0], cov, null, shape, formant, 1 - t);
+        overlapAddGrain(x, y, p1, dst, left[k0 + 1], right[k0 + 1], cov, null, shape, formant, t);
+        ts += ((1 - t) * marks.period[k0] + t * marks.period[k0 + 1]) / r;
+      } else {
+        overlapAddGrain(x, y, m, Math.round(ts), left[k], right[k], cov, null, shape, formant, 1);
+        ts += marks.period[k] / r;
+      }
     } else {
       // Unvoiced: grains are copied in place (no pitch to shift), in pass 2.
       if (uvSrc.length === 0 || uvSrc[uvSrc.length - 1] !== k) uvSrc.push(k);
@@ -254,15 +325,22 @@ export function psolaShift(
   // avoids doubling a pulse that the voicing decision missed.
   for (const i of uvSrc) {
     const m = marks.positions[i];
-    overlapAddGrain(x, y, m, m, left[i], right[i], null, cov);
+    overlapAddGrain(x, y, m, m, left[i], right[i], null, cov, shape, 1, 1);
   }
   return y;
 }
 
+/** The pitch-mark options carried by PsolaOptions. */
+export function psolaMarkOptions(opts: PsolaOptions): PitchMarkOptions {
+  return { search: opts.markSearch, polarity: opts.markPolarity, regularize: opts.regularizeMarks };
+}
+
 /**
- * Add x[src-l .. src+r] (asymmetric Hann) into y centred at dst. If `covOut`
- * is given the window is accumulated into it; if `covIn` is given each sample
- * is weighted by max(0, 1 − covIn).
+ * Add x[src-l .. src+r] (asymmetric window, Hann by default) times `gain`
+ * into y centred at dst. If `covOut` is given the window is accumulated into
+ * it; if `covIn` is given each sample is weighted by max(0, 1 − covIn).
+ * `formant` ≠ 1 resamples the grain: output offset j reads the input at
+ * src + j·formant (linear interpolation), over half-lengths l/formant, r/formant.
  */
 function overlapAddGrain(
   x: Float32Array,
@@ -273,15 +351,38 @@ function overlapAddGrain(
   r: number,
   covOut: Float32Array | null,
   covIn: Float32Array | null,
+  shape: WindowShape,
+  formant: number,
+  gain: number,
 ): void {
   const L = x.length;
+  if (formant !== 1) {
+    const lo = l / formant;
+    const ro = r / formant;
+    const li = Math.floor(lo);
+    const ri = Math.floor(ro);
+    for (let j = -li; j <= ri; j++) {
+      const d = dst + j;
+      if (d < 0 || d >= L) continue;
+      const sp = src + j * formant;
+      const s0 = Math.floor(sp);
+      if (s0 < 0 || s0 >= L) continue;
+      const f = sp - s0;
+      const v = s0 + 1 < L ? x[s0] + f * (x[s0 + 1] - x[s0]) : x[s0];
+      let w = gain * taper(shape, j < 0 ? (Math.PI * j) / lo : (Math.PI * j) / ro);
+      if (covOut) covOut[d] += w;
+      if (covIn) w *= Math.max(0, 1 - covIn[d]);
+      y[d] += w * v;
+    }
+    return;
+  }
   const li = Math.floor(l);
   const ri = Math.floor(r);
   for (let j = -li; j <= ri; j++) {
     const s = src + j;
     const d = dst + j;
     if (s < 0 || s >= L || d < 0 || d >= L) continue;
-    let w = j < 0 ? 0.5 + 0.5 * Math.cos((Math.PI * j) / l) : 0.5 + 0.5 * Math.cos((Math.PI * j) / r);
+    let w = gain * taper(shape, j < 0 ? (Math.PI * j) / l : (Math.PI * j) / r);
     if (covOut) covOut[d] += w;
     if (covIn) w *= Math.max(0, 1 - covIn[d]);
     y[d] += w * x[s];

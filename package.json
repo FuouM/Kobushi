@@ -52,6 +52,7 @@
     "bench:retune": "node --experimental-strip-types --no-warnings bench/retune.ts",
     "bench:speed": "node --experimental-strip-types --no-warnings bench/speed.ts",
     "bench:truth": "node --experimental-strip-types --no-warnings bench/ground-truth.ts",
+    "bench:world-f0": "node --experimental-strip-types --no-warnings bench/world-f0.ts",
     "check": "npm run typecheck && npm test && npm run build",
     "demo": "npm --prefix demo run dev",
     "demo:build": "npm --prefix demo run build"

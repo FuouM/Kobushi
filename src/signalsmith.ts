@@ -51,8 +51,20 @@ export interface SignalsmithOptions {
    * Default true.
    */
   loudnessCompensation?: boolean;
-  /** f0 used as the formant analysis base frequency (unvoiced frames keep the last voiced value). Required when formantCompensation is on. */
+  /** f0 used as the formant analysis base frequency (unvoiced frames keep the last voiced value). Needed for formant processing unless `formantBaseHz` is set. */
   f0Track?: F0Track;
+  /**
+   * Formant shift as a frequency ratio, the library's `setFormantFactor`
+   * (1.2 ≈ formants up 3 st). Default 1. Applied with or without
+   * `formantCompensation` (without it, formants move by ratio × formantShift).
+   */
+  formantShift?: number;
+  /**
+   * Fixed formant analysis base frequency in Hz, the library's
+   * `setFormantBase` (sets how much the envelope is smoothed). Default 0: use
+   * the f0 track.
+   */
+  formantBaseHz?: number;
 }
 
 const NOISE_FLOOR = 1e-15;
@@ -106,7 +118,11 @@ export function signalsmithShift(
   const L = x.length;
   if (typeof ratio !== 'number' && ratio.length !== L) throw new Error('ratio curve must match input length');
   const formantComp = opts.formantCompensation ?? true;
-  if (formantComp && !opts.f0Track) throw new Error('signalsmith: formant compensation needs an f0 track');
+  const formantShift = opts.formantShift ?? 1;
+  const formantBaseHz = opts.formantBaseHz ?? 0;
+  if ((formantComp || formantShift !== 1) && !opts.f0Track && !(formantBaseHz > 0)) {
+    throw new Error('signalsmith: formant processing needs an f0 track or formantBaseHz');
+  }
   const B = Math.trunc(sampleRate * (opts.blockSeconds ?? 0.12));
   const H = Math.trunc(sampleRate * (opts.intervalSeconds ?? 0.03));
   const tonalityHz = opts.tonalityLimit ?? 8000;
@@ -295,10 +311,15 @@ export function signalsmithShift(
       }
     }
 
-    if (formantComp && mapped) {
-      const track = opts.f0Track!;
-      const fIdx = Math.max(0, Math.min(track.f0.length - 1, Math.round(cc / track.hop)));
-      const freqEstimate = freqToBand(track.f0[fIdx] / sampleRate);
+    if (formantShift !== 1 || (formantComp && mapped)) {
+      let freqEstimate: number;
+      if (formantBaseHz > 0) {
+        freqEstimate = freqToBand(formantBaseHz / sampleRate);
+      } else {
+        const track = opts.f0Track!;
+        const fIdx = Math.max(0, Math.min(track.f0.length - 1, Math.round(cc / track.hop)));
+        freqEstimate = freqToBand(track.f0[fIdx] / sampleRate);
+      }
       for (let b = 0; b < bands; b++) formantMetric[b] = inputEnergy[b];
       formantMetric[bands] = formantMetric[bands + 1] = 0;
       let decay = 1 - 1 / (freqEstimate * 0.5 + 1);
@@ -319,10 +340,13 @@ export function signalsmithShift(
         const t = band - lo;
         return formantMetric[lo] + (formantMetric[lo + 1] - formantMetric[lo]) * t;
       };
-      // Formant factor 1: invMapFormant is the identity.
-      const loudness = loudnessComp ? mult : 1;
+      // invMapFormant: the identity for formant factor 1.
+      const invFormant = 1 / formantShift;
+      const invMapFormant = (f: number) =>
+        formantShift === 1 ? f : f * invFormant > limit ? f + (1 - formantShift) * limit : f * invFormant;
+      const loudness = loudnessComp && formantComp ? mult : 1;
       for (let b = 0; b < bands; b++) {
-        const outputF = mapFreq(binToFreq(b));
+        const outputF = invMapFormant(formantComp ? mapFreq(binToFreq(b)) : binToFreq(b));
         scale[b] = (loudness * getFormant(freqToBand(outputF))) / (formantMetric[b] + 1e-30);
       }
       for (let b = 0; b < bands; b++) inputEnergy[b] *= scale[b];
