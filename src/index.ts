@@ -13,6 +13,7 @@
  *   'signalsmith' Signalsmith Stretch (MIT) port with formant compensation — keeps formants.
  *   'hnm'        Harmonic + noise model (Stylianou 2001; McAulay & Quatieri 1986 synthesis) — keeps formants.
  *   'world'      WORLD vocoder (Morise et al. 2016, BSD-3 port): Harvest/CheapTrick/D4C analysis, f0 × ratio, resynthesis — keeps formants.
+ *   'whisp'      WHiSP (this library): chirp-warped harmonic model, source/vocal-tract phase split, residual re-timed with the new periods — keeps formants.
  *
  * Input/output: mono Float32Array; output has the same length as the input.
  * `semitones` may be a constant or a per-sample Float32Array (pitch curve),
@@ -27,6 +28,7 @@ import { lpcShift, type LpcOptions } from './lpc.ts';
 import { signalsmithShift, type SignalsmithOptions } from './signalsmith.ts';
 import { worldShift, type WorldOptions } from './world/shift.ts';
 import { hnmShift, type HnmOptions } from './hnm.ts';
+import { whispShift, type WhispOptions } from './whisp.ts';
 import { trackF0, type F0Method } from './f0.ts';
 import type { F0Track } from './yin.ts';
 
@@ -55,6 +57,8 @@ export type { SignalsmithOptions } from './signalsmith.ts';
 export { PghiIntegrator } from './pghi.ts';
 export { hnmShift } from './hnm.ts';
 export type { HnmOptions } from './hnm.ts';
+export { whispShift } from './whisp.ts';
+export type { WhispOptions } from './whisp.ts';
 export { worldShift } from './world/shift.ts';
 export type { WorldOptions } from './world/shift.ts';
 export { cheapTrick } from './world/cheaptrick.ts';
@@ -69,7 +73,7 @@ export type { WavData, WavEncoding } from './wav.ts';
 export { synthVoice, DEFAULT_FORMANTS } from './synth.ts';
 export type { SynthVoiceOptions, SynthVoiceResult, Formant } from './synth.ts';
 
-export type PitchShiftMethod = 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc' | 'pghi' | 'signalsmith' | 'hnm' | 'world';
+export type PitchShiftMethod = 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc' | 'pghi' | 'signalsmith' | 'hnm' | 'world' | 'whisp';
 
 export const PITCH_SHIFT_METHODS: readonly PitchShiftMethod[] = [
   'psola',
@@ -81,6 +85,7 @@ export const PITCH_SHIFT_METHODS: readonly PitchShiftMethod[] = [
   'signalsmith',
   'hnm',
   'world',
+  'whisp',
 ];
 
 export interface PitchShiftOptions {
@@ -98,6 +103,7 @@ export interface PitchShiftOptions {
   signalsmith?: SignalsmithOptions;
   hnm?: HnmOptions;
   world?: WorldOptions;
+  whisp?: WhispOptions;
 }
 
 /** 2^(st/12). */
@@ -150,6 +156,11 @@ export function pitchShift(
       });
     case 'world':
       return worldShift(input, sampleRate, ratio, f0Track ? { ...opts.world, f0Track } : opts.world);
+    case 'whisp':
+      return whispShift(input, sampleRate, ratio, {
+        ...opts.whisp,
+        f0Track: f0Track ?? opts.whisp?.f0Track ?? trackF0(input, sampleRate, 'yin'),
+      });
     default: {
       const never: never = method;
       throw new Error(`unknown method ${String(never)}`);

@@ -37,6 +37,7 @@ const PRESERVES_FORMANTS: Record<PitchShiftMethod, boolean> = {
   signalsmith: true,
   hnm: true,
   world: true,
+  whisp: true,
 };
 const F0_TOL = 0.03;
 const F1_TOL = 0.15;
