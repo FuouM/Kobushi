@@ -42,6 +42,45 @@ Also exported: `trackF0` and the trackers (`yin`, `swiftF0`, `acPitch`,
 types, WORLD's `cheapTrick` / `d4c` / `worldSynthesis`, and the FFT / LPC
 building blocks.
 
+### Options, presets and formant shift
+
+Every method has a tunable option group (`psola`, `wsola`, `pv` for pv /
+pv-formant / pghi, `lpc`, `signalsmith`, `hnm`, `world`) and named presets.
+With no options, or `preset: 'default'`, the output is exactly what it was
+before these options existed. Every option keeps the output length equal to
+the input length.
+
+```ts
+// A named variant, with your own options merged on top of it.
+pitchShift(input, 44100, -5, { method: 'pv-formant', preset: 'transients', pv: { fftSize: 4096 } });
+
+// Formants moved independently of the pitch (1.2 ≈ formants up 3 st).
+pitchShift(input, 44100, +5, { method: 'hnm', formantShift: 0.9 });
+
+// f0 search range for the tracker (and WORLD's Harvest).
+pitchShift(input, 44100, -12, { method: 'psola', f0Range: { fmin: 50, fmax: 400 } });
+```
+
+`METHOD_OPTIONS[method]` lists each option with its label, description,
+range and default, `METHOD_PRESETS[method]` the presets; the demo builds its
+controls from the same tables. Out-of-range values throw a `RangeError`.
+
+| Method | Options | Presets |
+|---|---|---|
+| psola | grain window shape, grain length (periods), grain selection (nearest / interpolate), mark regularisation, mark search window, mark polarity, unvoiced hop, formant shift | smooth, textbook, dry |
+| wsola | frame, search tolerance, overlap, window shape, similarity (NCC / cross-correlation / AMDF), search (coarse-fine / full) | precise, low-voice, amdf |
+| pv, pv-formant, pghi | FFT size, overlap, window shape, transients (phase reset) and their threshold; pv and pv-formant: phase locking (identity / scaled / none), peak neighbours and threshold; pv-formant and pghi: envelope (harmonic / true envelope / cepstral), its order, iterations and gain limit, loudness compensation, formant shift; pghi: tolerance | pv: hi-res, short, transients, scaled, unlocked; pv-formant: true-envelope, cepstral, hi-res, transients, scaled; pghi: hi-res, true-envelope, transients |
+| lpc | order, frame, hop, window shape, pre-emphasis, residual shifter (psola / pv / pghi / wsola), marks, bandwidth expansion, lag window, noise floor, coefficient sub-block, formant shift | lp-psola, pv-residual, pghi-residual, wsola-residual, soft |
+| signalsmith | block, interval, tonality limit, formant compensation, loudness compensation, formant base frequency, formant shift | cheaper, no-formants, all-tonal |
+| hnm | hop, window (periods), voicing ratio, voicing misses, max voiced frequency, harmonic and noise gains, phase (measured / zero), loudness compensation, formant shift | harmonic-only, breathy, zero-phase, long-window |
+| world | frame period, CheapTrick q1, D4C threshold, aperiodicity scale, formant shift (plus `fftSize` and the Harvest range in code) | breathy, clean, smooth-envelope |
+
+`formantShift` works for every method except wsola and pv, which move the
+formants with the pitch by construction. How each method does it: psola
+resamples each grain; pv-formant / pghi read the envelope at f/φ; lpc fits a
+new all-pole model to the model spectrum read at f/φ; signalsmith uses the
+library's formant factor; hnm and world read their envelopes at f/φ.
+
 ## CLI
 
 ```sh
@@ -86,6 +125,8 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 | `fft.ts` | Radix-2 complex FFT/IFFT (in place, precomputed twiddles, cached per size), real-FFT helpers, Hann and Kaiser windows | Cooley & Tukey 1965 |
 | `yin.ts` | YIN f0 estimator: difference function (via FFT), cumulative-mean-normalised difference, absolute threshold, parabolic interpolation; frame track + voicing; median smoothing; sub-octave check | de Cheveigné & Kawahara 2002 |
 | `psola.ts` | TD-PSOLA: pitch marks on dominant-polarity peaks guided by the YIN track, asymmetric Hann grains to neighbouring marks (≈ 2 periods), synthesis marks at T/ratio, unvoiced grains on a fixed 5 ms hop (cross-faded by voiced coverage) | Moulines & Charpentier 1990 |
+| `windows.ts` | Window shapes (Hann, Hamming, Blackman, Blackman–Harris, triangular) for the options below | Harris 1978 |
+| `variants.ts` | Option tables, presets and validation for every method | — |
 | `wsola.ts` | WSOLA time stretch (30 ms frames, ±12 ms similarity search) + resampling → pitch shift (formants move) | Verhelst & Roelands 1993 |
 | `resample.ts` | Kaiser-windowed-sinc resampler (tabulated kernel, anti-aliasing when decimating), plus linear | Smith & Gossett 1984; Kaiser 1974 |
 | `phaseVocoder.ts` | STFT phase vocoder time stretch with identity phase locking, then resampling. `preserveFormants`: per-frame envelope E(f), magnitudes × E(r·f)/E(f) before resampling, × √r for equal loudness | Flanagan & Golden 1966; Dolson 1986; Laroche & Dolson 1999; Röbel & Rodet 2005 |
@@ -243,8 +284,12 @@ option of `pitchShift`, roughness: PSOLA's pitch marks on the real take
 change by < 10 % of a period from one period to the next (95th percentile), and
 psola and lpc keep the harmonics-to-noise ratio within 3.5 dB of the input at
 +5 st on the real take and on noisy synthetic voices (jittery marks cost 4–10 dB),
-and bit-identical output from the WebAssembly and JavaScript paths for every
-method and tracker.
+bit-identical output from the WebAssembly and JavaScript paths for every
+method and tracker, and for the options (`test/options.test.ts`): explicit
+defaults and the default preset give bit-identical output, every option at
+its extremes keeps the length and stays finite, every preset lands within 3 %
+of the target f0, `formantShift` 1.25 / 0.8 moves F1 up / down without moving
+the pitch, and bad values throw.
 
 ## Real-voice retune benchmark
 

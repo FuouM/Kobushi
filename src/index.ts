@@ -18,6 +18,10 @@
  * `semitones` may be a constant or a per-sample Float32Array (pitch curve),
  * for every method. `f0` picks the f0 tracker (src/f0.ts) for the methods
  * that need one, or supplies a precomputed track.
+ *
+ * Every method has its own option group (`psola`, `wsola`, `pv`, …), named
+ * variants (`preset`) and, where the formants are kept, `formantShift`;
+ * src/variants.ts lists them all with their ranges and defaults.
  */
 
 import { psolaShift, type PsolaOptions } from './psola.ts';
@@ -27,8 +31,9 @@ import { lpcShift, type LpcOptions } from './lpc.ts';
 import { signalsmithShift, type SignalsmithOptions } from './signalsmith.ts';
 import { worldShift, type WorldOptions } from './world/shift.ts';
 import { hnmShift, type HnmOptions } from './hnm.ts';
-import { trackF0, type F0Method } from './f0.ts';
+import { trackF0, type F0Method, type F0Options } from './f0.ts';
 import type { F0Track } from './yin.ts';
+import { FORMANT_SHIFT_METHODS, OPTION_GROUP, mergePreset, validateMethodOptions, type PitchShiftMethod } from './variants.ts';
 
 export { FFT, getFFT, rfft, irfftHalf, hann, nextPowerOfTwo, princArg } from './fft.ts';
 export { setAcceleration, getAcceleration } from './wasm/runtime.ts';
@@ -65,11 +70,33 @@ export type { LpcOptions, LevinsonResult } from './lpc.ts';
 export { resampleByStep, resampleAt, resampleRate, linearResampleByStep, timeMap, invertTimeMap } from './resample.ts';
 export type { SincOptions } from './resample.ts';
 export { decodeWav, encodeWav, toMono } from './wav.ts';
+export { makeWindow, taper, WINDOW_SHAPES } from './windows.ts';
+export type { WindowShape } from './windows.ts';
+export {
+  METHOD_OPTIONS,
+  METHOD_PRESETS,
+  OPTION_GROUP,
+  FORMANT_SHIFT_METHODS,
+  getPreset,
+  mergePreset,
+  validateMethodOptions,
+} from './variants.ts';
+export type {
+  PitchShiftMethod,
+  OptionGroup,
+  OptionSpec,
+  NumberOptionSpec,
+  ChoiceOptionSpec,
+  BooleanOptionSpec,
+  Preset,
+  MethodOptionGroups,
+} from './variants.ts';
+export type { PitchMarkOptions } from './psola.ts';
+export type { CheapTrickOptions } from './world/cheaptrick.ts';
+export type { D4COptions } from './world/d4c.ts';
 export type { WavData, WavEncoding } from './wav.ts';
 export { synthVoice, DEFAULT_FORMANTS } from './synth.ts';
 export type { SynthVoiceOptions, SynthVoiceResult, Formant } from './synth.ts';
-
-export type PitchShiftMethod = 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc' | 'pghi' | 'signalsmith' | 'hnm' | 'world';
 
 export const PITCH_SHIFT_METHODS: readonly PitchShiftMethod[] = [
   'psola',
@@ -91,6 +118,23 @@ export interface PitchShiftOptions {
    * (run on the input) or a precomputed track. Default: YIN, except Harvest for 'world'.
    */
   f0?: F0Method | F0Track;
+  /**
+   * Search range for the f0 tracker (fmin / fmax, Hz): used with a tracker
+   * name in `f0`, and without `f0` by the method's default tracker (YIN;
+   * Harvest for 'world'). Default: each tracker's own range.
+   */
+  f0Range?: F0Options;
+  /**
+   * A named variant of the method (see `METHOD_PRESETS`): its options are
+   * applied under the ones given here. Default 'default' (none).
+   */
+  preset?: string;
+  /**
+   * Formant shift as a frequency ratio, for the methods that keep formants
+   * (all but 'wsola' and 'pv'); same as setting `formantShift` in the
+   * method's option group, which wins if both are set. Default 1.
+   */
+  formantShift?: number;
   psola?: PsolaOptions;
   wsola?: WsolaOptions;
   pv?: PhaseVocoderOptions;
@@ -105,6 +149,32 @@ export function semitonesToRatio(semitones: number): number {
   return Math.pow(2, semitones / 12);
 }
 
+/**
+ * Apply `preset` and `formantShift` to the method's option group and
+ * validate it (RangeError on a bad value). Exposed for callers who want the
+ * final options without shifting.
+ */
+export function resolveOptions(method: PitchShiftMethod, opts: PitchShiftOptions): PitchShiftOptions {
+  if (!(method in OPTION_GROUP)) throw new RangeError(`unknown method ${String(method)}`);
+  let out = mergePreset(method, opts.preset, opts);
+  const group = OPTION_GROUP[method];
+  if (opts.formantShift !== undefined && opts.formantShift !== 1) {
+    if (!FORMANT_SHIFT_METHODS.includes(method)) {
+      throw new RangeError(`${method} moves the formants with the pitch; formantShift needs a formant-preserving method`);
+    }
+    const g = (out[group] ?? {}) as { formantShift?: number };
+    if (g.formantShift === undefined) out = { ...out, [group]: { ...g, formantShift: opts.formantShift } };
+  }
+  if (method === 'world' && opts.f0Range && opts.f0 === undefined) {
+    out = { ...out, world: { ...out.world, harvest: { ...opts.f0Range, ...out.world?.harvest } } };
+  }
+  if (opts.formantShift !== undefined && !(opts.formantShift > 0 && Number.isFinite(opts.formantShift))) {
+    throw new RangeError('formantShift must be a positive number');
+  }
+  validateMethodOptions(method, out);
+  return out;
+}
+
 /** Shift the pitch of `input` by `semitones`. Output length = input length. */
 export function pitchShift(
   input: Float32Array,
@@ -113,6 +183,7 @@ export function pitchShift(
   opts: PitchShiftOptions = {},
 ): Float32Array {
   const method = opts.method ?? 'psola';
+  opts = resolveOptions(method, opts);
   let ratio: number | Float32Array;
   if (typeof semitones === 'number') {
     ratio = semitonesToRatio(semitones);
@@ -123,7 +194,12 @@ export function pitchShift(
     ratio = r;
   }
   const usesF0 = method !== 'wsola' && method !== 'pv';
-  const f0Track = !usesF0 || opts.f0 === undefined ? undefined : typeof opts.f0 === 'string' ? trackF0(input, sampleRate, opts.f0) : opts.f0;
+  let f0Track: F0Track | undefined;
+  if (usesF0 && opts.f0 !== undefined) {
+    f0Track = typeof opts.f0 === 'string' ? trackF0(input, sampleRate, opts.f0, opts.f0Range) : opts.f0;
+  } else if (usesF0 && opts.f0Range && method !== 'world') {
+    f0Track = trackF0(input, sampleRate, 'yin', opts.f0Range);
+  }
   const psola: PsolaOptions | undefined = f0Track ? { ...opts.psola, f0Track } : opts.psola;
   switch (method) {
     case 'psola':

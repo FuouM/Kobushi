@@ -59,10 +59,11 @@
  * implementation is offline.
  */
 
-import { getFFT, hann, nextPowerOfTwo, princArg } from './fft.ts';
+import { getFFT, nextPowerOfTwo, princArg } from './fft.ts';
 import { resampleByStep, resampleAt, timeMap, invertTimeMap, type SincOptions } from './resample.ts';
 import { yin, smoothF0, type F0Track, type YinOptions } from './yin.ts';
 import { PghiIntegrator } from './pghi.ts';
+import { makeWindow, type WindowShape } from './windows.ts';
 
 export interface PhaseVocoderOptions {
   /** FFT size (power of two). Default nextPow2(0.046 · sampleRate) → 2048 at 44.1 kHz. */
@@ -79,8 +80,14 @@ export interface PhaseVocoderOptions {
    *  'true-envelope' — iterative cepstral smoothing (Röbel & Rodet 2005) of
    *     order ≈ 0.5·sampleRate/f0.
    */
-  envelope?: 'harmonic' | 'true-envelope';
-  /** Fixed cepstral order for 'true-envelope' (default adaptive from f0). */
+  envelope?: 'harmonic' | 'true-envelope' | 'cepstral';
+  /**
+   * Fixed cepstral order for 'true-envelope' and 'cepstral' (default
+   * adaptive from f0: ≈ 0.5·sampleRate/f0, between sampleRate/1000 and
+   * sampleRate/250). 'cepstral' is the same smoothing without the
+   * true-envelope iterations (the envelope follows the spectrum's mean, not
+   * its peaks).
+   */
   envelopeOrder?: number;
   /** True-envelope iterations. Default 8. */
   envelopeIterations?: number;
@@ -90,8 +97,41 @@ export interface PhaseVocoderOptions {
   f0Track?: F0Track;
   /** YIN options for the f0 track used by the envelope estimators. */
   yin?: YinOptions;
-  /** Disable phase locking (plain per-bin phase vocoder). Default false. */
+  /** Disable phase locking (plain per-bin phase vocoder). Default false. Same as `phaseLocking: 'none'`. */
   noPhaseLocking?: boolean;
+  /**
+   * Phase locking of the vocoder phases (Laroche & Dolson 1999).
+   * 'identity' (default): bins around a peak keep their analysis phase
+   *   offset from the peak.
+   * 'scaled': the offset is multiplied by `lockingScale` (default: the
+   *   frame's stretch factor Hs/Ha), the paper's scaled phase locking.
+   * 'none': every bin propagates its own phase (more phasiness).
+   */
+  phaseLocking?: 'identity' | 'scaled' | 'none';
+  /** β of scaled phase locking. Default: the frame's stretch factor Hs/Ha. */
+  lockingScale?: number;
+  /** A peak must exceed this many bins on each side. Default 2. */
+  peakNeighbours?: number;
+  /** Peaks below this fraction of the frame's largest magnitude are ignored. Default 1e-5. */
+  peakThreshold?: number;
+  /**
+   * Transient handling. 'none' (default). 'reset': at frames whose spectrum
+   * jumps (see `transientThreshold`) the synthesis phases are reset to the
+   * analysis phases, which keeps attacks sharp instead of smeared (phase
+   * reset, cf. Duxbury, Davies & Sandler 2001; Röbel 2003).
+   */
+  transients?: 'none' | 'reset';
+  /** Share of significant bins whose magnitude rose by ≥ 6 dB since the previous frame that marks a transient. Default 0.35. */
+  transientThreshold?: number;
+  /** FFT window. Default 'hann'. */
+  window?: WindowShape;
+  /**
+   * With `preserveFormants`, move the formants by this frequency ratio
+   * instead of keeping them (1.2 ≈ formants up 3 st). Default 1.
+   */
+  formantShift?: number;
+  /** With `preserveFormants`, scale magnitudes by √ratio so the loudness matches the input. Default true. */
+  loudnessCompensation?: boolean;
   /**
    * How synthesis phases are made.
    * 'vocoder' (default): propagate analysis phases (with identity locking
@@ -201,6 +241,23 @@ export function harmonicEnvelope(
   }
 }
 
+/**
+ * Transient test for phase reset: among bins above −60 dB of the frame's
+ * peak, the share whose magnitude rose by at least 6 dB (×2) since the
+ * previous analysis frame reaches `threshold`.
+ */
+function isTransient(mag: Float64Array, prev: Float64Array, maxMag: number, half: number, threshold: number): boolean {
+  const floor = maxMag * 1e-3;
+  let n = 0;
+  let rising = 0;
+  for (let b = 1; b < half; b++) {
+    if (mag[b] <= floor) continue;
+    n++;
+    if (mag[b] >= 2 * prev[b]) rising++;
+  }
+  return n > 0 && rising >= threshold * n;
+}
+
 function frameSizes(sampleRate: number, opts: PhaseVocoderOptions): { N: number; Hs: number } {
   const N = opts.fftSize ?? nextPowerOfTwo(Math.round(0.046 * sampleRate));
   return { N, Hs: Math.max(1, Math.round(N / (opts.overlap ?? 4))) };
@@ -240,9 +297,17 @@ function pvStretchMapped(
   const L = x.length;
   const pad = half;
   const fft = getFFT(N);
-  const win = hann(N, true);
-  const locking = !opts.noPhaseLocking;
+  const win = makeWindow(opts.window ?? 'hann', N, true);
+  const lockMode = opts.noPhaseLocking ? 'none' : (opts.phaseLocking ?? 'identity');
+  const locking = lockMode !== 'none';
+  const scaled = lockMode === 'scaled';
+  const peakNb = Math.max(1, Math.round(opts.peakNeighbours ?? 2));
+  const peakRel = opts.peakThreshold ?? 1e-5;
+  const transientReset = opts.transients === 'reset';
+  const transientThreshold = opts.transientThreshold ?? 0.35;
   const formant = opts.preserveFormants === true;
+  const formantShift = opts.formantShift ?? 1;
+  const loudnessOn = opts.loudnessCompensation ?? true;
   const envMethod = opts.envelope ?? 'harmonic';
   const envIters = opts.envelopeIterations ?? 8;
   const track = formant ? (opts.f0Track ?? smoothF0(yin(x, sampleRate, opts.yin))) : null;
@@ -263,7 +328,7 @@ function pvStretchMapped(
       const order =
         opts.envelopeOrder ??
         Math.max(orderUnvoiced, Math.min(Math.round(sampleRate / 250), Math.round((0.5 * sampleRate) / f0)));
-      cepstralEnvelope(lm, N, order, envIters, out, work);
+      cepstralEnvelope(lm, N, order, envMethod === 'cepstral' ? 0 : envIters, out, work);
     }
   };
 
@@ -282,6 +347,7 @@ function pvStretchMapped(
   const phS = new Float64Array(half + 1);
   const phSPrev = new Float64Array(half + 1);
   const isPeak = new Uint8Array(half + 1);
+  const prevMag = new Float64Array(transientReset ? half + 1 : 0);
   const peaks = new Int32Array(half + 1);
   const logMag = new Float64Array(half + 1);
   const env = new Float64Array(half + 1);
@@ -326,17 +392,18 @@ function pvStretchMapped(
     }
     f.maxMag = maxMag;
 
-    // Optional formant correction: multiply by E(r·f)/E(f).
+    // Optional formant correction: multiply by E(r·f/φ)/E(f) (φ = formantShift).
     const formantRatio = formant ? ratioAt(pos) : 1;
-    if (formantRatio !== 1) {
+    if (formantRatio !== 1 || (formant && formantShift !== 1)) {
       // Keeping the envelope fixed while the harmonic spacing changes by r
       // changes the number of harmonics under it by 1/r, i.e. the power by
       // 1/r; √r restores the input loudness (RMS).
-      const loudnessComp = Math.sqrt(formantRatio);
+      const loudnessComp = loudnessOn ? Math.sqrt(formantRatio) : 1;
+      const srcScale = formantShift === 1 ? formantRatio : formantRatio / formantShift;
       for (let b = 0; b <= half; b++) logMag[b] = Math.log(f.mag[b] + 1e-9);
       estimateEnvelope(logMag, pos, env, envWork);
       for (let b = 0; b <= half; b++) {
-        const src = b * formantRatio;
+        const src = b * srcScale;
         if (src >= half) {
           f.smag[b] = 0;
           continue;
@@ -397,8 +464,18 @@ function pvStretchMapped(
     const pos = cur.pos;
     const mag = cur.mag;
     const phA = cur.phA;
+    const reset = transientReset && k > 0 && isTransient(mag, prevMag, cur.maxMag, half, transientThreshold);
 
-    if (pghi) {
+    if (reset) {
+      // Phase reset: restart from the analysis phases (PGHI: from this frame).
+      if (pghi) {
+        phaseDerivatives(k);
+        for (let b = 0; b <= half; b++) phC[b] = phA[b] + Math.PI * b;
+        pghi.start(phC, dt, phS);
+      } else {
+        for (let b = 0; b <= half; b++) phS[b] = phA[b];
+      }
+    } else if (pghi) {
       phaseDerivatives(k);
       if (k === 0) {
         for (let b = 0; b <= half; b++) phC[b] = phA[b] + Math.PI * b;
@@ -413,10 +490,18 @@ function pvStretchMapped(
       let nPeaks = 0;
       if (locking) {
         isPeak.fill(0);
-        const floor = cur.maxMag * 1e-5;
-        for (let b = 2; b <= half - 2; b++) {
+        const floor = cur.maxMag * peakRel;
+        for (let b = peakNb; b <= half - peakNb; b++) {
           const m = mag[b];
-          if (m > floor && m > mag[b - 1] && m >= mag[b + 1] && m > mag[b - 2] && m >= mag[b + 2]) {
+          if (m <= floor) continue;
+          let peak = true;
+          for (let d = 1; d <= peakNb; d++) {
+            if (!(m > mag[b - d] && m >= mag[b + d])) {
+              peak = false;
+              break;
+            }
+          }
+          if (peak) {
             isPeak[b] = 1;
             peaks[nPeaks++] = b;
           }
@@ -449,9 +534,16 @@ function pvStretchMapped(
             for (let b = p + 1; b < q; b++) if (mag[b] < mag[minB]) minB = b;
             regionEnd = minB;
           }
-          const rot = phS[p] - phA[p];
-          for (let b = regionStart; b <= regionEnd; b++) {
-            if (b !== p) phS[b] = phA[b] + rot;
+          if (scaled) {
+            const beta = opts.lockingScale ?? Hs / Ha;
+            for (let b = regionStart; b <= regionEnd; b++) {
+              if (b !== p) phS[b] = phS[p] + beta * princArg(phA[b] - phA[p]);
+            }
+          } else {
+            const rot = phS[p] - phA[p];
+            for (let b = regionStart; b <= regionEnd; b++) {
+              if (b !== p) phS[b] = phA[b] + rot;
+            }
           }
           regionStart = regionEnd + 1;
         }
@@ -480,6 +572,7 @@ function pvStretchMapped(
 
     phAPrev.set(phA);
     phSPrev.set(phS);
+    if (transientReset) prevMag.set(mag);
     prevPos = pos;
     if (pghi) [prevF, cur, next] = [cur, next, prevF];
   }
@@ -504,7 +597,8 @@ export function pvShift(
   opts: PhaseVocoderOptions = {},
 ): Float32Array {
   if (typeof ratio === 'number') {
-    if (ratio === 1) return new Float32Array(x);
+    // Unity ratio is a copy, unless the formants are to move.
+    if (ratio === 1 && !(opts.preserveFormants && (opts.formantShift ?? 1) !== 1)) return new Float32Array(x);
     const stretched = pvStretch(x, sampleRate, ratio, opts, ratio);
     return resampleByStep(stretched, ratio, x.length, opts.resample);
   }

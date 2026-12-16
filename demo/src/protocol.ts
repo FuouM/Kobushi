@@ -10,6 +10,12 @@ export interface PitchFrames {
   hop: number;
 }
 
+/** The selected method's preset and the options changed in the options panel (that method's option group). */
+export interface MethodSettings {
+  preset: string;
+  values: Record<string, number | string | boolean>;
+}
+
 export type WorkerRequest =
   | { id: number; kind: 'analyze'; samples: Float32Array; sampleRate: number }
   | {
@@ -21,6 +27,7 @@ export type WorkerRequest =
       method: PitchShiftMethod;
       /** Tracker for the shifter and the retune curve; 'default' = each method's own (and YIN for the curve). */
       f0: F0Method | 'default';
+      settings: MethodSettings;
     };
 
 export type WorkerResponse =

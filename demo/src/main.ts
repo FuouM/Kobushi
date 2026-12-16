@@ -27,6 +27,7 @@ import type { PitchFrames, ShiftTarget, WorkerRequest, WorkerResponse } from './
 import { createPitchView } from './pitch-view.ts';
 import { METHOD_INFO, F0_INFO } from './algorithms.ts';
 import { choiceList } from './choice-list.ts';
+import { methodOptionsPanel } from './method-options.ts';
 import { SW_OPTIONS } from './sw-options.ts';
 import flatTakeUrl from '../../test/fixtures/teto-apple/flat-c4.wav?url';
 import sungTakeUrl from '../../test/fixtures/teto-apple/sung.wav?url';
@@ -148,8 +149,13 @@ const methodList = choiceList<PitchShiftMethod>({
   items: PITCH_SHIFT_METHODS,
   info: METHOD_INFO,
   value: 'psola',
-  onChange: () => autoRender(),
+  onChange: (m) => {
+    optionsPanel.setMethod(m);
+    autoRender();
+  },
 });
+const optionsPanel = methodOptionsPanel(() => autoRender());
+optionsPanel.setMethod('psola');
 const f0List = choiceList<F0Method | 'default'>({
   ariaLabel: 'Pitch tracker',
   items: ['default', ...F0_METHODS],
@@ -325,13 +331,20 @@ const algoBox = v.groupBox({ title: 'Algorithms', icon: 'cpu' });
 const picker = (label: string, el: HTMLElement) =>
   h('section', { className: 'kb-algo' }, h('div', { className: 'ds-label' }, label), el);
 algoBox.body.append(h('div', { className: 'kb-algos' }, picker('Pitch shifter', methodList.el), picker('Pitch tracker', f0List.el)));
+const optionsBox = v.groupBox({ title: 'Shifter options', icon: 'sliders2' });
+optionsBox.body.append(optionsPanel.el);
 
 const main = h(
   'main',
   { className: 'kb-main' },
   header,
   viewBox.root,
-  h('div', { className: 'kb-lower' }, h('div', { className: 'kb-controls' }, sourceBox.root, shiftBox.root), algoBox.root),
+  h(
+    'div',
+    { className: 'kb-lower' },
+    h('div', { className: 'kb-controls' }, sourceBox.root, shiftBox.root, optionsBox.root),
+    algoBox.root,
+  ),
   footer,
 );
 document.getElementById('app')!.append(main);
@@ -503,7 +516,9 @@ async function render(): Promise<void> {
   busy.hidden = false;
   try {
     const f0 = f0List.value;
-    const r = await run<'shift'>({ kind: 'shift', samples, sampleRate: src.sampleRate, target, method, f0 });
+    const settings = optionsPanel.settings();
+    const variant = optionsPanel.describe();
+    const r = await run<'shift'>({ kind: 'shift', samples, sampleRate: src.sampleRate, target, method, f0, settings });
     if (source !== src) return;
     const wav = encodeWav(r.output, src.sampleRate, 'pcm16');
     const wasPlaying = !procAudio.paused;
@@ -514,11 +529,12 @@ async function render(): Promise<void> {
       void procAudio.play();
     }
     const base = src.name.replace(/[^\w.-]+/g, '_');
-    download.download = `${base}_${method}_${target.kind === 'melody' ? 'melody' : `${st >= 0 ? '+' : ''}${st}st`}.wav`;
+    const tag = settings.preset === 'default' ? '' : `-${settings.preset}`;
+    download.download = `${base}_${method}${tag}_${target.kind === 'melody' ? 'melody' : `${st >= 0 ? '+' : ''}${st}st`}.wav`;
     download.hidden = false;
     view.update({ output: { samples: r.output, sampleRate: src.sampleRate }, outputPitch: r.pitch, outputStale: rerender });
     timing.textContent =
-      `${method}, ${targetText}: ${r.ms.toFixed(0)} ms for ${secs.toFixed(2)} s ` +
+      `${method}${variant ? ` (${variant})` : ''}, ${targetText}: ${r.ms.toFixed(0)} ms for ${secs.toFixed(2)} s ` +
       `(${(r.ms / secs).toFixed(0)} ms per second of audio). Output median f0 ${Number.isFinite(r.f0) ? `${r.f0.toFixed(1)} Hz` : 'n/a'}` +
       (r.peak > 0.999 ? `; peak ${r.peak.toFixed(2)} normalised.` : '.');
     setStatus('');

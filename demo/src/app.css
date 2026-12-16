@@ -176,6 +176,21 @@
   .kb-limit {
     width: 6em;
   }
+  /* Shifter options panel. */
+  .kb-opt-number {
+    width: 8em;
+  }
+  .kb-opt-select {
+    min-width: 9em;
+  }
+  .kb-opt-changed {
+    color: var(--sys-accent);
+    font-weight: 600;
+  }
+  .kb-opt-preset,
+  .kb-opt-note {
+    margin: var(--sw-space-2, 4px) 0;
+  }
   .kb-busy {
     flex: 1;
   }
