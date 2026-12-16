@@ -18,9 +18,10 @@
  *      squares; with ≥ 4 periods the harmonic projections are nearly
  *      orthogonal, so they are taken one by one);
  *   2. maximum voiced frequency Fm: harmonics are scanned upward; harmonic k
- *      is voiced when the energy within ±2 window bins of k·f0 is at least
- *      `voicingRatio` of the energy in its band [(k−½)f0, (k+½)f0]; Fm ends
- *      after two unvoiced harmonics in a row;
+ *      is voiced when the energy within ±1 window bin of k·f0 is at least
+ *      `voicingRatio` (0.6) of the energy in its band [(k−½)f0, (k+½)f0]; Fm
+ *      ends after two unvoiced harmonics in a row (on the real take Fm is
+ *      1.5–7 kHz, median 4.7 kHz);
  *   3. harmonic part h(n): additive synthesis of the measured harmonics below
  *      Fm, phases from McAulay–Quatieri cubic interpolation of the measured
  *      fundamental phase (harmonic k uses k·Φ₁(n) plus its measured phase
@@ -31,10 +32,15 @@
  * frame's harmonic envelope (log-amplitude, linear in frequency) at its new
  * frequency (formants stay put), scaled by √ratio to keep the loudness (as
  * 'pv-formant'), and its phase offset taken from the nearest analysed
- * harmonic. Harmonics stay below Fm. The noise part is added back unchanged.
+ * harmonic. Harmonics stay below Fm. In voiced stretches the noise part is
+ * re-timed pitch-synchronously with the new periods (retime.ts; the role of
+ * Stylianou's pitch-synchronous noise envelope), elsewhere added back
+ * unchanged. Kept in place, its pulse bursts above Fm sat between the new
+ * pulses and crackled.
  */
 
 import { getFFT, hann, nextPowerOfTwo } from './fft.ts';
+import { retimeResidual } from './retime.ts';
 import type { F0Track } from './yin.ts';
 
 export interface HnmOptions {
@@ -42,7 +48,7 @@ export interface HnmOptions {
   hopSeconds?: number;
   /** Analysis window length in pitch periods. Default 4. */
   periods?: number;
-  /** Harmonic-band energy share needed to call a harmonic voiced. Default 0.5. */
+  /** Share of a harmonic band's energy within ±1 window bin of the harmonic needed to call it voiced. Default 0.6. */
   voicingRatio?: number;
   /** Upper limit for the maximum voiced frequency, Hz. Default 0.45·sampleRate. */
   maxVoicedFrequency?: number;
@@ -67,6 +73,13 @@ export interface HnmOptions {
   phase?: 'measured' | 'zero';
   /** Scale the harmonic amplitudes by √ratio so the loudness matches the input. Default true. */
   loudnessCompensation?: boolean;
+  /**
+   * Noise part in voiced stretches. 'pitch-sync' (default): re-timed with the
+   * new periods (retime.ts), so the pulse bursts above the maximum voiced
+   * frequency follow the new pulses. 'keep': added back unchanged, as in
+   * Stylianou's model without its pitch-synchronous noise envelope.
+   */
+  residual?: 'pitch-sync' | 'keep';
 }
 
 interface AnalysisConfig {
@@ -104,7 +117,10 @@ function analyse(x: Float32Array, sr: number, centre: number, f0: number, opts: 
   getFFT(N).forward(re, im);
   const binHz = sr / N;
   const p = (b: number) => (b >= 0 && b <= N / 2 ? re[b] * re[b] + im[b] * im[b] : 0);
-  const lobe = 2 * (N / len); // ±2 window bins, in FFT bins
+  // ±1 window bin, in FFT bins. The band [(k−½)f0, (k+½)f0] is ±2 window bins
+  // wide (the window spans `periods` = 4 periods), so a harmonic puts nearly
+  // all of its energy in the ±1 core and noise about half.
+  const lobe = N / len;
   const fmCap = Math.min(opts.maxVoicedFrequency, 0.45 * sr);
   const kMax = Math.floor(fmCap / f0 - 0.5);
   let lastVoiced = 0;
@@ -258,7 +274,7 @@ export function hnmShift(x: Float32Array, sampleRate: number, ratio: number | Fl
   const cfg = {
     hopSeconds: opts.hopSeconds ?? 0.005,
     periods: opts.periods ?? 4,
-    voicingRatio: opts.voicingRatio ?? 0.5,
+    voicingRatio: opts.voicingRatio ?? 0.6,
     maxVoicedFrequency: opts.maxVoicedFrequency ?? 0.45 * sampleRate,
     voicingMisses: Math.max(1, Math.round(opts.voicingMisses ?? 2)),
   };
@@ -308,7 +324,7 @@ export function hnmShift(x: Float32Array, sampleRate: number, ratio: number | Fl
     },
     (i) => ({ amp: frames[i].amp, offset: offsets[i] }),
   );
-  const noise = new Float64Array(L);
+  let noise: Float64Array = new Float64Array(L);
   for (let n = 0; n < L; n++) noise[n] = x[n] - h[n];
 
   // Shifted harmonic part: Φ₁ integrated from f0·ratio (linear within a segment).
@@ -344,6 +360,40 @@ export function hnmShift(x: Float32Array, sampleRate: number, ratio: number | Fl
     },
     shiftedParams,
   );
+  if ((opts.residual ?? 'pitch-sync') === 'pitch-sync') {
+    // Fundamental phases per sample, unwrapped, where both frames of a
+    // segment are voiced: the original one from the cubic segments, the
+    // shifted one as synthesised.
+    const phiA = new Float64Array(L);
+    const phiS = new Float64Array(L);
+    const active = new Uint8Array(L);
+    let anchor = 0;
+    for (let i = 0; i + 1 < nFrames; i++) {
+      const start = i * hop;
+      const end = Math.min(L, start + hop);
+      if (frames[i].amp.length === 0 || frames[i + 1].amp.length === 0) continue;
+      if (i === 0 || frames[i - 1].amp.length === 0) anchor = cubic[i].th;
+      const c = cubic[i];
+      const w0 = (TWO_PI * fShift[i]) / sampleRate;
+      const w1 = (TWO_PI * fShift[i + 1]) / sampleRate;
+      for (let n = start; n < end; n++) {
+        const t = n - start;
+        phiA[n] = anchor + c.w * t + c.a * t * t + c.b * t * t * t;
+        phiS[n] = startPhase[i] + w0 * t + ((w1 - w0) * t * t) / (2 * hop);
+        active[n] = 1;
+      }
+      anchor += c.w * hop + c.a * hop * hop + c.b * hop * hop * hop;
+    }
+    const moved = retimeResidual(noise, phiA, phiS, active, L);
+    // Voicing weight, linear between frame flags (as the harmonic amplitudes).
+    for (let n = 0; n < L; n++) {
+      const i = Math.floor(n / hop);
+      const u = n / hop - i;
+      const v = (1 - u) * (frames[i].amp.length > 0 ? 1 : 0) + u * ((frames[i + 1]?.amp.length ?? 0) > 0 ? 1 : 0);
+      moved[n] = v * moved[n] + (1 - v) * noise[n];
+    }
+    noise = moved;
+  }
   const y = new Float32Array(L);
   if (harmonicGain === 1 && noiseGain === 1) for (let n = 0; n < L; n++) y[n] = hs[n] + noise[n];
   else for (let n = 0; n < L; n++) y[n] = harmonicGain * hs[n] + noiseGain * noise[n];

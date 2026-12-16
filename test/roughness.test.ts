@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { pitchShift, synthVoice, yin, smoothF0, f0PerSample, findPitchMarks } from '../src/index.ts';
 import { mulberry32 } from '../src/synth.ts';
-import { loadRetuneFixture } from '../bench/retune.ts';
+import { loadRetuneFixture, retuneNative, targetF0 } from '../bench/retune.ts';
 import { SR, harmonicsToNoise, saveAudio } from './support.ts';
 
 const fx = loadRetuneFixture(fileURLToPath(new URL('./fixtures/teto-apple/', import.meta.url)));
@@ -49,15 +49,29 @@ describe('harmonics-to-noise ratio after shifting', () => {
     { name: 'synthetic 260 Hz + noise', x: noisyVoice(260, 0.02) },
   ];
   for (const { name, x } of cases) {
-    const hIn = harmonicsToNoise(x);
+    const hIn = harmonicsToNoise(x, SR);
     for (const method of ['psola', 'lpc'] as const) {
       test(`${method}, ${name}, +5 st`, (t) => {
         const y = pitchShift(x, SR, 5, { method });
         saveAudio(`roughness_${method}_${name.replace(/\W+/g, '_')}`, y);
-        const hOut = harmonicsToNoise(y);
+        const hOut = harmonicsToNoise(y, SR);
         t.diagnostic(`HNR in ${hIn.toFixed(1)} dB, out ${hOut.toFixed(1)} dB`);
         assert.ok(hOut > hIn - 3.5, `HNR dropped from ${hIn.toFixed(1)} to ${hOut.toFixed(1)} dB`);
       });
     }
+  }
+  // Retuning the take onto its melody (a per-sample curve with note steps).
+  // With marks that sat at a slightly different point of each period the
+  // output's period jitter doubled and HNR fell 1–2.5 dB below the input's;
+  // aligned marks keep it at or above the input's.
+  const hIn = harmonicsToNoise(fx.flat, fx.sampleRate);
+  for (const method of ['psola', 'lpc'] as const) {
+    test(`${method}, real take retuned onto its melody`, (t) => {
+      const y = retuneNative(fx, targetF0(fx, 'midi'), { method });
+      saveAudio(`roughness_${method}_retune`, y);
+      const hOut = harmonicsToNoise(y, fx.sampleRate);
+      t.diagnostic(`HNR in ${hIn.toFixed(1)} dB, out ${hOut.toFixed(1)} dB`);
+      assert.ok(hOut > hIn - 0.5, `HNR dropped from ${hIn.toFixed(1)} to ${hOut.toFixed(1)} dB`);
+    });
   }
 });

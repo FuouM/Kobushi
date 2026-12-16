@@ -206,7 +206,11 @@ function gaussianLagWindow(order: number, bandwidthHz: number, sampleRate: numbe
 /**
  * Move voiced marks onto the residual's excitation pulses without their
  * period-to-period jitter: per mark, the lag (within ±T/2) of the strongest
- * |residual| sample; each mark then moves by the median lag of its 9 neighbours.
+ * |residual| sample; each mark then moves by the median lag of its ±40
+ * neighbours (≈ 0.15–0.3 s). The signal marks are already aligned period to
+ * period (psola.ts), so a lag that changes slowly keeps them consistent; a
+ * short median (±4) switches lag every few periods (melody retune of the real
+ * take: Praat jitter 1.4 % against 1.2 %).
  */
 function alignMarksToResidual(marks: PitchMarks, e: Float32Array): void {
   const P = marks.positions;
@@ -243,7 +247,7 @@ function alignMarksToResidual(marks: PitchMarks, e: Float32Array): void {
   for (let i = 0; i < M; i++) {
     if (!marks.voiced[i]) continue;
     win.length = 0;
-    for (let j = Math.max(0, i - 4); j <= Math.min(M - 1, i + 4); j++) if (marks.voiced[j]) win.push(lag[j]);
+    for (let j = Math.max(0, i - 40); j <= Math.min(M - 1, i + 40); j++) if (marks.voiced[j]) win.push(lag[j]);
     win.sort((a, b) => a - b);
     out[i] = P[i] + win[win.length >> 1];
   }

@@ -135,7 +135,7 @@ const PSOLA_OPTIONS: OptionSpec[] = [
     label: 'Regularise marks',
     kind: 'boolean',
     default: true,
-    description: 'Removes period-to-period jitter of the peak picks. Off gives raw peak picks (textbook PSOLA, rougher on real voice).',
+    description: 'Removes period-to-period jitter of the peak picks and aligns each mark with the previous period. Off gives raw peak picks (textbook PSOLA, rougher on real voice).',
   },
   {
     key: 'markSearch',
@@ -146,7 +146,7 @@ const PSOLA_OPTIONS: OptionSpec[] = [
     step: 0.01,
     default: 0.3,
     unit: 'periods',
-    description: 'Peak search window around each predicted epoch, ± this fraction of a period.',
+    description: 'Peak search and mark alignment window around each predicted epoch, ± this fraction of a period.',
   },
   {
     key: 'markPolarity',
@@ -550,7 +550,7 @@ const HNM_OPTIONS: OptionSpec[] = [
     min: 0.1,
     max: 0.95,
     step: 0.05,
-    default: 0.5,
+    default: 0.6,
     description: "Share of a harmonic band's energy near the harmonic needed to call it voiced (sets the maximum voiced frequency).",
   },
   {
@@ -601,6 +601,14 @@ const HNM_OPTIONS: OptionSpec[] = [
     choices: ['measured', 'zero'],
     default: 'measured',
     description: "'measured' keeps the pulse shape; 'zero' puts all harmonics in phase (sharper, buzzier).",
+  },
+  {
+    key: 'residual',
+    label: 'Noise timing',
+    kind: 'choice',
+    choices: ['pitch-sync', 'keep'],
+    default: 'pitch-sync',
+    description: "'pitch-sync': the noise part follows the new periods in voiced stretches; 'keep': added back unchanged (its pulse bursts stay at the old pitch and crackle).",
   },
   {
     key: 'loudnessCompensation',
@@ -664,7 +672,7 @@ const WHISP_OPTIONS: OptionSpec[] = [
     kind: 'choice',
     choices: ['keep', 'pitch-sync'],
     default: 'keep',
-    description: "'keep': breath and noise added back unchanged, as hnm; 'pitch-sync': re-timed with the new periods.",
+    description: "'keep': breath and noise added back unchanged; 'pitch-sync': re-timed with the new periods, as hnm.",
   },
   {
     key: 'maxHarmonicHz',

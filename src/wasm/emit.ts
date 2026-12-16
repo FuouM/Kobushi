@@ -5,7 +5,8 @@
  *
  * Only what the kernels need is covered: one imported memory, i32/f64/v128
  * locals, structured control flow, a handful of scalar ops and the SIMD128
- * f64x2 ops. Encoding follows the WebAssembly core spec 2.0 binary format.
+ * f64x2 ops (plus the f32x4 ones bench/utmos's GEMM uses). Encoding follows
+ * the WebAssembly core spec 2.0 binary format.
  */
 
 export const I32 = 0x7f;
@@ -100,6 +101,8 @@ export class Body {
   f64Store(offset = 0) { return this.op(0x39).mem(3, offset); }
   v128Load(offset = 0) { return this.simd(0x00).mem(3, offset); }
   v128Store(offset = 0) { return this.simd(0x0b).mem(3, offset); }
+  /** Load one f32 and broadcast it to all four lanes. */
+  v128Load32Splat(offset = 0) { return this.simd(0x09).mem(2, offset); }
 
   // SIMD
   v128Const(a: number, b: number) { this.simd(0x0c); this.code.push(...f64Bytes(a), ...f64Bytes(b)); return this; }
@@ -111,6 +114,8 @@ export class Body {
   vAdd() { return this.simd(0xf0); }
   vSub() { return this.simd(0xf1); }
   vMul() { return this.simd(0xf2); }
+  f32x4Add() { return this.simd(0xe4); }
+  f32x4Mul() { return this.simd(0xe6); }
 
   // control flow; `depth` counts enclosing blocks from the innermost (0)
   block(f: () => void) { this.op(0x02, 0x40); f(); return this.op(0x0b); }

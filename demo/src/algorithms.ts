@@ -26,7 +26,7 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     pros: 'Most accurate pitch on the MIDI target; cheap; natural timbre on clean voice.',
     cons: 'Depends on the pitch marks; noisy or breathy voices turn rough; voicing errors at note edges.',
     stats: [
-      ['Retune error', '3.8 cents, 4.1 % gross'],
+      ['Retune error', '2.6 cents, 4.2 % gross'],
       ['Speed', '≈ 150 ms per s'],
     ],
     source: 'Moulines & Charpentier 1990',
@@ -74,7 +74,7 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     pros: 'Formant envelope kept exactly; clean on vowels.',
     cons: 'Highest voicing error; buzzy on consonants.',
     stats: [
-      ['Retune error', '3.8 cents, 3.7 % gross'],
+      ['Retune error', '3.4 cents, 3.8 % gross'],
       ['Speed', '≈ 175 ms per s'],
     ],
     source: 'Makhoul 1975; Moulines & Laroche 1995',
@@ -106,11 +106,11 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
   hnm: {
     label: 'Harmonic + noise model',
     tag: 'keeps formants',
-    summary: 'Measures each harmonic below a maximum voiced frequency, resynthesises them at the new pitch, adds the noise residual back.',
-    pros: 'Fewest gross pitch errors on the MIDI target; breath and consonants untouched.',
+    summary: 'Measures each harmonic below a maximum voiced frequency, resynthesises them at the new pitch, adds the noise residual back in step with the new periods.',
+    pros: 'Few gross pitch errors on the MIDI target; consonants untouched.',
     cons: 'Relies on the f0 track; slower.',
     stats: [
-      ['Retune error', '3.8 cents, 3.0 % gross'],
+      ['Retune error', '4.1 cents, 4.2 % gross'],
       ['Speed', '≈ 270 ms per s'],
     ],
     source: 'Stylianou 2001; McAulay & Quatieri 1986',
