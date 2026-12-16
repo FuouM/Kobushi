@@ -26,10 +26,11 @@
  *   node --experimental-strip-types --no-warnings bench/ground-truth.ts [--methods a,b] [--variants] [--by-voice]
  */
 
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { pitchShift, synthVoice, PITCH_SHIFT_METHODS, type PitchShiftOptions } from '../src/index.ts';
 import { mulberry32 } from '../src/synth.ts';
-import { f0Track, f0Scores, logSpectralDistance, envelopeDistance } from './metrics.ts';
-import { harmonicsToNoise } from '../test/support.ts';
+import { f0Track, f0Scores, logSpectralDistance, envelopeDistance, harmonicsToNoise } from './metrics.ts';
 
 const SR = 44100;
 const SHIFTS = [-12, -7, -3, 3, 7, 12];
@@ -139,4 +140,4 @@ function main(): void {
   }
 }
 
-if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop()!)) main();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

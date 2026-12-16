@@ -1,18 +1,24 @@
 /**
- * bench/dataset.ts — clip sources for the benchmark.
+ * bench/dataset.ts — clip sources that need no download.
  *
- * - syntheticClips(): voice-like vowels with known f0 (no download needed).
- * - wavFolderClips(dir): every .wav under a folder, e.g. an extracted subset of
- *   VCTK, LibriTTS-R test-clean, PTDB-TUG (MIC files) or VocalSet. Node only.
- *   For PTDB-TUG you can pass the laryngograph-derived reference pitch through
- *   `referenceF0` yourself; the harness then scores against it.
+ * - syntheticClips(): voice-like vowels with known f0 (exact reference).
+ * - tetoClips(): the real-voice fixture (test/fixtures/teto-apple), its flat
+ *   and sung takes cut like the downloaded corpora (bench/corpora/prepare.ts).
+ * - wavFolderClips(dir): every .wav under a folder (any corpus you unpacked
+ *   yourself), cropped to `maxSeconds`. Node only.
+ *
+ * The public corpora (PTDB-TUG, VCTK, VocalSet, vocadito) live in
+ * bench/corpora/.
  */
 
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Clip } from './types.ts';
 import { synthVoice } from '../src/synth.ts';
 import { decodeWav, toMono } from '../src/wav.ts';
+import { loadRetuneFixture } from './retune.ts';
+import { cutClip } from './corpora/prepare.ts';
 
 export function syntheticClips(sampleRate = 44100): Clip[] {
   const specs = [
@@ -25,6 +31,14 @@ export function syntheticClips(sampleRate = 44100): Clip[] {
     const v = synthVoice({ sampleRate, f0: s.f0, vibratoDepth: s.vib, duration: 2 });
     return { id: s.id, signal: v.signal, sampleRate, referenceF0: v.f0 };
   });
+}
+
+export function tetoClips(): Clip[] {
+  const fx = loadRetuneFixture(fileURLToPath(new URL('../test/fixtures/teto-apple/', import.meta.url)));
+  return [
+    { id: 'teto-flat-c4', signal: cutClip({ signal: fx.flat, sampleRate: fx.sampleRate }).signal, sampleRate: fx.sampleRate },
+    { id: 'teto-sung', signal: cutClip({ signal: fx.sung, sampleRate: fx.sampleRate }).signal, sampleRate: fx.sampleRate },
+  ];
 }
 
 /** Load up to `limit` WAV files (sorted by path), cropped to `maxSeconds`. */

@@ -12,8 +12,9 @@
  *               so read RPA/RCA, not median cents).
  *   vocadito  — optional: Vocadito (Bittner et al. 2021, CC BY 4.0, 40 solo
  *               vocal tracks with f0 annotations). Download it from
- *               https://zenodo.org/records/5578807, unzip, pass --vocadito <dir>.
- *               Never commit it.
+ *               https://zenodo.org/records/5578807, unzip, pass --vocadito <dir>
+ *               (`npm run bench:fetch -- vocadito` puts a 24-track subset in
+ *               .scratch/datasets/vocadito/raw). Never commit it.
  * Every tracker runs at its defaults with the same search range (--fmin/--fmax,
  * default 60–800 Hz, which covers all sets).
  *
@@ -28,12 +29,13 @@
  *     [--trackers yin,swiftf0,...] [--vocadito <dir>] [--limit N] [--fmin 60] [--fmax 800]
  */
 
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decodeWav, toMono, synthVoice, type F0Track } from '../src/index.ts';
+import { synthVoice, type F0Track } from '../src/index.ts';
 import { trackF0, F0_METHODS, type F0Method, type F0Options } from '../src/f0.ts';
 import { loadRetuneFixture, targetF0 } from './retune.ts';
+import { readVocadito } from './corpora/vocadito.ts';
 
 /** Reference f0 at given times (Hz, 0 = unvoiced); `voicingKnown` = 0 frames are truly unvoiced. */
 export interface F0Clip {
@@ -148,21 +150,7 @@ export function vocaditoClips(dir: string, limit = Infinity): F0Clip[] {
     .map(Number)
     .sort((a, b) => a - b)
     .slice(0, limit);
-  return ids.map((id) => {
-    const wav = decodeWav(readFileSync(join(dir, 'Audio', `vocadito_${id}.wav`)));
-    const rows = readFileSync(join(dir, 'Annotations', 'F0', `vocadito_${id}_f0.csv`), 'utf8')
-      .trim()
-      .split(/\r?\n/)
-      .map((l) => l.split(',').map(Number));
-    return {
-      id: `vocadito-${id}`,
-      signal: toMono(wav.channels),
-      sampleRate: wav.sampleRate,
-      times: Float64Array.from(rows, (r) => r[0]),
-      f0: Float64Array.from(rows, (r) => r[1]),
-      voicingKnown: true,
-    };
-  });
+  return ids.map((id) => ({ id: `vocadito-${id}`, ...readVocadito(dir, id), voicingKnown: true }));
 }
 
 export function runTracker(clips: F0Clip[], method: F0Method, opts: F0Options): F0Counts {

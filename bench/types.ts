@@ -28,6 +28,8 @@ export interface Clip {
 }
 
 export interface Measurement {
+  /** Corpus the clip came from ('' when measured outside a suite run). */
+  corpus: string;
   clip: string;
   method: string;
   semitones: number;
@@ -42,12 +44,16 @@ export interface Measurement {
   vuvErrorPct: number;
   /** Cepstral-envelope log-spectral distance input vs output, dB (low = formants kept). */
   envelopeLsdDb: number;
-  /** Shift by +s then −s and compare with the input: log-spectral distance, dB. */
+  /** Harmonics-to-noise ratio of the output minus that of the input, dB (negative = rougher). */
+  hnrDeltaDb: number;
+  /** Shift by +s then −s and compare with the input: log-spectral distance, dB (NaN when round trips are off). */
   roundTripLsdDb: number;
-  /** Same round trip: scale-invariant SDR, dB (phase-sensitive; low for PV-type methods). */
+  /** Same round trip: scale-invariant SDR, dB (phase-sensitive; low for PV-type methods; NaN when off). */
   roundTripSiSdrDb: number;
   /** Processing time per second of audio, ms (single forward shift). */
   msPerSecond: number;
   /** Peak absolute sample of the output. */
   peak: number;
+  /** Further per-output scores keyed by metric id (a `MetricSpec` in bench/run.ts says how to read each). */
+  extra: Record<string, number>;
 }

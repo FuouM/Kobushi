@@ -52,9 +52,9 @@ building blocks.
 
 Every method has a tunable option group (`psola`, `wsola`, `pv` for pv /
 pv-formant / pghi, `lpc`, `signalsmith`, `hnm`, `world`, `whisp`) and named presets.
-With no options, or `preset: 'default'`, the output is exactly what it was
-before these options existed. Every option keeps the output length equal to
-the input length.
+With no options, or `preset: 'default'`, every method runs at its defaults,
+the settings the benchmarks below use. Every option keeps the output length
+equal to the input length.
 
 ```ts
 // A named variant, with your own options merged on top of it.
@@ -78,7 +78,7 @@ controls from the same tables. Out-of-range values throw a `RangeError`.
 | pv, pv-formant, pghi | FFT size, overlap, window shape, transients (phase reset) and their threshold; pv and pv-formant: phase locking (identity / scaled / none), peak neighbours and threshold; pv-formant and pghi: envelope (harmonic / true envelope / cepstral), its order, iterations and gain limit, loudness compensation, formant shift; pghi: tolerance | pv: hi-res, short, transients, scaled, unlocked; pv-formant: true-envelope, cepstral, hi-res, transients, scaled; pghi: hi-res, true-envelope, transients |
 | lpc | order, frame, hop, window shape, pre-emphasis, residual shifter (psola / pv / pghi / wsola), marks, bandwidth expansion, lag window, noise floor, coefficient sub-block, formant shift | lp-psola, pv-residual, pghi-residual, wsola-residual, soft |
 | signalsmith | block, interval, tonality limit, formant compensation, loudness compensation, formant base frequency, formant shift | cheaper, no-formants, all-tonal |
-| hnm | hop, window (periods), voicing ratio, voicing misses, max voiced frequency, harmonic and noise gains, phase (measured / zero), loudness compensation, formant shift | harmonic-only, breathy, zero-phase, long-window |
+| hnm | hop, window (periods), voicing ratio, voicing misses, max voiced frequency, harmonic and noise gains, phase (measured / zero), noise timing (pitch-sync / keep), loudness compensation, formant shift | harmonic-only, breathy, zero-phase, long-window |
 | whisp | hop, window (4 or 8 periods), harmonic phases (source / source-filter / nearest), chirp warping, f0 refinement, residual (keep / pitch-sync), max harmonic frequency, loudness compensation, formant shift | pitch-sync-residual, short-window, hnm-phase |
 | world | frame period, CheapTrick q1, D4C threshold, aperiodicity scale, formant shift (plus `fftSize` and the Harvest range in code) | breathy, clean, smooth-envelope |
 
@@ -107,7 +107,9 @@ npm run typecheck
 npm test                  # node:test, every method × shift on synthetic voices
 npm run build             # tsc → dist/ (.js, .d.ts, source maps)
 npm run check             # all three
-npm run bench -- --data synthetic
+npm run bench:fetch -- all  # download + prepare the public corpora (≈ 180 MB in .scratch/datasets)
+npm run bench:suite       # every method × corpus × shift → .scratch/bench/report.md (see Benchmark)
+npm run bench             # the same harness on synthetic + fixture clips only, no download
 npm run bench:retune      # real-voice retune benchmark (all methods, fixture below)
 npm run bench:speed       # ms per second of audio for every method (-- --js for the JavaScript path)
 npm run bench:truth       # synthetic ground-truth benchmark (-- --variants adds WHiSP's options)
@@ -121,7 +123,8 @@ npm run demo              # Vite dev server for demo/ (run `npm install` in demo
 ```text
 src/       the library (src/cli.ts is the CLI; src/wasm/ holds the WebAssembly SIMD kernels)
 test/      node:test suites + shared signals and measurements; fixtures/ holds the real-voice sample
-bench/     benchmark harnesses (synthetic / WAV folders, real-voice retune) and scoring
+bench/     benchmark harnesses (corpus suite, real-voice retune, ground truth, f0) and scoring;
+           corpora/ fetches and prepares the public corpora, baselines/ holds saved suite medians
 scripts/   bake-midi.ts: MIDI melody → note list JSON, aligned to a sung take;
            embed-model.ts: ONNX model → base64 module (src/swiftf0-model.ts)
 demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
@@ -142,7 +145,7 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 | `lpc.ts` | LPC source–filter shift: pre-emphasis, autocorrelation + Levinson–Durbin, PARCOR-domain coefficient interpolation, inverse filter → residual, PSOLA (or PV) on the residual, re-filter, de-emphasis. Exact reconstruction at ratio 1 | Atal & Hanauer 1971; Makhoul 1975; Moulines & Laroche 1995 |
 | `pghi.ts` | Phase Gradient Heap Integration for one frame (Algorithm 1 of the paper); used by `phaseVocoder.ts` with `phase: 'pghi'` (method `pghi`) | Průša & Holighaus 2017; Průša, Balazs & Søndergaard 2017 |
 | `signalsmith.ts` | Port of Signalsmith Stretch 1.3.2 (MIT): Kaiser STFT with half-bin spectrum, peak-mapped frequency map, phase prediction from the previous block and from neighbouring bins, formant compensation | Signalsmith Audio |
-| `hnm.ts` | Harmonic + noise model: per-frame harmonic amplitudes/phases below a maximum voiced frequency, noise = residual; resynthesis at the new f0 from the harmonic envelope, cubic phase interpolation | Stylianou 2001; McAulay & Quatieri 1986 |
+| `hnm.ts` | Harmonic + noise model: per-frame harmonic amplitudes/phases below a maximum voiced frequency, noise = residual; resynthesis at the new f0 from the harmonic envelope, cubic phase interpolation; the noise re-timed with the new periods (`retime.ts`) | Stylianou 2001; McAulay & Quatieri 1986 |
 | `whisp.ts` | WHiSP: harmonics measured on a chirp-warped, pitch-synchronous grid with soft per-harmonic voicing; resynthesis at the new f0 with each harmonic keeping its own relative phase; the residual re-timed pitch-synchronously with the new periods. Exact reconstruction at ratio 1 | New here; see [WHiSP](#whisp-a-new-method) |
 | `world/` | Port of WORLD (BSD-3): Harvest f0, CheapTrick envelope, D4C aperiodicity, synthesis; `shift.ts` multiplies f0 by the ratio and resynthesises | Morise 2015, 2016, 2017; Morise et al. 2016 |
 | `f0.ts` | `trackF0(x, sr, method)`: one entry point for all trackers | — |
@@ -162,8 +165,14 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
   by the median of its 9 neighbours' peak-to-grid offsets. Without this the pick
   flips between two similar peaks of a period, grains are overlap-added up to a
   third of a period off and the output sounds rough or crackly (4–6 dB lower
-  harmonics-to-noise ratio on the real take). Grain repetition/skipping follows
-  the nearest analysis mark.
+  harmonics-to-noise ratio on the real take). Each regularised mark is then
+  aligned on the waveform: it moves (within the ±0.3-period search window) to
+  where the period around it best matches the period around the previous mark
+  (normalised cross-correlation), so every mark sits at the same point of its
+  period. Peak picks, even regularised, wander by the input's own jitter; on the
+  melody retune of the real take that doubled the output's period jitter (Praat
+  jitter 1.7 % against the input's 0.85 %; aligned: 0.9 %) and was heard as
+  crackling. Grain repetition/skipping follows the nearest analysis mark.
 * **wsola / pv**: "time-stretch by r, then resample by 1/r". Both move the formants
   by r (the chipmunk / giant effect). This is the standard textbook construction.
   A pitch curve r(n) uses the time map τ(n) = Σ r(m): synthesis frames analyse
@@ -183,11 +192,11 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 * **lpc**: residual-excited LPC (LP-PSOLA style). Default residual shifter is PSOLA
   with f0 from the original signal. Its pitch marks are found on the original
   signal and moved onto the residual's excitation pulses: the offset is the peak
-  of the residual's energy summed over the mark and its 8 neighbours, then
-  median-smoothed (a single noisy residual peak used to pull marks off by up to
-  half a period). `lpc.marks: 'residual'` finds them on the residual instead
-  (textbook LP-PSOLA); with the regularised marks it is now close to the default
-  (fewer voicing errors, a few more gross pitch errors, see the retune benchmark).
+  of the residual's energy summed over the mark and its 8 neighbours, then the
+  median over ±40 marks (a single noisy residual peak used to pull marks off by
+  up to half a period, and a short median switched offsets every few periods).
+  `lpc.marks: 'residual'` finds them on the residual instead (textbook
+  LP-PSOLA; more voicing and gross pitch errors, see the retune benchmark).
   `lpc.residualShifter: 'pv'` uses the phase vocoder instead.
 * **pghi**: pv-formant with the synthesis phases from PGHI instead of phase
   locking. Both phase derivatives come from the analysis phases (centred
@@ -201,15 +210,23 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
   compensation (√ratio, as pv-formant), option `loudnessCompensation`.
 * **hnm**: simplified from Stylianou: harmonic amplitudes are per-harmonic
   projections over a 4-period Hann window rather than a joint least-squares
-  fit, and the noise part is the analysis residual kept as a waveform (not
-  re-modelled). Amplitudes at the new harmonics come from the analysed harmonic
-  envelope, phase offsets from the nearest analysed harmonic, ×√ratio loudness.
+  fit. A harmonic counts as voiced when at least 60 % of its band's energy is
+  within ±1 window bin of it (the maximum voiced frequency of the real take:
+  1.5–7 kHz, median 4.7 kHz); an earlier ±2-bin test spanned the whole band,
+  so every harmonic up to 0.45·sr passed and breath was resynthesised as
+  harmonics with random phases. The noise part is the analysis residual kept as a waveform (not
+  re-modelled), re-timed in voiced stretches by pitch-synchronous overlap-add
+  with the new periods (in place of Stylianou's pitch-synchronous noise
+  envelope; `residual: 'keep'` adds it back unchanged, and its pulse bursts
+  then crackle between the new pulses). Amplitudes at the new harmonics come
+  from the analysed harmonic envelope, phase offsets from the nearest analysed
+  harmonic, ×√ratio loudness.
 * **world**: Harvest → CheapTrick → D4C on a 5 ms grid, f0 × ratio, WORLD
   synthesis. Faithful port (including WORLD's quirks), without StoneMask.
 * **whisp**: designed here, see below. Options (`whisp: {...}`): `phase`
   (`'source'` default, `'source-filter'`, `'nearest'` = hnm's rule), `warp`
   (chirp-warped analysis, default on), `refineF0` (default on), `residual`
-  (`'keep'` default = hnm's rule, `'pitch-sync'`), `periods` (8 default, or 4),
+  (`'keep'` default, `'pitch-sync'` = hnm's rule), `periods` (8 default, or 4),
   `hopSeconds`, `maxHarmonicHz`, `loudnessCompensation`, `formantShift`.
 
 ### WHiSP, a new method
@@ -243,11 +260,13 @@ as far as I found, does not.
    'pitch-sync'`). What the harmonic model doesn't explain (breath, and any
    harmonic energy the analysis missed) is re-timed by pitch-synchronous
    overlap-add, with marks where the model's own fundamental phase crosses a
-   whole period (no peak picking, so no mark jitter). hnm keeps the residual
-   at the old pitch, so missed harmonic energy stays behind as a faint second
-   voice. It gives a cleaner harmonics-to-noise ratio on big upward shifts of
-   the real take (20.6 vs 18.5 dB at +12 st), but scored slightly worse on both
-   benchmarks below, so the default keeps the residual as hnm does.
+   whole period (no peak picking, so no mark jitter). Kept in place, missed
+   harmonic energy stays behind as a faint second voice at the old pitch. It
+   gives a cleaner harmonics-to-noise ratio on big upward shifts of the real
+   take (20.6 vs 18.5 dB at +12 st), but scored slightly worse on both
+   benchmarks below, so the default keeps the residual in place. (hnm, whose
+   residual also holds everything above its maximum voiced frequency, re-times
+   it by default.)
 
 The new fundamental phase is the analysed one scaled by the ratio, so jitter
 is kept, and at ratio 1 WHiSP rebuilds its input exactly (max error ≈ 1e-11).
@@ -332,6 +351,10 @@ ms per second of audio, real-voice fixture, +4 st, Node 22, one core of a
 "before" is the code before the kernels. wsola and shs do little FFT work, so
 they barely change; whisp is new, so it has no "before". The world and harvest rows include the WORLD speed-up
 below; the other rows are from the kernel change and move by ±10 % between runs.
+Since this table, psola and lpc align their pitch marks and hnm finds a real
+maximum voiced frequency (see [Which variant](#which-variant-of-each-method));
+on a 16-core desktop, WebAssembly path, that moved psola from 40 to 54 ms/s,
+lpc from 112 to 131 and hnm from 173 to 105.
 
 ### WORLD
 
@@ -407,46 +430,46 @@ the sung take; ms per second of audio. Latest run:
 | shifter | mode | target | cents | GPE % | V/UV vs sung % | env LSD dB | LSD dB |
 |---|---|---|---|---|---|---|---|
 | flat (unshifted) | - | midi | 203.8 | 95.7 | 5.3 | 4.43 | 12.14 |
-| psola | native | midi | 3.8 | 4.1 | 11.7 | 5.15 | 9.91 |
+| psola | native | midi | 2.6 | 4.2 | 8.7 | 5.01 | 9.89 |
 | wsola | native | midi | 7.7 | 15.9 | 9.2 | 7.90 | 12.48 |
 | pv | native | midi | 5.9 | 8.8 | 8.3 | 7.93 | 12.65 |
 | pv-formant | native | midi | 6.2 | 11.9 | 8.0 | 6.86 | 11.64 |
-| lpc | native | midi | 3.8 | 3.7 | 17.8 | 5.72 | 10.11 |
+| lpc | native | midi | 3.4 | 3.8 | 11.6 | 5.42 | 10.05 |
 | pghi | native | midi | 6.5 | 9.4 | 8.1 | 6.26 | 11.15 |
 | signalsmith | native | midi | 3.7 | 7.8 | 10.7 | 7.62 | 11.82 |
-| hnm | native | midi | 3.8 | 3.0 | 9.9 | 5.75 | 10.54 |
+| hnm | native | midi | 4.1 | 4.2 | 9.5 | 5.38 | 10.11 |
 | world | native | midi | 7.6 | 12.1 | 7.0 | 6.68 | 11.23 |
 | whisp | native | midi | 5.8 | 5.0 | 10.3 | 5.23 | 10.00 |
-| lpc-residual-marks | native | midi | 4.0 | 5.1 | 13.9 | 5.43 | 10.04 |
-| psola | native | sung | 7.1 | 8.1 | 11.9 | 5.07 | 9.29 |
+| lpc-residual-marks | native | midi | 4.6 | 4.2 | 13.8 | 5.60 | 10.09 |
+| psola | native | sung | 6.3 | 6.2 | 10.2 | 4.75 | 9.04 |
 | wsola | native | sung | 6.2 | 8.2 | 10.7 | 7.68 | 11.55 |
 | pv | native | sung | 4.9 | 4.5 | 9.5 | 7.51 | 11.48 |
 | pv-formant | native | sung | 4.9 | 5.1 | 9.3 | 6.25 | 10.27 |
-| lpc | native | sung | 6.7 | 7.4 | 18.2 | 5.63 | 9.50 |
+| lpc | native | sung | 6.4 | 7.3 | 12.6 | 5.16 | 9.20 |
 | pghi | native | sung | 5.2 | 5.0 | 9.2 | 5.75 | 9.91 |
 | signalsmith | native | sung | 3.5 | 5.8 | 9.1 | 7.30 | 10.96 |
-| hnm | native | sung | 6.8 | 6.2 | 10.9 | 5.48 | 9.67 |
+| hnm | native | sung | 6.7 | 6.1 | 10.8 | 5.16 | 9.24 |
 | world | native | sung | 5.7 | 7.7 | 8.3 | 6.14 | 9.97 |
 | whisp | native | sung | 4.8 | 2.5 | 11.8 | 4.92 | 9.02 |
-| lpc-residual-marks | native | sung | 7.0 | 7.0 | 14.7 | 5.29 | 9.35 |
-| psola | segments | midi | 12.9 | 20.4 | 11.8 | 5.09 | 9.74 |
+| lpc-residual-marks | native | sung | 6.7 | 5.4 | 15.5 | 5.44 | 9.37 |
+| psola | segments | midi | 12.0 | 20.6 | 8.9 | 4.81 | 9.63 |
 | wsola | segments | midi | 14.0 | 23.2 | 8.2 | 7.66 | 12.15 |
 | pv | segments | midi | 13.8 | 22.3 | 7.7 | 7.61 | 12.31 |
 | pv-formant | segments | midi | 14.2 | 22.9 | 7.6 | 6.60 | 11.28 |
-| lpc | segments | midi | 13.7 | 20.8 | 15.0 | 5.63 | 9.93 |
+| lpc | segments | midi | 11.3 | 19.6 | 10.8 | 5.23 | 9.77 |
 | pghi | segments | midi | 14.1 | 22.4 | 6.4 | 5.96 | 10.76 |
 | signalsmith | segments | midi | 14.6 | 23.2 | 7.1 | 7.30 | 11.53 |
-| hnm | segments | midi | 12.6 | 19.8 | 9.8 | 5.66 | 10.33 |
+| hnm | segments | midi | 12.5 | 19.2 | 10.0 | 5.21 | 9.81 |
 | world | segments | midi | 16.0 | 23.6 | 7.3 | 6.37 | 10.77 |
 | whisp | segments | midi | 11.7 | 19.4 | 10.5 | 5.00 | 9.65 |
-| lpc-residual-marks | segments | midi | 13.6 | 20.9 | 13.4 | 5.38 | 9.87 |
+| lpc-residual-marks | segments | midi | 13.7 | 19.7 | 15.0 | 5.54 | 9.91 |
 
 The formant-preserving methods stay closest to the sung take's envelope (psola,
-lpc-residual-marks, hnm best); wsola and pv move the formants, as expected. On
-the MIDI target signalsmith, psola, lpc and hnm are equally accurate within
-notes (3.7–3.8 cents) and hnm and lpc have the fewest gross errors; on the sung
-target (glides, vibrato) signalsmith is most accurate. lpc loses voicing more
-often than the other methods. Segment mode can't
+whisp, hnm and lpc best); wsola and pv move the formants, as expected. On
+the MIDI target psola is the most accurate within notes (2.6 cents) and lpc,
+psola and hnm have the fewest gross errors; on the sung target (glides,
+vibrato) signalsmith is most accurate. lpc loses voicing more often than the
+other methods. Segment mode can't
 follow pitch drift inside a note, so every method lands around 14 cents there.
 whisp is closest to the sung take on the sung target (fewest gross errors,
 lowest envelope and spectral distance of all methods), but on the MIDI target
@@ -471,22 +494,22 @@ st. wsola and pv move formants by design, so their distances are large.
 
 | shifter | shifts | LSD dB | env dB | cents | GPE % | ΔHNR dB |
 |---|---|---|---|---|---|---|
-| psola | down | 8.14 | 3.12 | 9.1 | 0.0 | -1.3 |
-| psola | up | 11.18 | 5.84 | 7.2 | 0.2 | -2.2 |
+| psola | down | 7.98 | 3.10 | 8.5 | 0.0 | -1.3 |
+| psola | up | 10.83 | 5.49 | 6.9 | 0.2 | -1.8 |
 | wsola | down | 16.23 | 15.22 | 6.2 | 0.0 | 2.6 |
 | wsola | up | 17.62 | 13.99 | 5.8 | 0.0 | -2.0 |
 | pv | down | 16.93 | 15.97 | 1.5 | 0.0 | 2.1 |
 | pv | up | 17.12 | 13.04 | 0.9 | 0.0 | -2.3 |
 | pv-formant | down | 7.89 | 3.91 | 1.5 | 0.0 | -1.5 |
 | pv-formant | up | 9.15 | 5.25 | 1.0 | 0.0 | 0.2 |
-| lpc | down | 7.20 | 3.01 | 9.6 | 0.4 | -1.7 |
-| lpc | up | 10.11 | 6.07 | 7.6 | 0.4 | -2.9 |
+| lpc | down | 7.05 | 2.96 | 8.7 | 0.0 | -1.4 |
+| lpc | up | 9.73 | 5.53 | 7.0 | 0.4 | -2.1 |
 | pghi | down | 7.49 | 3.49 | 1.0 | 0.1 | -3.6 |
 | pghi | up | 9.33 | 5.28 | 1.1 | 0.0 | -4.7 |
 | signalsmith | down | 11.27 | 4.91 | 3.0 | 0.0 | -2.1 |
 | signalsmith | up | 16.17 | 8.52 | 2.1 | 0.0 | -1.6 |
-| hnm | down | 7.05 | 2.70 | 6.5 | 0.0 | -0.1 |
-| hnm | up | 9.15 | 4.10 | 6.4 | 0.1 | 0.4 |
+| hnm | down | 7.19 | 2.67 | 6.4 | 0.0 | -0.3 |
+| hnm | up | 8.74 | 3.74 | 6.3 | 0.1 | 0.4 |
 | world | down | 8.79 | 2.66 | 1.5 | 0.0 | -0.1 |
 | world | up | 10.61 | 4.33 | 0.8 | 0.1 | 0.6 |
 | whisp | down | 6.49 | 2.19 | 1.1 | 0.0 | -0.3 |
@@ -494,8 +517,8 @@ st. wsola and pv move formants by design, so their distances are large.
 
 whisp is closest to the right answer in both directions on spectrum and
 envelope, with pitch error as low as the phase vocoders'. The next best are
-world and hnm going down (envelope 2.66 and 2.70 dB) and hnm going up
-(9.15 / 4.10 dB).
+world and hnm going down (envelope 2.66 and 2.67 dB) and hnm going up
+(8.74 / 3.74 dB).
 
 What each part of whisp buys (same benchmark, one option changed from the
 defaults, `npm run bench:truth -- --variants`):
@@ -517,26 +540,94 @@ npm run bench:truth -- --variants --by-voice
 
 ## Benchmark
 
-`bench/run.ts` runs every shifter on every clip at every shift and scores the
-output: exact length, F0 accuracy (median |cents|, gross pitch error > 50 cents,
-V/UV error), cepstral-envelope distance (formant preservation), round-trip
-log-spectral distance and SI-SDR, and ms per second of audio.
+`bench/run.ts` runs every shifter (every method at its defaults) on every clip
+of every corpus at every shift, in parallel worker threads, and scores the
+output: exact length, f0 accuracy (median |cents| against the input f0 × ratio,
+or against the reference f0 × ratio where the corpus has one; gross pitch
+error > 50 cents; V/UV error), cepstral-envelope distance (formant
+preservation), ΔHNR (output minus input harmonics-to-noise ratio: roughness),
+round-trip log-spectral distance and SI-SDR, and ms per second of audio.
 
 ```sh
-npm run bench -- --data synthetic
-npm run bench -- --data <folder of .wav> --limit 50 --max-seconds 8 --shifts -12,-5,-2,2,5,12 --out results/run1
-npm run bench -- --data <folder> --external external.json
+npm run bench:fetch -- all        # once: download + prepare the corpora (idempotent)
+npm run bench:suite               # all corpora, methods, shifts -12,-7,-4,4,7,12 → .scratch/bench/
+npm run bench:suite -- --corpora ptdb,vocadito --methods psola,whisp --shifts -7,7 --limit 8 --jobs 8
+npm run bench:suite -- --no-roundtrip          # skip the shift-back pass (about half the time)
+npm run bench:suite -- --baseline default      # also save the medians to bench/baselines/default.json
+npm run bench:suite -- --compare default       # Δ vs that baseline, regressions flagged
+npm run bench:suite -- --mos                   # also UTMOS of every output (weights: bench/utmos/fetch.ts)
+npm run bench:suite -- --resume                # continue a stopped run (same flags as the stopped one)
+npm run bench:suite -- --corpora <folder of .wav> --external external.json
+npm run bench                                  # synthetic + fixture clips only, no download
 ```
 
-`external.json` adds any command-line shifter that reads and writes WAV, with
-placeholders `{in}`, `{out}`, `{st}`, `{ratio}`, `{sr}`:
+Each run writes `results.json` (every measurement), `results.csv` and
+`report.md` to `--out` (default `.scratch/bench`). The report has, per corpus,
+a table per method (medians over clips and shifts) and a per-shift table, and
+explains each column and which direction is better. `--baseline <name>` saves
+the per-corpus, per-method medians (numbers only) to
+`bench/baselines/<name>.json`; `--compare <name>` adds `value (Δ)` cells and
+flags every change worse than the metric's tolerance (2 cents, 2 points of
+GPE / V/UV, 0.3 dB LSD, 1 dB ΔHNR / SI-SDR, +25 % ms/s). The full default run
+(102 clips × 10 methods × 6 shifts, round trips on) takes 16 min with 15
+workers on an 8-core / 16-thread Ryzen 7 5700X; `bench/baselines/default.json`
+holds its medians.
+
+Every finished task (one clip × one method, all shifts) is appended to
+`progress.jsonl` in the output folder as it completes, so a run can be
+stopped at any time (Ctrl-C) and continued with `--resume` and the same
+flags; only the tasks in flight are redone, and a resume with other settings
+is refused. Progress (tasks done, share of the estimated work, elapsed, time
+left) prints every 15 s, and `run.log` keeps it with one line per finished
+task and every error. `--mos` adds UTMOS (UTMOS22 strong, ported to
+TypeScript in `bench/utmos/`, within 0.0004 of the PyTorch model) and ΔUTMOS
+(output minus input) columns; it costs about 0.7 s per second of audio per
+output and about 0.5 GB of memory per worker. UTMOS was trained on English
+speech, so on singing read the Δ, not the absolute score.
+
+### Corpora
+
+`npm run bench:fetch -- <corpus|all>` reads each archive's ZIP central
+directory with HTTP range requests and downloads only the chosen members
+(checked against the directory's sizes and CRC-32), so the whole cache is
+≈ 180 MB instead of ≈ 18 GB of archives. The cache is `.scratch/datasets/<corpus>`
+(`--cache <dir>` or `KOBUSHI_DATASETS` to move it); never commit it.
+
+| corpus | content | licence | archive | subset |
+|---|---|---|---|---|
+| `ptdb` | PTDB-TUG: read English, 10 F + 10 M, 48 kHz, laryngograph reference f0 (RAPT) | ODbL 1.0 / DbCL 1.0 | 4.2 GB zip | 24 utterances, every speaker |
+| `vctk` | CSTR VCTK 0.92: read English, 110 speakers, 48 kHz FLAC (mic2) | CC BY 4.0 | 11.7 GB zip | 24 speakers, 12 F + 12 M, one utterance each |
+| `vocalset` | VocalSet: 20 trained singers, 17 techniques, 44.1 kHz | CC BY 4.0 | 2.1 GB zip (v1.1 layout) | 24 recordings, 20 singers, 12 pitched modal techniques × 2 |
+| `vocadito` | vocadito: 40 solo singing tracks, 29 singers, 44.1 kHz, annotated f0 | CC BY 4.0 | 58 MB zip | 24 tracks, 24 singers |
+| `synthetic` | `synthVoice` vowels, exact f0 | – | – | 4 clips, 2 s |
+| `teto` | `test/fixtures/teto-apple` flat and sung takes | see the fixture | – | 2 clips |
+
+Subset rules (`bench/corpora/prepare.ts`): selection is seeded and depends
+only on the archive listing; speakers / singers are shuffled per sex and
+interleaved F, M, F, M, … so any `--limit` prefix stays balanced; each clip is
+the ≤ 6 s window with the most voiced frames (reference f0 where there is one,
+else YIN), 10 ms fades, peak-normalised to −6 dBFS, mono, at the corpus's
+native rate (no resampling). PTDB-TUG's reference is re-aligned by the 27 ms
+offset measured between RAPT frames and the microphone. Reference f0 is used
+for `ptdb`, `vocadito` and `synthetic`.
+
+Citations: Pirker, Wohlmayr, Petrik & Pernkopf, "A Pitch Tracking Corpus with
+Evaluation on Multipitch Tracking Scenario", Interspeech 2011. Yamagishi,
+Veaux & MacDonald, "CSTR VCTK Corpus (version 0.92)", University of Edinburgh,
+2019, doi:10.7488/ds/2645. Wilkins, Seetharaman, Wahl & Pardo, "VocalSet: A
+Singing Voice Dataset", ISMIR 2018, doi:10.5281/zenodo.1442513. Bittner,
+Pasalo, Bosch, Meseguer-Brocal & Rubinstein, "vocadito: A dataset of solo
+vocals with f0, note, and lyric annotations", arXiv:2110.05580, 2021.
+
+`--corpora` also takes folders of WAV files (each a corpus named after the
+folder, files cropped to 6 s). `external.json` adds any command-line shifter
+that reads and writes WAV, with placeholders `{in}`, `{out}`, `{st}`,
+`{ratio}`, `{sr}`:
 
 ```json
 [{"id": "rubberband-r3", "command": ["rubberband", "-3", "-F", "-p", "{st}", "{in}", "{out}"],
   "license": "GPL-2.0+", "preservesFormants": true}]
 ```
-
-`bench/sample-results-synthetic.csv` holds a run on the four synthetic voices.
 
 ## Known limitations
 

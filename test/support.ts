@@ -9,6 +9,8 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { synthVoice, yin, resampleRate, hann, autocorrelation, levinson, encodeWav } from '../src/index.ts';
 
+export { harmonicsToNoise } from '../bench/metrics.ts';
+
 export const SR = 44100;
 export const F1_TRUE = 700;
 
@@ -100,38 +102,4 @@ if (AUDIO_DIR) mkdirSync(AUDIO_DIR, { recursive: true });
 
 export function saveAudio(name: string, x: Float32Array): void {
   if (AUDIO_DIR) writeFileSync(join(AUDIO_DIR, `${name}.wav`), encodeWav(x, SR));
-}
-
-/**
- * Median harmonics-to-noise ratio (dB) over 40 ms frames, from the peak of the
- * normalised autocorrelation in the 70–800 Hz lag range (Boersma 1993's HNR
- * without the window correction). Frames that are silent or not periodic
- * (peak < 0.5) are skipped. Jittery overlap-add (grains placed off their
- * period) lowers it; a clean shifter stays near the input's value.
- */
-export function harmonicsToNoise(x: Float32Array, sr = SR): number {
-  const N = Math.round(0.04 * sr);
-  const lo = Math.round(sr / 800);
-  const hi = Math.round(sr / 70);
-  const step = Math.round(0.01 * sr);
-  const vals: number[] = [];
-  for (let s = 0; s + N + hi < x.length; s += step) {
-    let e0 = 0;
-    for (let i = 0; i < N; i++) e0 += x[s + i] * x[s + i];
-    if (e0 / N < 1e-4) continue;
-    let e1 = 0;
-    for (let i = 0; i < N; i++) e1 += x[s + lo + i] * x[s + lo + i];
-    let best = 0;
-    for (let l = lo; l <= hi; l++) {
-      let c = 0;
-      for (let i = 0; i < N; i++) c += x[s + i] * x[s + i + l];
-      const r = c / Math.sqrt(e0 * e1 + 1e-30);
-      if (r > best) best = r;
-      // slide the energy of the lagged frame by one sample
-      e1 += x[s + l + N] * x[s + l + N] - x[s + l] * x[s + l];
-    }
-    if (best > 0.5) vals.push(10 * Math.log10(best / Math.max(1e-9, 1 - best)));
-  }
-  vals.sort((a, b) => a - b);
-  return vals.length ? vals[vals.length >> 1] : NaN;
 }

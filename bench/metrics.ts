@@ -5,11 +5,13 @@
  * pitch-tracking measures (e.g. as reported by Ellinas et al. 2025 and Liu &
  * Akama 2026). The round-trip test (shift up, shift back, compare with the
  * original) is the self-supervised set-up Liu & Akama 2026 use to build
- * training pairs; here it gives a reference-free quality score.
+ * training pairs; here it gives a reference-free quality score. The
+ * harmonics-to-noise ratio (Boersma 1993) measures roughness: jittery
+ * overlap-add lowers it.
  */
 
 import { yin, smoothF0, type F0Track } from '../src/yin.ts';
-import { rfft, hann } from '../src/fft.ts';
+import { rfft, hann, getFFT, nextPowerOfTwo } from '../src/fft.ts';
 
 const LOG10 = Math.log(10);
 
@@ -187,4 +189,59 @@ export function fitLength(x: Float32Array, n: number): Float32Array {
   const y = new Float32Array(n);
   y.set(x.subarray(0, Math.min(n, x.length)));
   return y;
+}
+
+/**
+ * Median harmonics-to-noise ratio (dB) over 40 ms frames, from the peak of the
+ * normalised autocorrelation in the 70–800 Hz lag range (Boersma 1993's HNR
+ * without the window correction). Frames that are silent or not periodic
+ * (peak < 0.5) are skipped. Jittery overlap-add (grains placed off their
+ * period) lowers it; a clean shifter stays near the input's value. The lagged
+ * products Σ x[s+i]·x[s+i+l] come from one FFT cross-correlation per frame.
+ */
+export function harmonicsToNoise(x: Float32Array, sr: number): number {
+  const N = Math.round(0.04 * sr);
+  const lo = Math.round(sr / 800);
+  const hi = Math.round(sr / 70);
+  const step = Math.round(0.01 * sr);
+  const M = nextPowerOfTwo(N + hi + 1);
+  const fft = getFFT(M);
+  const aRe = new Float64Array(M);
+  const aIm = new Float64Array(M);
+  const bRe = new Float64Array(M);
+  const bIm = new Float64Array(M);
+  const cumE = new Float64Array(N + hi + 2);
+  const vals: number[] = [];
+  for (let s = 0; s + N + hi < x.length; s += step) {
+    let e0 = 0;
+    for (let i = 0; i < N; i++) e0 += x[s + i] * x[s + i];
+    if (e0 / N < 1e-4) continue;
+    aRe.fill(0);
+    aIm.fill(0);
+    bRe.fill(0);
+    bIm.fill(0);
+    for (let i = 0; i < N; i++) aRe[i] = x[s + i];
+    for (let i = 0; i <= N + hi; i++) {
+      bRe[i] = x[s + i];
+      cumE[i + 1] = cumE[i] + x[s + i] * x[s + i];
+    }
+    fft.forward(aRe, aIm);
+    fft.forward(bRe, bIm);
+    for (let k = 0; k < M; k++) {
+      // conj(A) · B
+      const re = aRe[k] * bRe[k] + aIm[k] * bIm[k];
+      bIm[k] = aRe[k] * bIm[k] - aIm[k] * bRe[k];
+      bRe[k] = re;
+    }
+    fft.inverse(bRe, bIm);
+    let best = 0;
+    for (let l = lo; l <= hi; l++) {
+      const e1 = cumE[l + N] - cumE[l];
+      const r = bRe[l] / Math.sqrt(e0 * e1 + 1e-30);
+      if (r > best) best = r;
+    }
+    if (best > 0.5) vals.push(10 * Math.log10(best / Math.max(1e-9, 1 - best)));
+  }
+  vals.sort((a, b) => a - b);
+  return vals.length ? vals[vals.length >> 1] : NaN;
 }

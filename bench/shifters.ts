@@ -2,7 +2,7 @@
  * bench/shifters.ts — adapters that put every pitch shifter behind the same
  * PitchShifter interface.
  *
- * - builtinShifters(): the five pure-TypeScript methods in this library.
+ * - builtinShifters(): every method in PITCH_SHIFT_METHODS, at its defaults.
  * - commandShifter(): any external tool that reads and writes WAV files
  *   (Rubber Band CLI, a Python script running NSF-HiFiGAN, WORLD, etc.).
  *   Node only. The command template gets {in}, {out}, {st}, {ratio}, {sr}.
@@ -19,24 +19,28 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PitchShifter } from './types.ts';
-import { pitchShift, decodeWav, encodeWav, toMono, type PitchShiftMethod } from '../src/index.ts';
+import { pitchShift, decodeWav, encodeWav, toMono, PITCH_SHIFT_METHODS, type PitchShiftMethod } from '../src/index.ts';
 
-const BUILTIN: { method: PitchShiftMethod; label: string; formants: boolean }[] = [
-  { method: 'psola', label: 'TD-PSOLA (Moulines & Charpentier 1990)', formants: true },
-  { method: 'wsola', label: 'WSOLA stretch + Kaiser-sinc resample', formants: false },
-  { method: 'pv', label: 'Phase vocoder, identity phase locking + resample', formants: false },
-  { method: 'pv-formant', label: 'Phase vocoder + harmonic envelope correction', formants: true },
-  { method: 'lpc', label: 'LPC residual shifted by PSOLA, re-filtered', formants: true },
-  { method: 'whisp', label: 'WHiSP: chirp-warped harmonics + pitch-synchronous residual', formants: true },
-];
+const BUILTIN: Record<PitchShiftMethod, { label: string; license: string; formants: boolean }> = {
+  psola: { label: 'TD-PSOLA (Moulines & Charpentier 1990)', license: 'MIT (Kobushi)', formants: true },
+  wsola: { label: 'WSOLA stretch + Kaiser-sinc resample', license: 'MIT (Kobushi)', formants: false },
+  pv: { label: 'Phase vocoder, identity phase locking + resample', license: 'MIT (Kobushi)', formants: false },
+  'pv-formant': { label: 'Phase vocoder + harmonic envelope correction', license: 'MIT (Kobushi)', formants: true },
+  lpc: { label: 'LPC residual shifted by PSOLA, re-filtered', license: 'MIT (Kobushi)', formants: true },
+  pghi: { label: 'Phase vocoder with Phase Gradient Heap Integration + envelope correction', license: 'MIT (Kobushi)', formants: true },
+  signalsmith: { label: 'Signalsmith Stretch 1.3.2 port, formant compensation', license: 'MIT (Signalsmith Audio port)', formants: true },
+  hnm: { label: 'Harmonic + noise model resynthesis', license: 'MIT (Kobushi)', formants: true },
+  world: { label: 'WORLD vocoder (Harvest, CheapTrick, D4C) resynthesis', license: 'BSD-3 (WORLD port)', formants: true },
+  whisp: { label: 'WHiSP: chirp-warped harmonics + pitch-synchronous residual', license: 'MIT (Kobushi)', formants: true },
+};
 
 export function builtinShifters(): PitchShifter[] {
-  return BUILTIN.map((b) => ({
-    id: b.method,
-    label: b.label,
-    license: 'MIT (Kobushi)',
-    preservesFormants: b.formants,
-    shift: (x: Float32Array, sr: number, st: number) => pitchShift(x, sr, st, { method: b.method }),
+  return PITCH_SHIFT_METHODS.map((method) => ({
+    id: method,
+    label: BUILTIN[method].label,
+    license: BUILTIN[method].license,
+    preservesFormants: BUILTIN[method].formants,
+    shift: (x: Float32Array, sr: number, st: number) => pitchShift(x, sr, st, { method }),
   }));
 }
 
