@@ -115,6 +115,18 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     ],
     source: 'Stylianou 2001; McAulay & Quatieri 1986',
   },
+  whisp: {
+    label: 'WHiSP (new)',
+    tag: 'keeps formants',
+    summary: 'Measures the harmonics on a time axis warped to follow the pitch glide, then rebuilds them at the new pitch with each harmonic keeping its own phase; the breath and noise are added back.',
+    pros: 'Fewest gross pitch errors on the sung target; closest to the right answer on synthetic tests.',
+    cons: 'More gross errors than psola or hnm at hard note steps; relies on the f0 track; slower.',
+    stats: [
+      ['Retune error', '5.8 cents, 5.0 % gross'],
+      ['Speed', 'about the same as hnm'],
+    ],
+    source: 'New here; builds on Weruaga & Képesi 2007, Saratxaga et al. 2009, Stylianou 2001',
+  },
   world: {
     label: 'WORLD vocoder',
     tag: 'keeps formants',

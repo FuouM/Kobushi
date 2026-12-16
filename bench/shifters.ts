@@ -27,6 +27,7 @@ const BUILTIN: { method: PitchShiftMethod; label: string; formants: boolean }[] 
   { method: 'pv', label: 'Phase vocoder, identity phase locking + resample', formants: false },
   { method: 'pv-formant', label: 'Phase vocoder + harmonic envelope correction', formants: true },
   { method: 'lpc', label: 'LPC residual shifted by PSOLA, re-filtered', formants: true },
+  { method: 'whisp', label: 'WHiSP: chirp-warped harmonics + pitch-synchronous residual', formants: true },
 ];
 
 export function builtinShifters(): PitchShifter[] {

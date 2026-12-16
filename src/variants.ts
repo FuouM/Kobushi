@@ -17,12 +17,13 @@ import type { LpcOptions } from './lpc.ts';
 import type { SignalsmithOptions } from './signalsmith.ts';
 import type { HnmOptions } from './hnm.ts';
 import type { WorldOptions } from './world/shift.ts';
+import type { WhispOptions } from './whisp.ts';
 import { WINDOW_SHAPES } from './windows.ts';
 
-export type PitchShiftMethod = 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc' | 'pghi' | 'signalsmith' | 'hnm' | 'world';
+export type PitchShiftMethod = 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc' | 'pghi' | 'signalsmith' | 'hnm' | 'world' | 'whisp';
 
 /** The option group each method reads (`PitchShiftOptions[group]`). */
-export type OptionGroup = 'psola' | 'wsola' | 'pv' | 'lpc' | 'signalsmith' | 'hnm' | 'world';
+export type OptionGroup = 'psola' | 'wsola' | 'pv' | 'lpc' | 'signalsmith' | 'hnm' | 'world' | 'whisp';
 
 export const OPTION_GROUP: Record<PitchShiftMethod, OptionGroup> = {
   psola: 'psola',
@@ -34,10 +35,11 @@ export const OPTION_GROUP: Record<PitchShiftMethod, OptionGroup> = {
   signalsmith: 'signalsmith',
   hnm: 'hnm',
   world: 'world',
+  whisp: 'whisp',
 };
 
 /** Methods whose formants can be moved independently of the pitch (`formantShift`). */
-export const FORMANT_SHIFT_METHODS: readonly PitchShiftMethod[] = ['psola', 'pv-formant', 'lpc', 'pghi', 'signalsmith', 'hnm', 'world'];
+export const FORMANT_SHIFT_METHODS: readonly PitchShiftMethod[] = ['psola', 'pv-formant', 'lpc', 'pghi', 'signalsmith', 'hnm', 'world', 'whisp'];
 
 /** The per-method option objects, as accepted by `pitchShift`. */
 export interface MethodOptionGroups {
@@ -48,6 +50,7 @@ export interface MethodOptionGroups {
   signalsmith?: SignalsmithOptions;
   hnm?: HnmOptions;
   world?: WorldOptions;
+  whisp?: WhispOptions;
 }
 
 interface OptionSpecBase {
@@ -609,6 +612,80 @@ const HNM_OPTIONS: OptionSpec[] = [
   formantSpec,
 ];
 
+const WHISP_OPTIONS: OptionSpec[] = [
+  {
+    key: 'hopSeconds',
+    label: 'Hop',
+    kind: 'number',
+    min: 0.001,
+    max: 0.02,
+    step: 0.001,
+    default: 0.005,
+    unit: 's',
+    description: 'Analysis frame hop.',
+  },
+  {
+    key: 'periods',
+    label: 'Window',
+    kind: 'number',
+    min: 4,
+    max: 8,
+    step: 4,
+    default: 8,
+    unit: 'periods',
+    integer: true,
+    description: 'Analysis window in pitch periods on the warped time axis, 4 or 8 (8: cleaner harmonics; 4: more time detail).',
+  },
+  {
+    key: 'phase',
+    label: 'Harmonic phases',
+    kind: 'choice',
+    choices: ['source', 'source-filter', 'nearest'],
+    default: 'source',
+    description: "'source': harmonic k keeps the phase of analysed harmonic k; 'source-filter': also moves the vocal tract's phase to the new frequencies (slower); 'nearest': phase of the nearest harmonic in frequency, as hnm.",
+  },
+  {
+    key: 'warp',
+    label: 'Chirp warping',
+    kind: 'boolean',
+    default: true,
+    description: 'Analyse on a time axis that follows the pitch glide, so harmonics stay sharp under vibrato.',
+  },
+  {
+    key: 'refineF0',
+    label: 'Refine f0',
+    kind: 'boolean',
+    default: true,
+    description: "Correct the f0 track per frame from the harmonics' positions.",
+  },
+  {
+    key: 'residual',
+    label: 'Residual',
+    kind: 'choice',
+    choices: ['keep', 'pitch-sync'],
+    default: 'keep',
+    description: "'keep': breath and noise added back unchanged, as hnm; 'pitch-sync': re-timed with the new periods.",
+  },
+  {
+    key: 'maxHarmonicHz',
+    label: 'Max harmonic frequency',
+    kind: 'number',
+    min: 1000,
+    max: 24000,
+    step: 100,
+    unit: 'Hz',
+    description: 'Harmonics are modelled up to this frequency. Default 0.45·sampleRate.',
+  },
+  {
+    key: 'loudnessCompensation',
+    label: 'Loudness compensation',
+    kind: 'boolean',
+    default: true,
+    description: 'Scale harmonic amplitudes by √ratio so the output is as loud as the input.',
+  },
+  formantSpec,
+];
+
 const WORLD_OPTIONS: OptionSpec[] = [
   {
     key: 'framePeriod',
@@ -678,6 +755,7 @@ export const METHOD_OPTIONS: Record<PitchShiftMethod, readonly OptionSpec[]> = {
   signalsmith: SIGNALSMITH_OPTIONS,
   hnm: HNM_OPTIONS,
   world: WORLD_OPTIONS,
+  whisp: WHISP_OPTIONS,
 };
 
 export interface Preset {
@@ -784,6 +862,12 @@ export const METHOD_PRESETS: Record<PitchShiftMethod, readonly Preset[]> = {
     { name: 'clean', label: 'Clean', description: 'Aperiodicity × 0.5: buzzier, less breath.', options: { world: { aperiodicityScale: 0.5 } } },
     { name: 'smooth-envelope', label: 'Smooth envelope', description: 'CheapTrick q1 = 0 (no spectral recovery).', options: { world: { q1: 0 } } },
   ],
+  whisp: [
+    DEFAULT_PRESET,
+    { name: 'pitch-sync-residual', label: 'Moving breath', description: 'Breath and noise re-timed with the new periods.', options: { whisp: { residual: 'pitch-sync' } } },
+    { name: 'short-window', label: '4-period window', description: 'Shorter analysis window: more time detail, less clean harmonics.', options: { whisp: { periods: 4 } } },
+    { name: 'hnm-phase', label: 'Nearest-harmonic phase', description: "hnm's phase rule, for comparison.", options: { whisp: { phase: 'nearest' } } },
+  ],
 };
 
 /** Find a preset by name; throws for an unknown name. */
@@ -840,6 +924,10 @@ export function validateMethodOptions(method: PitchShiftMethod, opts: MethodOpti
   if (group === 'signalsmith') {
     const s = opts.signalsmith!;
     if ((s.intervalSeconds ?? 0.03) >= (s.blockSeconds ?? 0.12)) throw new RangeError('signalsmith.intervalSeconds must be shorter than blockSeconds');
+  }
+  if (group === 'whisp') {
+    const p = opts.whisp!.periods;
+    if (p !== undefined && p !== 4 && p !== 8) throw new RangeError('whisp.periods must be 4 or 8');
   }
   if (group === 'wsola') {
     const w = opts.wsola!;

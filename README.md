@@ -2,8 +2,9 @@
 
 Voice pitch shifting with the classic (non-neural) algorithms, in dependency-free
 TypeScript: TD-PSOLA, WSOLA, phase vocoder (identity-locked or PGHI phases, with
-or without formant correction), LPC, harmonic + noise model, and ports of the
-Signalsmith Stretch and WORLD vocoders. Five f0 trackers: YIN, SwiftF0 (neural,
+or without formant correction), LPC, harmonic + noise model, ports of the
+Signalsmith Stretch and WORLD vocoders, and WHiSP, a harmonic method designed
+for this library (see [WHiSP](#whisp-a-new-method)). Five f0 trackers: YIN, SwiftF0 (neural,
 run by a built-in ONNX interpreter), Praat-style autocorrelation, subharmonic
 summation and Harvest. Plus WAV I/O.
 
@@ -25,7 +26,7 @@ npm install github:FuouM/Kobushi
 import { pitchShift } from 'kobushi';
 
 const out = pitchShift(input, 44100, +5, { method: 'psola' });
-// method: 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc' | 'pghi' | 'signalsmith' | 'hnm' | 'world'
+// method: 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc' | 'pghi' | 'signalsmith' | 'hnm' | 'world' | 'whisp'
 
 const out2 = pitchShift(input, 44100, +5, { method: 'hnm', f0: 'swiftf0' });
 // f0: 'yin' | 'swiftf0' | 'ac' | 'shs' | 'harvest', or a precomputed F0Track
@@ -43,14 +44,14 @@ default: on the fixtures it is now both faster and slightly more accurate
 Also exported: `trackF0` and the trackers (`yin`, `swiftF0`, `acPitch`,
 `shsPitch`, `harvest`), `decodeWav` / `encodeWav` / `toMono`, `synthVoice`,
 `resampleRate`, the per-method functions (`psolaShift`, `wsolaShift`, `pvShift`,
-`lpcShift`, `signalsmithShift`, `hnmShift`, `worldShift`, plus `f0TrackToWorld`) with their option
+`lpcShift`, `signalsmithShift`, `hnmShift`, `worldShift`, `whispShift`, plus `f0TrackToWorld`) with their option
 types, WORLD's `cheapTrick` / `d4c` / `worldSynthesis`, and the FFT / LPC
 building blocks.
 
 ### Options, presets and formant shift
 
 Every method has a tunable option group (`psola`, `wsola`, `pv` for pv /
-pv-formant / pghi, `lpc`, `signalsmith`, `hnm`, `world`) and named presets.
+pv-formant / pghi, `lpc`, `signalsmith`, `hnm`, `world`, `whisp`) and named presets.
 With no options, or `preset: 'default'`, the output is exactly what it was
 before these options existed. Every option keeps the output length equal to
 the input length.
@@ -78,18 +79,19 @@ controls from the same tables. Out-of-range values throw a `RangeError`.
 | lpc | order, frame, hop, window shape, pre-emphasis, residual shifter (psola / pv / pghi / wsola), marks, bandwidth expansion, lag window, noise floor, coefficient sub-block, formant shift | lp-psola, pv-residual, pghi-residual, wsola-residual, soft |
 | signalsmith | block, interval, tonality limit, formant compensation, loudness compensation, formant base frequency, formant shift | cheaper, no-formants, all-tonal |
 | hnm | hop, window (periods), voicing ratio, voicing misses, max voiced frequency, harmonic and noise gains, phase (measured / zero), loudness compensation, formant shift | harmonic-only, breathy, zero-phase, long-window |
+| whisp | hop, window (4 or 8 periods), harmonic phases (source / source-filter / nearest), chirp warping, f0 refinement, residual (keep / pitch-sync), max harmonic frequency, loudness compensation, formant shift | pitch-sync-residual, short-window, hnm-phase |
 | world | frame period, CheapTrick q1, D4C threshold, aperiodicity scale, formant shift (plus `fftSize` and the Harvest range in code) | breathy, clean, smooth-envelope |
 
 `formantShift` works for every method except wsola and pv, which move the
 formants with the pitch by construction. How each method does it: psola
 resamples each grain; pv-formant / pghi read the envelope at f/φ; lpc fits a
 new all-pole model to the model spectrum read at f/φ; signalsmith uses the
-library's formant factor; hnm and world read their envelopes at f/φ.
+library's formant factor; hnm, world and whisp read their envelopes at f/φ.
 
 ## CLI
 
 ```sh
-npx kobushi in.wav out.wav <semitones> [psola|wsola|pv|pv-formant|lpc|pghi|signalsmith|hnm|world]
+npx kobushi in.wav out.wav <semitones> [psola|wsola|pv|pv-formant|lpc|pghi|signalsmith|hnm|world|whisp]
 ```
 
 Multichannel input is mixed to mono; output is 16-bit PCM (normalised to 0.999
@@ -108,6 +110,7 @@ npm run check             # all three
 npm run bench -- --data synthetic
 npm run bench:retune      # real-voice retune benchmark (all methods, fixture below)
 npm run bench:speed       # ms per second of audio for every method (-- --js for the JavaScript path)
+npm run bench:truth       # synthetic ground-truth benchmark (-- --variants adds WHiSP's options)
 npm run bench:world-f0    # WORLD with Harvest vs SwiftF0 f0: accuracy, output quality, speed
 node --experimental-strip-types --no-warnings bench/f0.ts [--vocadito <dir>]   # f0 tracker benchmark
 npm run demo              # Vite dev server for demo/ (run `npm install` in demo/ first)
@@ -140,6 +143,7 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 | `pghi.ts` | Phase Gradient Heap Integration for one frame (Algorithm 1 of the paper); used by `phaseVocoder.ts` with `phase: 'pghi'` (method `pghi`) | Průša & Holighaus 2017; Průša, Balazs & Søndergaard 2017 |
 | `signalsmith.ts` | Port of Signalsmith Stretch 1.3.2 (MIT): Kaiser STFT with half-bin spectrum, peak-mapped frequency map, phase prediction from the previous block and from neighbouring bins, formant compensation | Signalsmith Audio |
 | `hnm.ts` | Harmonic + noise model: per-frame harmonic amplitudes/phases below a maximum voiced frequency, noise = residual; resynthesis at the new f0 from the harmonic envelope, cubic phase interpolation | Stylianou 2001; McAulay & Quatieri 1986 |
+| `whisp.ts` | WHiSP: harmonics measured on a chirp-warped, pitch-synchronous grid with soft per-harmonic voicing; resynthesis at the new f0 with each harmonic keeping its own relative phase; the residual re-timed pitch-synchronously with the new periods. Exact reconstruction at ratio 1 | New here; see [WHiSP](#whisp-a-new-method) |
 | `world/` | Port of WORLD (BSD-3): Harvest f0, CheapTrick envelope, D4C aperiodicity, synthesis; `shift.ts` multiplies f0 by the ratio and resynthesises | Morise 2015, 2016, 2017; Morise et al. 2016 |
 | `f0.ts` | `trackF0(x, sr, method)`: one entry point for all trackers | — |
 | `swiftf0.ts`, `onnx-*.ts`, `swiftf0-model.ts` | SwiftF0 (MIT model, embedded): 16 kHz resampling, windowed inference, reference post-processing; a minimal ONNX protobuf reader and interpreter that runs it (matches onnxruntime within 0.02 cents) | Nieradzik 2025 |
@@ -202,6 +206,62 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
   envelope, phase offsets from the nearest analysed harmonic, ×√ratio loudness.
 * **world**: Harvest → CheapTrick → D4C on a 5 ms grid, f0 × ratio, WORLD
   synthesis. Faithful port (including WORLD's quirks), without StoneMask.
+* **whisp**: designed here, see below. Options (`whisp: {...}`): `phase`
+  (`'source'` default, `'source-filter'`, `'nearest'` = hnm's rule), `warp`
+  (chirp-warped analysis, default on), `refineF0` (default on), `residual`
+  (`'keep'` default = hnm's rule, `'pitch-sync'`), `periods` (8 default, or 4),
+  `hopSeconds`, `maxHarmonicHz`, `loudnessCompensation`, `formantShift`.
+
+### WHiSP, a new method
+
+WHiSP (Warped Harmonics with Source Phase) is a harmonic + residual shifter
+like hnm, with three changes (and a fourth as an option) aimed at where the
+other methods go wrong on singing. Each piece has prior art; the combination,
+as far as I found, does not.
+
+1. **Chirp-warped, pitch-synchronous analysis.** Each 5 ms frame is resampled
+   onto a time axis that is uniform in the phase of the fundamental, following
+   the local pitch glide (θ(t) = 2π(f0·t + α·t²/2), the fan-chirp idea of
+   Weruaga & Képesi 2007, also tracked by the adaptive quasi-harmonic model of
+   Pantazis et al. 2011). On that axis every harmonic of a vibrato or glide is
+   an exact FFT bin, so high harmonics don't smear the way they do in hnm's
+   plain windows. The f0 is refined from the harmonics' bin offsets, then the
+   glide rate is re-measured from the refined track.
+2. **Soft voicing per harmonic.** The bins between harmonics hold only noise
+   on the warped axis, so each harmonic gets its own periodic share,
+   g = √max(0, 1 − 3·noise/energy), instead of hnm's single maximum voiced
+   frequency.
+3. **Each harmonic keeps its own phase.** A harmonic's phase relative to the
+   fundamental sets the shape of each period. hnm gives new harmonic k the
+   relative phase of the analysed harmonic nearest in frequency, which
+   re-indexes and smears the pulse shape when the pitch moves; WHiSP gives it
+   the relative phase of analysed harmonic k (the "relative phase shift" view
+   of Saratxaga et al. 2009 and Degottex & Erro 2014). An option also moves the
+   vocal tract's minimum phase to the new frequencies (`phase:
+   'source-filter'`); it measured the same and is slower, so it is off.
+4. **Optionally, the residual moves with the pitch** (`residual:
+   'pitch-sync'`). What the harmonic model doesn't explain (breath, and any
+   harmonic energy the analysis missed) is re-timed by pitch-synchronous
+   overlap-add, with marks where the model's own fundamental phase crosses a
+   whole period (no peak picking, so no mark jitter). hnm keeps the residual
+   at the old pitch, so missed harmonic energy stays behind as a faint second
+   voice. It gives a cleaner harmonics-to-noise ratio on big upward shifts of
+   the real take (20.6 vs 18.5 dB at +12 st), but scored slightly worse on both
+   benchmarks below, so the default keeps the residual as hnm does.
+
+The new fundamental phase is the analysed one scaled by the ratio, so jitter
+is kept, and at ratio 1 WHiSP rebuilds its input exactly (max error ≈ 1e-11).
+Output length equals input length by construction.
+
+On the [ground-truth benchmark](#ground-truth-benchmark) WHiSP is closest to
+the right answer of all methods, up and down; on the
+[real-voice retune](#real-voice-retune-benchmark) it is closest to the sung take
+on the sung target, but has more gross pitch errors than psola, lpc and hnm on
+the MIDI target, where errors cluster at hard note steps. The ablation table
+in the ground-truth section shows which parts earn their keep: phase by harmonic number, the f0
+refinement, and the warping (which is what makes the long 8-period window
+safe on vibrato). The defaults were chosen from those numbers. Nobody has
+listened to it critically yet; these are metrics only.
 
 ## Latency and cost (44.1 kHz, default parameters)
 
@@ -220,6 +280,7 @@ port would need:
 | signalsmith | 120 ms block, 30 ms interval (library's input + output latency) | ≈ 120 ms |
 | hnm | f0 look-ahead + half a 4-period window + one 5 ms frame | ≈ 45 ms at 100 Hz |
 | world | Harvest filters the whole signal at once | not streamable as ported |
+| whisp | f0 look-ahead + half an 8-period window + one 5 ms frame (chirp rate) + one 5 ms frame (phase interpolation) | ≈ 70 ms at 100 Hz |
 
 Wall-clock cost: see [Speed](#speed).
 
@@ -261,6 +322,7 @@ ms per second of audio, real-voice fixture, +4 st, Node 22, one core of a
 | signalsmith | 145 | 104 | 86 | 1.7× |
 | hnm | 192 | 109 | 100 | 1.9× |
 | world | 1444 | 520 | 340 | 4.2× |
+| whisp | – | 127 | 105 | – |
 | f0 yin | 48 | 33 | 22 | 2.2× |
 | f0 swiftf0 | 637 | 550 | 179 | 3.6× |
 | f0 ac | 87 | 46 | 32 | 2.7× |
@@ -268,7 +330,7 @@ ms per second of audio, real-voice fixture, +4 st, Node 22, one core of a
 | f0 harvest | 618 | 140 | 127 | 4.9× |
 
 "before" is the code before the kernels. wsola and shs do little FFT work, so
-they barely change. The world and harvest rows include the WORLD speed-up
+they barely change; whisp is new, so it has no "before". The world and harvest rows include the WORLD speed-up
 below; the other rows are from the kernel change and move by ±10 % between runs.
 
 ### WORLD
@@ -305,7 +367,8 @@ over the voiced regions within ±3 % of target; F1 within ±15 % of 700 Hz for
 formant-preserving methods while the target f0 ≤ 250 Hz (above that the
 harmonics are too sparse around 700 Hz for any envelope estimator, so F1 is
 reported as a test diagnostic next to the same estimator run on a signal
-synthesised at the target f0). Also: WAV round trips, LPC identity at ratio 1,
+synthesised at the target f0). Also: WAV round trips, LPC and WHiSP identity at ratio 1,
+WHiSP's output length on short, odd and silent inputs and every WHiSP option,
 a 0 → +7 st pitch curve through every method, a constant curve matching the
 constant shift, the real-voice retune below (every method within 10 cents
 median and 20 % gross pitch error of the melody), every f0 tracker on synthetic
@@ -353,6 +416,7 @@ the sung take; ms per second of audio. Latest run:
 | signalsmith | native | midi | 3.7 | 7.8 | 10.7 | 7.62 | 11.82 |
 | hnm | native | midi | 3.8 | 3.0 | 9.9 | 5.75 | 10.54 |
 | world | native | midi | 7.6 | 12.1 | 7.0 | 6.68 | 11.23 |
+| whisp | native | midi | 5.8 | 5.0 | 10.3 | 5.23 | 10.00 |
 | lpc-residual-marks | native | midi | 4.0 | 5.1 | 13.9 | 5.43 | 10.04 |
 | psola | native | sung | 7.1 | 8.1 | 11.9 | 5.07 | 9.29 |
 | wsola | native | sung | 6.2 | 8.2 | 10.7 | 7.68 | 11.55 |
@@ -363,6 +427,7 @@ the sung take; ms per second of audio. Latest run:
 | signalsmith | native | sung | 3.5 | 5.8 | 9.1 | 7.30 | 10.96 |
 | hnm | native | sung | 6.8 | 6.2 | 10.9 | 5.48 | 9.67 |
 | world | native | sung | 5.7 | 7.7 | 8.3 | 6.14 | 9.97 |
+| whisp | native | sung | 4.8 | 2.5 | 11.8 | 4.92 | 9.02 |
 | lpc-residual-marks | native | sung | 7.0 | 7.0 | 14.7 | 5.29 | 9.35 |
 | psola | segments | midi | 12.9 | 20.4 | 11.8 | 5.09 | 9.74 |
 | wsola | segments | midi | 14.0 | 23.2 | 8.2 | 7.66 | 12.15 |
@@ -373,6 +438,7 @@ the sung take; ms per second of audio. Latest run:
 | signalsmith | segments | midi | 14.6 | 23.2 | 7.1 | 7.30 | 11.53 |
 | hnm | segments | midi | 12.6 | 19.8 | 9.8 | 5.66 | 10.33 |
 | world | segments | midi | 16.0 | 23.6 | 7.3 | 6.37 | 10.77 |
+| whisp | segments | midi | 11.7 | 19.4 | 10.5 | 5.00 | 9.65 |
 | lpc-residual-marks | segments | midi | 13.6 | 20.9 | 13.4 | 5.38 | 9.87 |
 
 The formant-preserving methods stay closest to the sung take's envelope (psola,
@@ -382,9 +448,71 @@ notes (3.7–3.8 cents) and hnm and lpc have the fewest gross errors; on the sun
 target (glides, vibrato) signalsmith is most accurate. lpc loses voicing more
 often than the other methods. Segment mode can't
 follow pitch drift inside a note, so every method lands around 14 cents there.
+whisp is closest to the sung take on the sung target (fewest gross errors,
+lowest envelope and spectral distance of all methods), but on the MIDI target
+it has more gross errors than hnm, lpc and psola (they cluster at the hard note
+steps) and it mismatches voicing a little more often than hnm.
 
 ```sh
 npm run bench:retune -- --out <dir>   # also writes every retuned take as WAV
+```
+
+## Ground-truth benchmark
+
+The synthetic voice can be rendered at any pitch with the same pulse shape,
+formants, vibrato and noise burst, so here every shift has a right answer: the
+same voice synthesised at the target pitch (with fresh noise, so copying the
+input's noise sample for sample earns nothing). `bench/ground-truth.ts` scores
+every method against it: log-spectral and envelope distance to the right
+answer, pitch error, and harmonics-to-noise ratio minus the right answer's
+(negative = rougher than it should be). Inputs: 110 Hz steady, 160 Hz and
+240 Hz with vibrato, each clean and breathy; shifts −12, −7, −3, +3, +7, +12
+st. wsola and pv move formants by design, so their distances are large.
+
+| shifter | shifts | LSD dB | env dB | cents | GPE % | ΔHNR dB |
+|---|---|---|---|---|---|---|
+| psola | down | 8.14 | 3.12 | 9.1 | 0.0 | -1.3 |
+| psola | up | 11.18 | 5.84 | 7.2 | 0.2 | -2.2 |
+| wsola | down | 16.23 | 15.22 | 6.2 | 0.0 | 2.6 |
+| wsola | up | 17.62 | 13.99 | 5.8 | 0.0 | -2.0 |
+| pv | down | 16.93 | 15.97 | 1.5 | 0.0 | 2.1 |
+| pv | up | 17.12 | 13.04 | 0.9 | 0.0 | -2.3 |
+| pv-formant | down | 7.89 | 3.91 | 1.5 | 0.0 | -1.5 |
+| pv-formant | up | 9.15 | 5.25 | 1.0 | 0.0 | 0.2 |
+| lpc | down | 7.20 | 3.01 | 9.6 | 0.4 | -1.7 |
+| lpc | up | 10.11 | 6.07 | 7.6 | 0.4 | -2.9 |
+| pghi | down | 7.49 | 3.49 | 1.0 | 0.1 | -3.6 |
+| pghi | up | 9.33 | 5.28 | 1.1 | 0.0 | -4.7 |
+| signalsmith | down | 11.27 | 4.91 | 3.0 | 0.0 | -2.1 |
+| signalsmith | up | 16.17 | 8.52 | 2.1 | 0.0 | -1.6 |
+| hnm | down | 7.05 | 2.70 | 6.5 | 0.0 | -0.1 |
+| hnm | up | 9.15 | 4.10 | 6.4 | 0.1 | 0.4 |
+| world | down | 8.79 | 2.66 | 1.5 | 0.0 | -0.1 |
+| world | up | 10.61 | 4.33 | 0.8 | 0.1 | 0.6 |
+| whisp | down | 6.49 | 2.19 | 1.1 | 0.0 | -0.3 |
+| whisp | up | 7.46 | 2.89 | 0.9 | 0.1 | 0.4 |
+
+whisp is closest to the right answer in both directions on spectrum and
+envelope, with pitch error as low as the phase vocoders'. The next best are
+world and hnm going down (envelope 2.66 and 2.70 dB) and hnm going up
+(9.15 / 4.10 dB).
+
+What each part of whisp buys (same benchmark, one option changed from the
+defaults, `npm run bench:truth -- --variants`):
+
+| variant | down LSD / env dB | up LSD / env dB | note |
+|---|---|---|---|
+| whisp (defaults) | 6.49 / 2.19 | 7.46 / 2.89 | |
+| phase: 'nearest' (hnm's rule) | 8.55 / 2.96 | 7.56 / 2.93 | phase by harmonic number is the biggest win going down |
+| phase: 'source-filter' | 6.52 / 2.19 | 7.50 / 2.89 | the vocal-tract phase correction changes nothing measurable |
+| warp: false | 6.85 / 2.47 | 9.20 / 4.16 | without warping, 8-period windows smear vibrato and some upward shifts land on the wrong pitch (6.3 % gross errors) |
+| refineF0: false | 7.08 / 2.48 | 9.24 / 4.14 | f0 refinement matters most going up |
+| periods: 4 | 6.63 / 2.31 | 7.50 / 3.02 | |
+| residual: 'pitch-sync' | 6.57 / 2.25 | 7.45 / 3.02 | |
+
+```sh
+npm run bench:truth                      # all methods
+npm run bench:truth -- --variants --by-voice
 ```
 
 ## Benchmark
@@ -430,6 +558,10 @@ placeholders `{in}`, `{out}`, `{st}`, `{ratio}`, `{sr}`:
 * hnm: harmonics are measured one by one (not jointly), so closely spaced
   harmonics of low voices leak into each other; the noise residual keeps any
   harmonic energy the analysis missed at the original pitch.
+* whisp: relies on the f0 track like hnm; at abrupt note steps in a retune
+  curve it makes more gross pitch errors than psola, lpc or hnm (5.0 % vs
+  3.0–4.1 % on the MIDI target); the 8-period window (≈ 73 ms at 110 Hz) blurs
+  fast changes in a low voice; tuned on synthetic voices and one real take.
 * world is about 0.35 s per second of audio; signalsmith's 120 ms blocks smear
   fast pitch changes.
 * Tested on synthetic vowels and one real (synthesised-singer) voice; no listening tests yet.
@@ -461,6 +593,11 @@ placeholders `{in}`, `{out}`, `{st}`, `{ratio}`, `{sr}`:
 * M. Morise, "D4C, a band-aperiodicity estimator for high-quality speech synthesis," *Speech Communication* 84:57–65, 2016.
 * M. Morise, "Harvest: A high-performance fundamental frequency estimator from speech signals," *Proc. Interspeech* 2017, pp. 2321–2325.
 * M. Morise, F. Yokomori, K. Ozawa, "WORLD: a vocoder-based high-quality speech synthesis system for real-time applications," *IEICE Trans. Inf. Syst.* E99-D(7):1877–1884, 2016.
+* L. Weruaga, M. Képesi, "The fan-chirp transform for non-stationary harmonic signals," *Signal Processing* 87(6):1504–1522, 2007.
+* Y. Pantazis, O. Rosec, Y. Stylianou, "Adaptive AM–FM signal decomposition with application to speech analysis," *IEEE Trans. ASLP* 19(2):290–300, 2011.
+* I. Saratxaga, I. Hernaez, D. Erro, E. Navas, J. Sanchez, "Simple representation of signal phase for harmonic speech models," *Electronics Letters* 45(7):381–383, 2009.
+* G. Degottex, D. Erro, "A uniform phase representation for the harmonic model in speech synthesis applications," *EURASIP J. Audio, Speech, and Music Processing* 2014:38.
+* A. V. Oppenheim, R. W. Schafer, *Discrete-Time Signal Processing*, 3rd ed., Pearson, 2010 (ch. 13, cepstrum and minimum phase).
 * L. Nieradzik, SwiftF0, https://github.com/lars76/swift-f0, 2025.
 * P. Boersma, "Accurate short-term analysis of the fundamental frequency and the harmonics-to-noise ratio of a sampled sound," *IFA Proceedings* 17:97–110, 1993.
 * D. J. Hermes, "Measurement of pitch by subharmonic summation," *J. Acoust. Soc. Am.* 83(1):257–264, 1988.
