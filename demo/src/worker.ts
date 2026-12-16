@@ -1,6 +1,6 @@
 /** Runs analysis and pitch shifting off the main thread. */
 
-import { pitchShift, medianVoicedF0, trackF0 } from '../../src/index.ts';
+import { pitchShift, medianVoicedF0, trackF0, OPTION_GROUP } from '../../src/index.ts';
 import { f0Track } from '../../bench/metrics.ts';
 import { melodyF0, retuneCurve } from '../../bench/melody.ts';
 import type { PitchFrames, WorkerRequest, WorkerResponse } from './protocol.ts';
@@ -25,7 +25,12 @@ function handle(req: WorkerRequest): { res: WorkerResponse; transfer: Transferab
     target.kind === 'semitones'
       ? target.semitones
       : retuneCurve(track ?? f0Track(samples, sampleRate), melodyF0(target.melody, sampleRate, samples.length));
-  const output = pitchShift(samples, sampleRate, semitones, { method: req.method, f0: track });
+  const output = pitchShift(samples, sampleRate, semitones, {
+    method: req.method,
+    f0: track,
+    preset: req.settings.preset,
+    [OPTION_GROUP[req.method]]: req.settings.values,
+  });
   const ms = performance.now() - t0;
   let peak = 0;
   for (let i = 0; i < output.length; i++) peak = Math.max(peak, Math.abs(output[i]));

@@ -2,7 +2,7 @@
  * variants.ts — the tunable options of every pitch-shift method, as data:
  * what each option does, its range and default (`METHOD_OPTIONS`), named
  * variants built from them (`METHOD_PRESETS`), and validation
- * (`validatePitchShiftOptions`). `pitchShift()` applies presets and
+ * (`validateMethodOptions`). `pitchShift()` applies presets and
  * validates; the demo builds its controls from the same tables.
  *
  * Every preset only sets options; `'default'` sets none, so it gives exactly
@@ -231,7 +231,7 @@ const PV_COMMON: OptionSpec[] = [
     powerOfTwo: true,
     integer: true,
     unit: 'samples',
-    description: 'Frame length, a power of two. Default ≈ 46 ms (2048 at 44.1 kHz). Larger: cleaner pitch, more smearing in time.',
+    description: 'Frame length, a power of two. Default ≈ 46 ms (2048 at 44.1 kHz). Larger: cleaner pitch, more smearing in time. Should span at least three periods of the lowest pitch.',
   },
   {
     key: 'overlap',
@@ -369,7 +369,7 @@ const LPC_OPTIONS: OptionSpec[] = [
     step: 0.001,
     default: 0.025,
     unit: 's',
-    description: 'LPC analysis window length.',
+    description: 'LPC analysis window length. Should span at least two periods of the lowest pitch.',
   },
   {
     key: 'hopSeconds',
@@ -565,11 +565,11 @@ const HNM_OPTIONS: OptionSpec[] = [
     key: 'maxVoicedFrequency',
     label: 'Max voiced frequency',
     kind: 'number',
-    min: 500,
+    min: 1000,
     max: 24000,
     step: 100,
     unit: 'Hz',
-    description: 'Upper limit of the harmonic part. Default 0.45·sampleRate.',
+    description: 'Upper limit of the harmonic part (above it everything is noise). Default 0.45·sampleRate.',
   },
   {
     key: 'harmonicGain',

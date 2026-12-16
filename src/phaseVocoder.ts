@@ -597,7 +597,8 @@ export function pvShift(
   opts: PhaseVocoderOptions = {},
 ): Float32Array {
   if (typeof ratio === 'number') {
-    if (ratio === 1) return new Float32Array(x);
+    // Unity ratio is a copy, unless the formants are to move.
+    if (ratio === 1 && !(opts.preserveFormants && (opts.formantShift ?? 1) !== 1)) return new Float32Array(x);
     const stretched = pvStretch(x, sampleRate, ratio, opts, ratio);
     return resampleByStep(stretched, ratio, x.length, opts.resample);
   }
