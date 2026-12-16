@@ -26,7 +26,7 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     pros: 'Most accurate pitch on the MIDI target; cheap; natural timbre on clean voice.',
     cons: 'Depends on the pitch marks; noisy or breathy voices turn rough; voicing errors at note edges.',
     stats: [
-      ['Retune error', '3.4 cents, 4.1 % gross'],
+      ['Retune error', '3.8 cents, 4.1 % gross'],
       ['Speed', '≈ 150 ms per s'],
     ],
     source: 'Moulines & Charpentier 1990',
@@ -74,7 +74,7 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     pros: 'Formant envelope kept exactly; clean on vowels.',
     cons: 'Highest voicing error; buzzy on consonants.',
     stats: [
-      ['Retune error', '4.4 cents, 6.2 % gross'],
+      ['Retune error', '3.8 cents, 3.7 % gross'],
       ['Speed', '≈ 175 ms per s'],
     ],
     source: 'Makhoul 1975; Moulines & Laroche 1995',

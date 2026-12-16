@@ -106,7 +106,13 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 
 * **psola**: classic TD-PSOLA. Pitch marks are peak-picked near the period predicted
   from the f0 track (an epoch proxy, not a glottal-closure-instant detector such
-  as DYPSA/SEDREAMS). Grain repetition/skipping follows the nearest analysis mark.
+  as DYPSA/SEDREAMS), then regularised: within a voiced run each mark sits on a
+  grid stepped by the median of the surrounding peak-to-peak intervals, offset
+  by the median of its 9 neighbours' peak-to-grid offsets. Without this the pick
+  flips between two similar peaks of a period, grains are overlap-added up to a
+  third of a period off and the output sounds rough or crackly (4–6 dB lower
+  harmonics-to-noise ratio on the real take). Grain repetition/skipping follows
+  the nearest analysis mark.
 * **wsola / pv**: "time-stretch by r, then resample by 1/r". Both move the formants
   by r (the chipmunk / giant effect). This is the standard textbook construction.
   A pitch curve r(n) uses the time map τ(n) = Σ r(m): synthesis frames analyse
@@ -125,10 +131,12 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
   The correction gain is clamped at +40 dB (`maxEnvelopeGainDb`).
 * **lpc**: residual-excited LPC (LP-PSOLA style). Default residual shifter is PSOLA
   with f0 from the original signal. Its pitch marks are found on the original
-  signal (stable from period to period) and moved onto the residual's excitation
-  pulses by a locally median-smoothed offset. `lpc.marks: 'residual'` finds them
-  on the residual instead (textbook LP-PSOLA); the residual's peaks jitter, which
-  makes large shifts of real voice rough (see the retune benchmark).
+  signal and moved onto the residual's excitation pulses: the offset is the peak
+  of the residual's energy summed over the mark and its 8 neighbours, then
+  median-smoothed (a single noisy residual peak used to pull marks off by up to
+  half a period). `lpc.marks: 'residual'` finds them on the residual instead
+  (textbook LP-PSOLA); with the regularised marks it is now close to the default
+  (fewer voicing errors, a few more gross pitch errors, see the retune benchmark).
   `lpc.residualShifter: 'pv'` uses the phase vocoder instead.
 * **pghi**: pv-formant with the synthesis phases from PGHI instead of phase
   locking. Both phase derivatives come from the analysis phases (centred
@@ -230,9 +238,13 @@ synthesised at the target f0). Also: WAV round trips, LPC identity at ratio 1,
 a 0 → +7 st pitch curve through every method, a constant curve matching the
 constant shift, the real-voice retune below (every method within 10 cents
 median and 20 % gross pitch error of the melody), every f0 tracker on synthetic
-voices (≥ 99 % RPA, < 10 cents median, < 10 % voicing error) the `f0`
-option of `pitchShift`, and bit-identical output from the WebAssembly and
-JavaScript paths for every method and tracker.
+voices (≥ 99 % RPA, < 10 cents median, < 10 % voicing error), the `f0`
+option of `pitchShift`, roughness: PSOLA's pitch marks on the real take
+change by < 10 % of a period from one period to the next (95th percentile), and
+psola and lpc keep the harmonics-to-noise ratio within 3.5 dB of the input at
++5 st on the real take and on noisy synthetic voices (jittery marks cost 4–10 dB),
+and bit-identical output from the WebAssembly and JavaScript paths for every
+method and tracker.
 
 ## Real-voice retune benchmark
 
@@ -257,42 +269,43 @@ the sung take; ms per second of audio. Latest run:
 | shifter | mode | target | cents | GPE % | V/UV vs sung % | env LSD dB | LSD dB |
 |---|---|---|---|---|---|---|---|
 | flat (unshifted) | - | midi | 203.8 | 95.7 | 5.3 | 4.43 | 12.14 |
-| psola | native | midi | 3.4 | 4.1 | 15.4 | 5.73 | 10.21 |
+| psola | native | midi | 3.8 | 4.1 | 11.7 | 5.15 | 9.91 |
 | wsola | native | midi | 7.7 | 15.9 | 9.2 | 7.90 | 12.48 |
 | pv | native | midi | 5.9 | 8.8 | 8.3 | 7.93 | 12.65 |
 | pv-formant | native | midi | 6.2 | 11.9 | 8.0 | 6.86 | 11.64 |
-| lpc | native | midi | 4.4 | 6.2 | 20.5 | 6.37 | 10.48 |
+| lpc | native | midi | 3.8 | 3.7 | 17.8 | 5.72 | 10.11 |
 | pghi | native | midi | 6.5 | 9.4 | 8.1 | 6.26 | 11.15 |
 | signalsmith | native | midi | 3.7 | 7.8 | 10.7 | 7.62 | 11.82 |
 | hnm | native | midi | 3.8 | 3.0 | 9.9 | 5.75 | 10.54 |
 | world | native | midi | 7.6 | 12.1 | 7.0 | 6.68 | 11.23 |
-| lpc-residual-marks | native | midi | 4.6 | 10.8 | 30.2 | 6.70 | 10.69 |
-| psola | native | sung | 6.5 | 7.5 | 16.2 | 5.69 | 9.72 |
+| lpc-residual-marks | native | midi | 4.0 | 5.1 | 13.9 | 5.43 | 10.04 |
+| psola | native | sung | 7.1 | 8.1 | 11.9 | 5.07 | 9.29 |
 | wsola | native | sung | 6.2 | 8.2 | 10.7 | 7.68 | 11.55 |
 | pv | native | sung | 4.9 | 4.5 | 9.5 | 7.51 | 11.48 |
 | pv-formant | native | sung | 4.9 | 5.1 | 9.3 | 6.25 | 10.27 |
-| lpc | native | sung | 6.9 | 7.4 | 21.4 | 6.31 | 9.99 |
+| lpc | native | sung | 6.7 | 7.4 | 18.2 | 5.63 | 9.50 |
 | pghi | native | sung | 5.2 | 5.0 | 9.2 | 5.75 | 9.91 |
 | signalsmith | native | sung | 3.5 | 5.8 | 9.1 | 7.30 | 10.96 |
 | hnm | native | sung | 6.8 | 6.2 | 10.9 | 5.48 | 9.67 |
 | world | native | sung | 5.7 | 7.7 | 8.3 | 6.14 | 9.97 |
-| lpc-residual-marks | native | sung | 6.6 | 10.7 | 31.0 | 6.60 | 10.13 |
-| psola | segments | midi | 14.3 | 21.7 | 12.6 | 5.75 | 10.10 |
+| lpc-residual-marks | native | sung | 7.0 | 7.0 | 14.7 | 5.29 | 9.35 |
+| psola | segments | midi | 12.9 | 20.4 | 11.8 | 5.09 | 9.74 |
 | wsola | segments | midi | 14.0 | 23.2 | 8.2 | 7.66 | 12.15 |
 | pv | segments | midi | 13.8 | 22.3 | 7.7 | 7.61 | 12.31 |
 | pv-formant | segments | midi | 14.2 | 22.9 | 7.6 | 6.60 | 11.28 |
-| lpc | segments | midi | 15.2 | 22.1 | 17.6 | 6.26 | 10.31 |
+| lpc | segments | midi | 13.7 | 20.8 | 15.0 | 5.63 | 9.93 |
 | pghi | segments | midi | 14.1 | 22.4 | 6.4 | 5.96 | 10.76 |
 | signalsmith | segments | midi | 14.6 | 23.2 | 7.1 | 7.30 | 11.53 |
 | hnm | segments | midi | 12.6 | 19.8 | 9.8 | 5.66 | 10.33 |
 | world | segments | midi | 16.0 | 23.6 | 7.3 | 6.37 | 10.77 |
-| lpc-residual-marks | segments | midi | 13.0 | 21.4 | 31.4 | 6.67 | 10.58 |
+| lpc-residual-marks | segments | midi | 13.6 | 20.9 | 13.4 | 5.38 | 9.87 |
 
-The formant-preserving methods stay closest to the sung take's envelope (hnm,
-psola, pghi best); wsola and pv move the formants, as expected. On the MIDI
-target psola is most accurate within notes and hnm has the fewest gross errors;
-on the sung target (glides, vibrato) signalsmith is most accurate. psola and
-lpc lose voicing more often than the frame-based methods. Segment mode can't
+The formant-preserving methods stay closest to the sung take's envelope (psola,
+lpc-residual-marks, hnm best); wsola and pv move the formants, as expected. On
+the MIDI target signalsmith, psola, lpc and hnm are equally accurate within
+notes (3.7–3.8 cents) and hnm and lpc have the fewest gross errors; on the sung
+target (glides, vibrato) signalsmith is most accurate. lpc loses voicing more
+often than the other methods. Segment mode can't
 follow pitch drift inside a note, so every method lands around 14 cents there.
 
 ```sh
@@ -327,7 +340,8 @@ placeholders `{in}`, `{out}`, `{st}`, `{ratio}`, `{sr}`:
 * Offline API only; no streaming/real-time class yet (latencies above are what a port would need).
 * Mono only; stereo input is mixed down.
 * PSOLA/LPC depend on YIN: octave errors or voicing mistakes become audible
-  glitches; pitch marks are peak-picked, not true glottal-closure instants.
+  glitches; pitch marks are peak-picked (then regularised), not true
+  glottal-closure instants.
   Large downward shifts leave gaps between grains (formant ringing truncated),
   the classic PSOLA "buzzy" sound at −12 st.
 * WSOLA and plain PV move formants by design. The PV smears transients
