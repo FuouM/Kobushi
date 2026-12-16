@@ -50,10 +50,9 @@ const NOTE_NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A'
 const BLACK_KEYS = new Set([1, 3, 6, 8, 10]);
 const RULER = 20;
 const GUTTER = 40;
+const WAVE_H_MIN = 24;
 const WAVE_H_MAX = 44;
 const GAP = 6;
-/** From this window width the controls sit beside the algorithm pickers (app.css .kb-lower), so the page can fit one screen. */
-const FIT_MIN_WIDTH = 1400;
 
 const hzToMidi = (f: number) => 69 + 12 * Math.log2(f / 440);
 
@@ -151,11 +150,11 @@ export function createPitchView(opts: {
   const ctx = canvas.getContext('2d')!;
   const font = `11px ${getComputedStyle(document.body).fontFamily}`;
 
-  // ── Geometry ──
+  // ── Geometry ── (the canvas fills .kb-pv-canvas, whose size the page CSS sets)
   let W = 0;
-  let pitchH = 280;
+  let H = 0;
+  let pitchH = 0;
   let waveH = WAVE_H_MAX;
-  const height = () => RULER + pitchH + (shown.waves ? GAP + 2 * waveH + GAP : 0);
   const xOf = (t: number) => GUTTER + (t / data.duration) * (W - GUTTER - 4);
   const tOf = (x: number) => Math.max(0, Math.min(data.duration, ((x - GUTTER) / (W - GUTTER - 4)) * data.duration));
   const rowH = () => pitchH / (range.hi - range.lo);
@@ -201,35 +200,16 @@ export function createPitchView(opts: {
     range = { lo, hi };
   }
 
-  function applySize(): void {
-    const dpr = window.devicePixelRatio || 1;
-    const H = height();
-    canvas.width = Math.round(W * dpr);
-    canvas.height = Math.round(H * dpr);
-    canvas.style.height = `${H}px`;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  }
-
-  /**
-   * Full size on small screens. On wide ones, shrink the pitch lane (down to
-   * 170 px), then the two waveform lanes (down to 24 px each), so the whole
-   * page fits the window.
-   */
+  /** Lanes from the box size: each waveform lane gets 12 % of the height (24–44 px), the pitch lane the rest. */
   function resize(): void {
     W = wrap.clientWidth;
-    pitchH = W < 600 ? 240 : 300;
-    waveH = WAVE_H_MAX;
-    applySize();
-    if (window.innerWidth >= FIT_MIN_WIDTH) {
-      let overflow = document.documentElement.scrollHeight - window.innerHeight;
-      if (overflow > 0) {
-        const cut = Math.min(overflow, pitchH - 170);
-        pitchH -= cut;
-        overflow -= cut;
-        if (overflow > 0 && shown.waves) waveH = Math.max(24, waveH - Math.ceil(overflow / 2));
-        applySize();
-      }
-    }
+    H = wrap.clientHeight;
+    waveH = Math.round(Math.min(WAVE_H_MAX, Math.max(WAVE_H_MIN, (H - RULER) * 0.12)));
+    pitchH = Math.max(0, H - RULER - (shown.waves ? GAP + 2 * waveH + GAP : 0));
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     draw();
   }
 
@@ -287,8 +267,7 @@ export function createPitchView(opts: {
   }
 
   function draw(): void {
-    if (W === 0 || !colors.bg) return;
-    const H = height();
+    if (W === 0 || H === 0 || !colors.bg) return;
     ctx.font = font;
     ctx.clearRect(0, 0, W, H);
     ctx.fillStyle = colors.bg;
@@ -516,11 +495,9 @@ export function createPitchView(opts: {
   canvas.addEventListener('pointerup', end);
   canvas.addEventListener('pointercancel', end);
 
-  // Refit when the width, the window or the rest of the page changes. resize()
-  // is idempotent for a given page, so observing the body does not loop.
-  const ro = new ResizeObserver(resize);
-  ro.observe(wrap);
-  ro.observe(document.body);
+  // Refit when the box changes size; the window's resize also catches a new
+  // devicePixelRatio (zoom, moving to another screen).
+  new ResizeObserver(resize).observe(wrap);
   window.addEventListener('resize', resize);
 
   return {
@@ -535,8 +512,7 @@ export function createPitchView(opts: {
             ? 'Drag up or down in the pitch lane to change the shift. '
             : '') + 'Click or drag elsewhere to seek, Space to play or pause.';
       if (!drag) computeRange();
-      if (canvas.height / (window.devicePixelRatio || 1) !== height()) resize();
-      else draw();
+      draw();
     },
     setColors(c) {
       colors = c;

@@ -1,12 +1,101 @@
 @layer app {
+  /* Desktop: the page is the window. The pitch view (stage) takes the free
+     space and the controls sit in a sidebar that scrolls on its own; the
+     document itself never scrolls. */
   .kb-main {
-    max-width: 1800px;
-    margin: 0 auto;
-    padding: var(--sw-space-5, 16px);
+    box-sizing: border-box;
+    height: 100dvh;
+    padding: var(--sw-space-3, 8px) var(--sw-space-4, 12px);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(320px, 28vw, 460px);
+    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-areas:
+      'head head'
+      'stage side';
+    gap: var(--sw-space-2, 4px) var(--sw-space-4, 12px);
+    min-width: 0;
+  }
+  .kb-header {
+    grid-area: head;
+  }
+  .kb-stage {
+    grid-area: stage;
     display: flex;
     flex-direction: column;
-    gap: var(--sw-space-4, 12px);
+    gap: var(--sw-space-2, 4px);
+    min-height: 0;
+    /* Only when the window is shorter than the view's minimum. */
+    overflow-y: auto;
+  }
+  .kb-stage > .group-box {
+    flex: 1 0 auto;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .kb-stage > .group-box > .group-box-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sw-space-2, 4px);
+    min-height: 0;
+  }
+  .kb-stage .kb-pv {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sw-space-2, 4px);
+    min-height: 0;
+  }
+  .kb-stage .kb-pv-canvas {
+    flex: 1;
+    min-height: 200px;
+  }
+  .kb-side {
+    grid-area: side;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sw-space-3, 8px);
+    min-height: 0;
+    overflow-y: auto;
+    /* Room for the group-box titles, which sit 9px above each box. */
+    padding: 2px 4px 2px 0;
+    scrollbar-gutter: stable;
+  }
+  .kb-side > .group-box {
+    flex: none;
     min-width: 0;
+  }
+  .kb-algo-box {
+    container-type: inline-size;
+  }
+  .kb-algo-box .ds-subtabs {
+    margin-bottom: var(--sw-space-3, 8px);
+  }
+
+  /* Mobile: one column in document flow; the pitch view gets a fixed share of the screen. */
+  [data-layout^="mobile"] .kb-main {
+    height: auto;
+    display: flex;
+    flex-direction: column;
+    padding: var(--sw-space-3, 8px);
+    gap: var(--sw-space-3, 8px);
+  }
+  /* The footer joins the page's column so it can go last. */
+  [data-layout^="mobile"] .kb-stage {
+    display: contents;
+  }
+  [data-layout^="mobile"] .kb-side {
+    overflow: visible;
+    padding: 0;
+  }
+  [data-layout^="mobile"] .kb-stage .kb-pv-canvas {
+    flex: none;
+    height: clamp(260px, 50svh, 440px);
+    min-height: 0;
+  }
+  [data-layout^="mobile"] .kb-footer {
+    order: 1;
   }
   /* Components set display: flex/grid, which would override the hidden attribute. */
   .kb-main [hidden] {
@@ -19,33 +108,23 @@
   .kb-header {
     display: flex;
     flex-wrap: wrap;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
-    gap: var(--sw-space-4, 12px);
+    gap: var(--sw-space-2, 4px) var(--sw-space-4, 12px);
+  }
+  .kb-header > div {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    column-gap: var(--sw-space-4, 12px);
+    min-width: 0;
   }
   .kb-title {
     margin: 0;
     font-size: var(--font-lg, 18px);
   }
   .kb-sub {
-    margin: 2px 0 0;
-  }
-
-  /* Source and Shift side by side on wide screens, stacked below 900px. */
-  .kb-controls {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
-    gap: var(--sw-space-4, 12px);
-    align-items: start;
-  }
-  @media (max-width: 900px) {
-    .kb-controls {
-      grid-template-columns: minmax(0, 1fr);
-    }
-  }
-  .kb-controls > .group-box {
     margin: 0;
-    min-width: 0;
   }
   .group-box > * + * {
     margin-top: var(--sw-space-3, 8px);
@@ -53,46 +132,14 @@
   .kb-info {
     overflow-wrap: anywhere;
   }
-  /* Below the pitch view: Source + Shift, then Algorithms; side by side on wide screens. */
-  .kb-lower {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--sw-space-4, 12px);
-    align-items: start;
-  }
-  .kb-lower > .group-box {
-    margin: 0;
-    min-width: 0;
-  }
-  @media (min-width: 1400px) {
-    .kb-lower {
-      grid-template-columns: minmax(340px, 0.7fr) minmax(0, 2fr);
-    }
-    .kb-lower .kb-controls {
-      grid-template-columns: minmax(0, 1fr);
-    }
-  }
-  /* Algorithms: shifter and tracker pickers side by side when there is room. */
-  .kb-algos {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr));
-    gap: var(--sw-space-4, 12px);
-  }
-  .kb-algo {
-    container-type: inline-size;
-    min-width: 0;
-  }
-  .kb-algo > * + * {
-    margin-top: var(--sw-space-2, 4px);
-  }
-  /* Choice list + details (TODO(soulwindow): list primitive). */
+  /* Choice list + details side by side when the sidebar is wide enough (TODO(soulwindow): list primitive). */
   .kb-choice {
     display: grid;
     grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
     gap: var(--sw-space-3, 8px);
     align-items: start;
   }
-  @container (max-width: 440px) {
+  @container (max-width: 520px) {
     .kb-choice {
       grid-template-columns: minmax(0, 1fr);
     }
@@ -166,8 +213,24 @@
     min-width: 0;
     max-width: 100%;
   }
+  /* The slider takes what the row leaves, up to 240px. */
+  .ds-settings-row-control:has(.kb-st-row) {
+    flex: 1 1 160px;
+    justify-content: flex-end;
+  }
+  .kb-st-row {
+    flex: 1;
+    min-width: 0;
+    justify-content: flex-end;
+  }
   .kb-range {
-    width: min(240px, 50vw);
+    flex: 1;
+    min-width: 0;
+    max-width: 240px;
+  }
+  /* The sidebar is narrower than SoulWindow's 180px label minimum plus a control. */
+  .kb-side .ds-settings-row-label {
+    min-width: 7em;
   }
   .kb-st {
     min-width: 4.5em;
@@ -212,6 +275,7 @@
   }
   .kb-footer {
     margin: 0;
+    font-size: var(--font-xs, 11px);
   }
 
   /* Pitch view */
@@ -227,19 +291,25 @@
     margin-right: 4px;
     vertical-align: middle;
   }
+  /* The canvas is drawn to this box's size (pitch-view.ts), so it must not size the box. */
   .kb-pv-canvas {
+    position: relative;
     width: 100%;
     min-width: 0;
     border: 1px solid var(--tl-lane-border);
   }
   .kb-pv-canvas canvas {
+    position: absolute;
+    inset: 0;
     display: block;
     width: 100%;
+    height: 100%;
     touch-action: none;
   }
   .kb-players {
+    flex: none;
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
     gap: var(--sw-space-3, 8px) var(--sw-space-4, 12px);
   }
   .kb-player {
@@ -273,14 +343,11 @@
     margin-top: 2px;
   }
 
-  [data-layout^="mobile"] .kb-main {
-    padding: var(--sw-space-3, 8px);
-  }
   [data-layout^="mobile"] .ds-settings-row {
     flex-direction: column;
     align-items: stretch;
   }
   [data-layout^="mobile"] .kb-range {
-    width: 100%;
+    max-width: none;
   }
 }

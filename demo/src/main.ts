@@ -186,7 +186,7 @@ stSlider.addEventListener('input', () => {
   syncTarget();
 });
 stSlider.addEventListener('change', () => autoRender());
-const semitoneRow = settingsRow('Semitones', h('div', { className: 'sw-row sw-gap-3' }, stSlider, stLabel));
+const semitoneRow = settingsRow('Semitones', h('div', { className: 'sw-row sw-gap-3 kb-st-row' }, stSlider, stLabel));
 
 const limitInput = h('input', { type: 'number', min: '0', step: '5', value: '30', className: 'input-field kb-limit' });
 let autoOn = true;
@@ -322,30 +322,59 @@ function tick(): void {
 const footer = h(
   'p',
   { className: 'ds-muted kb-footer' },
-  'Sources for each method and tracker are listed beside it above. Ports: WORLD (M. Morise, BSD-3), Signalsmith Stretch ' +
+  'Sources for each method and tracker are listed in its details. Ports: WORLD (M. Morise, BSD-3), Signalsmith Stretch ' +
     '(Signalsmith Audio, MIT), SwiftF0 model (L. Nieradzik, MIT); see THIRD_PARTY_NOTICES.md. Sample voice: Kasane Teto. ',
   h('a', { href: 'https://github.com/FuouM/Kobushi' }, 'Source on GitHub'),
 );
 
-const algoBox = v.groupBox({ title: 'Algorithms', icon: 'cpu' });
-const picker = (label: string, el: HTMLElement) =>
-  h('section', { className: 'kb-algo' }, h('div', { className: 'ds-label' }, label), el);
-algoBox.body.append(h('div', { className: 'kb-algos' }, picker('Pitch shifter', methodList.el), picker('Pitch tracker', f0List.el)));
-const optionsBox = v.groupBox({ title: 'Shifter options', icon: 'sliders2' });
-optionsBox.body.append(optionsPanel.el);
+// Algorithms: one tab each for the shifter, its options and the tracker (`.ds-subtabs` markup).
+const algoTabs: { id: string; text: string; icon: string; panel: HTMLElement }[] = [
+  { id: 'shifter', text: 'Shifter', icon: 'soundwave', panel: methodList.el },
+  { id: 'options', text: 'Options', icon: 'sliders2', panel: optionsPanel.el },
+  { id: 'tracker', text: 'Tracker', icon: 'graph-up', panel: f0List.el },
+];
+const tabRow = h('div', { className: 'ds-subtabs-left' });
+tabRow.setAttribute('role', 'tablist');
+tabRow.setAttribute('aria-label', 'Algorithms');
+const tabButtons = algoTabs.map((t) => {
+  const b = h('button', { type: 'button', className: 'win-button ds-subtab', id: `kb-tab-${t.id}` }, v.iconText(t.icon, t.text));
+  b.setAttribute('role', 'tab');
+  b.setAttribute('aria-controls', `kb-panel-${t.id}`);
+  t.panel.id = `kb-panel-${t.id}`;
+  t.panel.setAttribute('role', 'tabpanel');
+  t.panel.setAttribute('aria-labelledby', b.id);
+  b.addEventListener('click', () => selectTab(t.id));
+  tabRow.append(b);
+  return b;
+});
+function selectTab(id: string): void {
+  algoTabs.forEach((t, i) => {
+    const on = t.id === id;
+    tabButtons[i].classList.toggle('active', on);
+    tabButtons[i].setAttribute('aria-selected', String(on));
+    tabButtons[i].tabIndex = on ? 0 : -1;
+    t.panel.hidden = !on;
+  });
+}
+tabRow.addEventListener('keydown', (ev) => {
+  const step = ev.key === 'ArrowRight' ? 1 : ev.key === 'ArrowLeft' ? -1 : 0;
+  if (step === 0) return;
+  ev.preventDefault();
+  const i = (tabButtons.findIndex((b) => b.classList.contains('active')) + step + algoTabs.length) % algoTabs.length;
+  selectTab(algoTabs[i].id);
+  tabButtons[i].focus();
+});
+selectTab('shifter');
+
+const algoBox = v.groupBox({ title: 'Algorithms', icon: 'cpu', class: 'kb-algo-box' });
+algoBox.body.append(h('div', { className: 'ds-subtabs' }, tabRow), ...algoTabs.map((t) => t.panel));
 
 const main = h(
   'main',
   { className: 'kb-main' },
   header,
-  viewBox.root,
-  h(
-    'div',
-    { className: 'kb-lower' },
-    h('div', { className: 'kb-controls' }, sourceBox.root, shiftBox.root, optionsBox.root),
-    algoBox.root,
-  ),
-  footer,
+  h('div', { className: 'kb-stage' }, viewBox.root, footer),
+  h('aside', { className: 'kb-side' }, sourceBox.root, shiftBox.root, algoBox.root),
 );
 document.getElementById('app')!.append(main);
 applyColors();
