@@ -75,27 +75,44 @@ export function forwardReal(x: ArrayLike<number>, size: number, length = Math.mi
   const h = size / 2;
   const zr = new Float64Array(h);
   const zi = new Float64Array(h);
-  for (let n = 0; 2 * n < length; n++) {
-    zr[n] = x[2 * n];
-    if (2 * n + 1 < length) zi[n] = x[2 * n + 1];
+  const pairs = length >> 1;
+  if (x instanceof Float64Array) {
+    for (let n = 0; n < pairs; n++) {
+      zr[n] = x[2 * n];
+      zi[n] = x[2 * n + 1];
+    }
+  } else if (x instanceof Float32Array) {
+    for (let n = 0; n < pairs; n++) {
+      zr[n] = x[2 * n];
+      zi[n] = x[2 * n + 1];
+    }
+  } else {
+    for (let n = 0; n < pairs; n++) {
+      zr[n] = x[2 * n];
+      zi[n] = x[2 * n + 1];
+    }
   }
+  if (length & 1) zr[pairs] = x[length - 1];
   getFFT(h).forward(zr, zi);
   const { c, s } = twiddles(size);
   const re = new Float64Array(h + 1);
   const im = new Float64Array(h + 1);
-  for (let k = 0; k <= h; k++) {
-    const a = k % h;
-    const b = (h - k) % h;
-    // E = (Z[k] + conj Z[h−k]) / 2, O = (Z[k] − conj Z[h−k]) / (2i)
-    const er = (zr[a] + zr[b]) / 2;
-    const ei = (zi[a] - zi[b]) / 2;
-    const or = (zi[a] + zi[b]) / 2;
-    const oi = -(zr[a] - zr[b]) / 2;
-    // X[k] = E + e^{−2πik/size}·O
-    re[k] = er + c[k] * or + s[k] * oi;
-    im[k] = ei + c[k] * oi - s[k] * or;
-  }
+  // Bins 0 and h both read Z[0] (k mod h = 0).
+  unpack(zr[0], zi[0], zr[0], zi[0], c[0], s[0], re, im, 0);
+  for (let k = 1; k < h; k++) unpack(zr[k], zi[k], zr[h - k], zi[h - k], c[k], s[k], re, im, k);
+  unpack(zr[0], zi[0], zr[0], zi[0], c[h], s[h], re, im, h);
   return { re, im };
+}
+
+function unpack(ar: number, ai: number, br: number, bi: number, c: number, s: number, re: Float64Array, im: Float64Array, k: number): void {
+  // E = (Z[k] + conj Z[h−k]) / 2, O = (Z[k] − conj Z[h−k]) / (2i)
+  const er = (ar + br) / 2;
+  const ei = (ai - bi) / 2;
+  const or = (ai + bi) / 2;
+  const oi = -(ar - br) / 2;
+  // X[k] = E + e^{−2πik/size}·O
+  re[k] = er + c * or + s * oi;
+  im[k] = ei + c * oi - s * or;
 }
 
 /** WORLD/FFTW c2r: unnormalised inverse of a Hermitian half spectrum; returns `size` samples. */

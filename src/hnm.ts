@@ -155,25 +155,69 @@ function synthesise(
   params: (i: number) => { amp: Float64Array; offset: Float64Array },
 ): Float64Array {
   const y = new Float64Array(L);
-  const phi = new Float64Array(hop);
+  // Per-harmonic state for one frame: amplitude ramp and the rotating phasor
+  // e^{i(o0 + dO·t)}, advanced by e^{i·dO/hop} each sample.
+  let cap = 0;
+  let a0 = new Float64Array(0);
+  let da = new Float64Array(0);
+  let cr = new Float64Array(0);
+  let ci = new Float64Array(0);
+  let rr = new Float64Array(0);
+  let ri = new Float64Array(0);
   let cur = params(0);
   for (let i = 0; i + 1 < nFrames; i++) {
     const next = params(i + 1);
     const K = Math.max(cur.amp.length, next.amp.length);
-    const a0 = i * hop;
-    const end = Math.min(L, a0 + hop);
-    if (K > 0) for (let n = a0; n < end; n++) phi[n - a0] = fund(i, n - a0);
+    const start = i * hop;
+    const end = Math.min(L, start + hop);
+    if (K > cap) {
+      cap = K;
+      a0 = new Float64Array(K);
+      da = new Float64Array(K);
+      cr = new Float64Array(K);
+      ci = new Float64Array(K);
+      rr = new Float64Array(K);
+      ri = new Float64Array(K);
+    }
+    let kMax = 0;
     for (let k = 1; k <= K; k++) {
       const A0 = k <= cur.amp.length ? cur.amp[k - 1] : 0;
       const A1 = k <= next.amp.length ? next.amp[k - 1] : 0;
-      if (A0 === 0 && A1 === 0) continue;
       const o0 = k <= cur.offset.length ? cur.offset[k - 1] : k <= next.offset.length ? next.offset[k - 1] : 0;
       const o1 = k <= next.offset.length ? next.offset[k - 1] : o0;
       const dO = wrap(o1 - o0);
-      for (let n = a0; n < end; n++) {
-        const t = (n - a0) / hop;
-        y[n] += (A0 + (A1 - A0) * t) * Math.cos(k * phi[n - a0] + o0 + dO * t);
+      a0[k - 1] = A0;
+      da[k - 1] = (A1 - A0) / hop;
+      cr[k - 1] = Math.cos(o0);
+      ci[k - 1] = Math.sin(o0);
+      rr[k - 1] = Math.cos(dO / hop);
+      ri[k - 1] = Math.sin(dO / hop);
+      if (A0 !== 0 || A1 !== 0) kMax = k;
+    }
+    if (kMax === 0) {
+      cur = next;
+      continue;
+    }
+    for (let n = start; n < end; n++) {
+      const t = n - start;
+      const phi = fund(i, t);
+      // cos(kφ + θk) summed over k, with e^{ikφ} by repeated rotation.
+      const c1 = Math.cos(phi);
+      const s1 = Math.sin(phi);
+      let ck = c1;
+      let sk = s1;
+      let acc = 0;
+      for (let k = 0; k < kMax; k++) {
+        const amp = a0[k] + da[k] * t;
+        acc += amp * (ck * cr[k] - sk * ci[k]);
+        const c = ck * c1 - sk * s1;
+        sk = sk * c1 + ck * s1;
+        ck = c;
+        const r = cr[k] * rr[k] - ci[k] * ri[k];
+        ci[k] = ci[k] * rr[k] + cr[k] * ri[k];
+        cr[k] = r;
       }
+      y[n] += acc;
     }
     cur = next;
   }

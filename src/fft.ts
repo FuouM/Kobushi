@@ -1,62 +1,114 @@
 /**
- * fft.ts — radix-2 complex FFT / IFFT with precomputed twiddles, plus small
+ * fft.ts — complex FFT / IFFT with precomputed twiddles, plus small
  * real-signal helpers and analysis windows.
  *
- * Algorithm: iterative decimation-in-time Cooley–Tukey.
+ * Algorithm: iterative decimation-in-time Cooley–Tukey, radix 4 (with one
+ * radix-2 stage first when log2 N is odd).
  *   J. W. Cooley and J. W. Tukey, "An algorithm for the machine calculation of
  *   complex Fourier series," Mathematics of Computation, 19(90):297–301, 1965.
  *
  * All transforms operate in place on split real/imaginary Float64Arrays.
  * `inverse` includes the 1/N scale, so inverse(forward(x)) === x.
+ *
+ * From N = 64 up the transform runs in a WebAssembly SIMD kernel when the
+ * runtime supports it (see wasm/kernels.ts); the kernel does the same
+ * arithmetic in the same order, so both paths give identical results.
  */
+
+import { heapF64, kernels, permanentF64, permanentU32, scratch } from './wasm/runtime.ts';
+
+/** Smallest size handed to the WebAssembly kernel (copying costs more below). */
+const WASM_MIN_SIZE = 64;
+
+/** Twiddle and bit-reversal tables in kernel memory, per size. */
+const wasmTables = new Map<number, { tw: number; rev: number }>();
 
 /** Complex FFT of a fixed power-of-two size. Reuse one instance per size. */
 export class FFT {
   readonly size: number;
-  private readonly cosTable: Float64Array;
-  private readonly sinTable: Float64Array;
+  private readonly log2: number;
   private readonly rev: Uint32Array;
+  /** Per radix-4 stage of quarter-length q: for k < q, W^k and W^2k of length 4q, as (re, im) pairs. */
+  private readonly tw: Float64Array;
 
   constructor(size: number) {
     if (!isPowerOfTwo(size)) {
       throw new Error(`FFT size must be a power of two, got ${size}`);
     }
     this.size = size;
-    const half = size >> 1;
-    this.cosTable = new Float64Array(half);
-    this.sinTable = new Float64Array(half);
-    for (let i = 0; i < half; i++) {
-      const a = (-2 * Math.PI * i) / size;
-      this.cosTable[i] = Math.cos(a);
-      this.sinTable[i] = Math.sin(a);
-    }
-    // Bit-reversal permutation table.
-    this.rev = new Uint32Array(size);
     let bits = 0;
     while (1 << bits < size) bits++;
+    this.log2 = bits;
+    // Bit-reversal permutation table.
+    this.rev = new Uint32Array(size);
     for (let i = 0; i < size; i++) {
       let r = 0;
       for (let b = 0; b < bits; b++) r |= ((i >> b) & 1) << (bits - 1 - b);
       this.rev[i] = r;
     }
+    const tw: number[] = [];
+    for (let q = bits & 1 ? 2 : 1; q < size; q *= 4) {
+      for (let k = 0; k < q; k++) {
+        for (let m = 1; m <= 2; m++) {
+          const a = (-2 * Math.PI * k * m) / (4 * q);
+          tw.push(Math.cos(a), Math.sin(a));
+        }
+      }
+    }
+    this.tw = new Float64Array(tw);
   }
 
   /** In-place forward transform: X[k] = sum_n x[n] e^{-2πikn/N}. */
   forward(re: Float64Array, im: Float64Array): void {
-    this.transform(re, im, false);
+    this.transform(re, im, 1, 1);
   }
 
   /** In-place inverse transform, scaled by 1/N. */
   inverse(re: Float64Array, im: Float64Array): void {
-    this.transform(re, im, true);
-    const s = 1 / this.size;
-    for (let i = 0; i < this.size; i++) {
-      re[i] *= s;
-      im[i] *= s;
+    this.transform(re, im, -1, 1 / this.size);
+  }
+
+  private transform(re: Float64Array, im: Float64Array, sg: number, scale: number): void {
+    const n = this.size;
+    const k = n >= WASM_MIN_SIZE ? kernels() : null;
+    if (k) {
+      let t = wasmTables.get(n);
+      if (!t) {
+        t = { tw: permanentF64(this.tw), rev: permanentU32(this.rev) };
+        wasmTables.set(n, t);
+      }
+      const z = scratch(16 * n);
+      let h = heapF64();
+      const o = z / 8;
+      for (let i = 0; i < n; i++) {
+        h[o + 2 * i] = re[i];
+        h[o + 2 * i + 1] = im[i];
+      }
+      k.fft(z, t.tw, t.rev, n, this.log2, sg);
+      h = heapF64();
+      if (scale === 1) {
+        for (let i = 0; i < n; i++) {
+          re[i] = h[o + 2 * i];
+          im[i] = h[o + 2 * i + 1];
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          re[i] = h[o + 2 * i] * scale;
+          im[i] = h[o + 2 * i + 1] * scale;
+        }
+      }
+      return;
+    }
+    this.transformJs(re, im, sg);
+    if (scale !== 1) {
+      for (let i = 0; i < n; i++) {
+        re[i] *= scale;
+        im[i] *= scale;
+      }
     }
   }
 
-  private transform(re: Float64Array, im: Float64Array, inv: boolean): void {
+  private transformJs(re: Float64Array, im: Float64Array, sg: number): void {
     const n = this.size;
     const rev = this.rev;
     for (let i = 0; i < n; i++) {
@@ -70,26 +122,68 @@ export class FFT {
         im[j] = t;
       }
     }
-    const cosT = this.cosTable;
-    const sinT = this.sinTable;
-    const sign = inv ? -1 : 1;
-    for (let len = 2; len <= n; len <<= 1) {
-      const halfLen = len >> 1;
-      const step = n / len;
-      for (let start = 0; start < n; start += len) {
-        for (let k = 0; k < halfLen; k++) {
-          const wr = cosT[k * step];
-          const wi = sign * sinT[k * step];
-          const a = start + k;
-          const b = a + halfLen;
-          const xr = re[b] * wr - im[b] * wi;
-          const xi = re[b] * wi + im[b] * wr;
-          re[b] = re[a] - xr;
-          im[b] = im[a] - xi;
-          re[a] += xr;
-          im[a] += xi;
+    let q = 1;
+    if (this.log2 & 1) {
+      for (let a = 0; a < n; a += 2) {
+        const xr = re[a + 1];
+        const xi = im[a + 1];
+        re[a + 1] = re[a] - xr;
+        im[a + 1] = im[a] - xi;
+        re[a] += xr;
+        im[a] += xi;
+      }
+      q = 2;
+    }
+    const tw = this.tw;
+    let off = 0;
+    for (; q < n; q *= 4) {
+      const L = 4 * q;
+      for (let s = 0; s < n; s += L) {
+        for (let k = 0; k < q; k++) {
+          const o = off + 4 * k;
+          const w1r = tw[o];
+          const w1i = sg * tw[o + 1];
+          const w2r = tw[o + 2];
+          const w2i = sg * tw[o + 3];
+          const i0 = s + k;
+          const i1 = i0 + q;
+          const i2 = i1 + q;
+          const i3 = i2 + q;
+          // Two radix-2 butterflies of length 2q (twiddle W_{2q}^k = w2) …
+          const ar = re[i0];
+          const ai = im[i0];
+          const br = re[i1] * w2r - im[i1] * w2i;
+          const bi = re[i1] * w2i + im[i1] * w2r;
+          const cr = re[i2];
+          const ci = im[i2];
+          const dr = re[i3] * w2r - im[i3] * w2i;
+          const di = re[i3] * w2i + im[i3] * w2r;
+          const e0r = ar + br;
+          const e0i = ai + bi;
+          const e1r = ar - br;
+          const e1i = ai - bi;
+          const f0r = cr + dr;
+          const f0i = ci + di;
+          const f1r = cr - dr;
+          const f1i = ci - di;
+          // … then one of length 4q: W_{4q}^k = w1, and W_{4q}^{k+q} = ∓i·w1.
+          const g0r = f0r * w1r - f0i * w1i;
+          const g0i = f0r * w1i + f0i * w1r;
+          const h1r = f1r * w1r - f1i * w1i;
+          const h1i = f1r * w1i + f1i * w1r;
+          const g1r = sg * h1i;
+          const g1i = -sg * h1r;
+          re[i0] = e0r + g0r;
+          im[i0] = e0i + g0i;
+          re[i2] = e0r - g0r;
+          im[i2] = e0i - g0i;
+          re[i1] = e1r + g1r;
+          im[i1] = e1i + g1i;
+          re[i3] = e1r - g1r;
+          im[i3] = e1i - g1i;
         }
       }
+      off += 4 * q;
     }
   }
 }

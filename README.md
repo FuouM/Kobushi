@@ -63,6 +63,7 @@ npm run build             # tsc → dist/ (.js, .d.ts, source maps)
 npm run check             # all three
 npm run bench -- --data synthetic
 npm run bench:retune      # real-voice retune benchmark (all methods, fixture below)
+npm run bench:speed       # ms per second of audio for every method (-- --js for the JavaScript path)
 node --experimental-strip-types --no-warnings bench/f0.ts [--vocadito <dir>]   # f0 tracker benchmark
 npm run demo              # Vite dev server for demo/ (run `npm install` in demo/ first)
 ```
@@ -70,7 +71,7 @@ npm run demo              # Vite dev server for demo/ (run `npm install` in demo
 `KOBUSHI_AUDIO_DIR=<dir> npm test` writes every test input and output as WAV for listening.
 
 ```text
-src/       the library (src/cli.ts is the CLI)
+src/       the library (src/cli.ts is the CLI; src/wasm/ holds the WebAssembly SIMD kernels)
 test/      node:test suites + shared signals and measurements; fixtures/ holds the real-voice sample
 bench/     benchmark harnesses (synthetic / WAV folders, real-voice retune) and scoring
 scripts/   bake-midi.ts: MIDI melody → note list JSON, aligned to a sung take;
@@ -173,35 +174,55 @@ port would need:
 | hnm | f0 look-ahead + half a 4-period window + one 5 ms frame | ≈ 45 ms at 100 Hz |
 | world | Harvest filters the whole signal at once | not streamable as ported |
 
-Wall-clock cost on the real-voice retune (Node 22, single thread, ms per second
-of 44.1 kHz audio): psola 153, wsola 118, pv 143, pv-formant 187, lpc 174,
-pghi 203, signalsmith 217, hnm 265, world 1164 (WORLD's Harvest and D4C are
-the slow parts).
+Wall-clock cost: see [Speed](#speed).
 
-## Pitch trackers (is YIN good enough?)
+## Speed
 
-`bench/f0.ts` runs every tracker with the same search range (60–800 Hz) on
-synthetic voices with exact f0, the fixture's two takes, and optionally
-Vocadito (Bittner et al. 2021, CC BY 4.0, 40 solo vocal tracks with f0
-annotations; download from https://zenodo.org/records/5578807 and pass
-`--vocadito <dir>`). Scores: raw pitch accuracy (within 50 cents), raw chroma
-accuracy (octave errors forgiven), median |cents| over reference-voiced
-frames, voicing error, ms per second of audio. Vocadito:
+The hot loops run in small WebAssembly SIMD kernels when the runtime supports
+them, with the plain JavaScript loops as the fallback:
 
-| tracker | RPA % | RCA % | cents | V/UV % | ms/s |
-|---|---|---|---|---|---|
-| yin | 94.7 | 95.9 | 5.8 | 7.4 | 49 |
-| swiftf0 | 98.1 | 98.2 | 3.9 | 5.2 | 525 |
-| ac | 96.7 | 98.8 | 1.9 | 8.7 | 70 |
-| shs | 97.8 | 98.1 | 3.1 | 5.8 | 19 |
-| harvest | 97.5 | 97.5 | 2.4 | 18.2 | 864 |
+- **FFT** (every method): radix-4 transform, in a SIMD kernel from N = 64 up.
+- **SwiftF0**: the network's convolutions and matrix products.
+- **HNM**: harmonic synthesis sums each frame's harmonics with a rotating
+  phasor instead of one `cos` per harmonic per sample (JavaScript, both paths).
 
-YIN is the least accurate of the five on real singing: it misses about 1 in 19
-voiced frames, against 1 in 50 for SwiftF0. SHS is nearly as good as SwiftF0
-and the fastest; ac has the smallest error within a note but more octave
-errors; Harvest calls a lot of breath voiced. On the synthetic voices every
-tracker is ≥ 99.6 % RPA. On the Teto takes all score 77–79 % against the
-notes: the singer, not the tracker, is off the note in those frames.
+The kernels are written in TypeScript (`src/wasm/kernels.ts`) and assembled
+into a ~1.3 KB module at first use by a tiny encoder (`src/wasm/emit.ts`), so
+there is no toolchain, no build step and no binary in the repository. They do
+the same arithmetic in the same order as the JavaScript loops, without fused
+multiply-add, so **both paths give bit-identical output** (checked by
+`test/acceleration.test.ts` for every method and tracker). The API stays
+synchronous; nothing needs initialising.
+
+`setAcceleration('js' | 'wasm' | 'auto')` picks the path (`auto`, the
+default, uses WebAssembly when it works); `getAcceleration()` says which one
+is active. Without WebAssembly SIMD, or under a Content-Security-Policy that
+blocks WebAssembly (it needs `'wasm-unsafe-eval'`), everything runs in
+JavaScript.
+
+ms per second of audio, real-voice fixture, +4 st, Node 22, one core of a
+4-core Xeon (`npm run bench:speed`, `-- --js` for the JavaScript path):
+
+| Method | before | JavaScript | WebAssembly | speed-up |
+|---|---:|---:|---:|---:|
+| psola | 53 | 37 | 25 | 2.1× |
+| wsola | 28 | 27 | 27 | 1.0× |
+| pv | 42 | 41 | 34 | 1.2× |
+| pv-formant | 108 | 79 | 64 | 1.7× |
+| lpc | 81 | 68 | 51 | 1.6× |
+| pghi | 127 | 97 | 82 | 1.5× |
+| signalsmith | 145 | 104 | 86 | 1.7× |
+| hnm | 192 | 109 | 100 | 1.9× |
+| world | 1444 | 1166 | 1051 | 1.4× |
+| f0 yin | 48 | 33 | 22 | 2.2× |
+| f0 swiftf0 | 637 | 550 | 179 | 3.6× |
+| f0 ac | 87 | 46 | 32 | 2.7× |
+| f0 shs | 25 | 22 | 22 | 1.1× |
+| f0 harvest | 618 | 487 | 454 | 1.4× |
+
+"before" is the code before the kernels. wsola and shs do little FFT work, so
+they barely change; WORLD's remaining time is Harvest's per-channel
+whole-signal filtering and D4C, which are memory-bound.
 
 ## Tests
 
@@ -218,10 +239,12 @@ a 0 → +7 st pitch curve through every method, a constant curve matching the
 constant shift, the real-voice retune below (every method within 10 cents
 median and 20 % gross pitch error of the melody), every f0 tracker on synthetic
 voices (≥ 99 % RPA, < 10 cents median, < 10 % voicing error), the `f0`
-option of `pitchShift`, and roughness: PSOLA's pitch marks on the real take
+option of `pitchShift`, roughness: PSOLA's pitch marks on the real take
 change by < 10 % of a period from one period to the next (95th percentile), and
 psola and lpc keep the harmonics-to-noise ratio within 3.5 dB of the input at
-+5 st on the real take and on noisy synthetic voices (jittery marks cost 4–10 dB).
++5 st on the real take and on noisy synthetic voices (jittery marks cost 4–10 dB),
+and bit-identical output from the WebAssembly and JavaScript paths for every
+method and tracker.
 
 ## Real-voice retune benchmark
 
