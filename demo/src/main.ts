@@ -22,7 +22,7 @@ import {
   type F0Method,
   type PitchShiftMethod,
 } from '../../src/index.ts';
-import type { Melody } from '../../bench/melody.ts';
+import { transcribe, type Notes } from './notes.ts';
 import type { PitchFrames, ShiftTarget, WorkerRequest, WorkerResponse } from './protocol.ts';
 import { createPitchView } from './pitch-view.ts';
 import { METHOD_INFO, F0_INFO } from './algorithms.ts';
@@ -34,7 +34,7 @@ import sungTakeUrl from '../../test/fixtures/teto-apple/sung.wav?url';
 import melodyJson from '../../test/fixtures/teto-apple/melody.json';
 
 const sw = createSoulWindow(SW_OPTIONS);
-const MELODY: Melody = melodyJson;
+const MELODY: Notes = melodyJson;
 
 // ── Worker ────────────────────────────────────────────────────────────────
 
@@ -396,7 +396,7 @@ document.addEventListener('drop', (ev) => {
 
 // ── State ─────────────────────────────────────────────────────────────────
 
-let source: { id: number; samples: Float32Array; sampleRate: number; name: string; melody?: Melody } | null = null;
+let source: { id: number; samples: Float32Array; sampleRate: number; name: string; melody?: Notes } | null = null;
 let sourceCount = 0;
 let referencePitch: PitchFrames | null = null;
 const urls = new Map<HTMLAudioElement, string>();
@@ -429,7 +429,8 @@ function markStale(): void {
   view.update({ outputStale: true });
 }
 
-async function setSource(samples: Float32Array, sampleRate: number, name: string, melody?: Melody): Promise<void> {
+/** `melody`: the bundled melody (with the sung take as reference); other sources get notes transcribed from their pitch. */
+async function setSource(samples: Float32Array, sampleRate: number, name: string, melody?: Notes): Promise<void> {
   source = { id: ++sourceCount, samples, sampleRate, name, melody };
   procAudio.removeAttribute('src');
   download.hidden = true;
@@ -457,6 +458,10 @@ async function setSource(samples: Float32Array, sampleRate: number, name: string
   if (source.samples !== samples) return;
   srcInfo.textContent = `${info}, median f0 ${Number.isFinite(a.f0) ? `${a.f0.toFixed(1)} Hz` : 'n/a'}`;
   view.update({ sourcePitch: a.pitch });
+  if (!melody) {
+    source.melody = transcribe(a.pitch, sampleRate, name);
+    syncTarget();
+  }
   if (melody && !referencePitch) {
     const res = await fetch(sungTakeUrl);
     const w = decodeWav(await res.arrayBuffer());

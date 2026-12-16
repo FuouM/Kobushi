@@ -6,7 +6,7 @@
 
 import { pitchShift, medianVoicedF0, trackF0, OPTION_GROUP, type F0Track } from '../../src/index.ts';
 import { f0Track } from '../../bench/metrics.ts';
-import { melodyF0, retuneCurve } from '../../bench/melody.ts';
+import { notesCurve } from './notes.ts';
 import { CONTEXT, FADE, changedSpans, planSplice, sliceTrack, splice, spliceFrames } from './partial.ts';
 import type { PitchFrames, WorkerRequest, WorkerResponse } from './protocol.ts';
 
@@ -61,7 +61,7 @@ function shift(req: ShiftRequest): { res: WorkerResponse; transfer: Transferable
   const { samples, sampleRate, target } = req;
   const n = samples.length;
   const tr = sourceTracks(req);
-  const curve = target.kind === 'semitones' ? target.semitones : retuneCurve(tr.curve, melodyF0(target.melody, sampleRate, n));
+  const curve = target.kind === 'semitones' ? target.semitones : notesCurve(tr.curve, target.melody, sampleRate, n);
   const opts = { method: req.method, preset: req.settings.preset, [OPTION_GROUP[req.method]]: req.settings.values };
   const render = (a: number, b: number) =>
     pitchShift(samples.subarray(a, b), sampleRate, typeof curve === 'number' ? curve : curve.subarray(a, b), {

@@ -1,8 +1,8 @@
 import type { F0Method, PitchShiftMethod } from '../../src/index.ts';
-import type { Melody } from '../../bench/melody.ts';
+import type { Notes } from './notes.ts';
 
-/** A constant shift, or retune onto a melody aligned to the source. */
-export type ShiftTarget = { kind: 'semitones'; semitones: number } | { kind: 'melody'; melody: Melody };
+/** A constant shift, or retune onto notes aligned to the source (see notes.ts). */
+export type ShiftTarget = { kind: 'semitones'; semitones: number } | { kind: 'melody'; melody: Notes };
 
 /** Frame-wise f0 in Hz, 0 where unvoiced; frame i is centred on sample i·hop. */
 export interface PitchFrames {

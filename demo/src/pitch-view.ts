@@ -4,13 +4,14 @@
  *
  * Interaction (mouse, pen or touch):
  *   - drag a note up or down to change its pitch (semitone steps);
+ *   - double-click a note to split it there;
  *   - in fixed-shift mode, drag anywhere in the pitch lane to change the shift;
  *   - elsewhere (ruler, waveforms, empty pitch lane in melody mode), click or
  *     drag to seek; the playhead follows the pointer (scrubbing).
  * Colours come from SoulWindow's timeline tokens (readTokens("--tl-")).
  */
 
-import type { Melody, MelodyNote } from '../../bench/melody.ts';
+import { splitNote, type Note, type Notes } from './notes.ts';
 import type { PitchFrames } from './protocol.ts';
 
 export interface Waveform {
@@ -30,7 +31,7 @@ export interface PitchViewData {
   /** Output no longer matches the target (an edit since the last render). */
   outputStale: boolean;
   /** Editable notes (melody mode). */
-  melody: Melody | null;
+  melody: Notes | null;
   /** Constant shift in semitones (fixed-shift mode), shown as a target line. */
   shift: number | null;
   sampleRate: number;
@@ -80,7 +81,7 @@ export interface PitchView {
 }
 
 export function createPitchView(opts: {
-  onNotesChange: (notes: MelodyNote[]) => void;
+  onNotesChange: (notes: Note[]) => void;
   onShiftChange: (semitones: number) => void;
   onSeek: (seconds: number) => void;
   /** Shown at the right of the hint line under the canvas (e.g. render status). */
@@ -159,7 +160,7 @@ export function createPitchView(opts: {
   const tOf = (x: number) => Math.max(0, Math.min(data.duration, ((x - GUTTER) / (W - GUTTER - 4)) * data.duration));
   const rowH = () => pitchH / (range.hi - range.lo);
   const yOf = (midi: number) => RULER + (range.hi - midi) * rowH();
-  const noteSpan = (n: MelodyNote) => {
+  const noteSpan = (n: Note) => {
     const off = data.melody?.offset ?? 0;
     return { x0: xOf(n.start + off), x1: xOf(n.end + off) };
   };
@@ -319,11 +320,11 @@ export function createPitchView(opts: {
     ctx.fillRect(GUTTER - 1, RULER, 1, pitchH);
     ctx.restore();
 
-    // Ruler with beats (melody) or seconds.
+    // Ruler with beats (a melody with a tempo) or seconds.
     ctx.fillStyle = colors.ruler;
     ctx.fillRect(0, 0, W, RULER);
     const melody = data.melody;
-    if (melody) {
+    if (melody && melody.bpm > 0) {
       const beat = 60 / melody.bpm;
       for (let k = 0, t = melody.offset; t < data.duration; k++, t = melody.offset + k * beat) {
         if (t < 0) continue;
@@ -425,10 +426,27 @@ export function createPitchView(opts: {
   }
   const inPitchLane = (y: number) => y >= RULER && y < RULER + pitchH;
 
+  // Double click or double tap on a note: two presses on it within DOUBLE_MS and DOUBLE_PX
+  // (detected here rather than with dblclick, which touch browsers do not send).
+  const DOUBLE_MS = 350;
+  const DOUBLE_PX = 6;
+  let lastPress: { index: number; x: number; y: number; t: number } | null = null;
   canvas.addEventListener('pointerdown', (ev) => {
     const { x, y } = local(ev);
     canvas.setPointerCapture(ev.pointerId);
     const i = inPitchLane(y) ? noteAt(x, y) : -1;
+    const prev = lastPress;
+    lastPress = i >= 0 ? { index: i, x, y, t: ev.timeStamp } : null;
+    if (i >= 0 && prev?.index === i && ev.timeStamp - prev.t < DOUBLE_MS && Math.hypot(x - prev.x, y - prev.y) < DOUBLE_PX) {
+      lastPress = null;
+      const notes = splitNote(data.melody!, i, tOf(x));
+      if (notes) {
+        data.melody = { ...data.melody!, notes };
+        draw();
+        opts.onNotesChange(notes.map((n) => ({ ...n })));
+      }
+      return;
+    }
     if (i >= 0) drag = { kind: 'note', index: i, y0: y, midi0: data.melody!.notes[i].midi, moved: false };
     else if (inPitchLane(y) && data.shift !== null && shown.notes) drag = { kind: 'shift', y0: y, shift0: data.shift, moved: false };
     else {
@@ -507,7 +525,7 @@ export function createPitchView(opts: {
       if (patch.melody) data.melody = { ...patch.melody, notes: patch.melody.notes.map((n) => ({ ...n })) };
       hint.textContent =
         (data.melody
-          ? 'Drag a note up or down to change the melody. '
+          ? 'Drag a note up or down to change the melody; double-click (or double-tap) a note to split it there. '
           : data.shift !== null
             ? 'Drag up or down in the pitch lane to change the shift. '
             : '') + 'Click or drag elsewhere to seek, Space to play or pause.';
