@@ -312,10 +312,11 @@ for (const a of players) {
 setActive(procAudio);
 
 // Space plays / pauses the active player; 1–3 pick it. Ignored while typing in
-// a field or when a player has focus (it handles Space itself).
-document.addEventListener('keydown', (ev) => {
+// a field. Handled in the capture phase and cancelled, so a focused player or
+// button does not act on the key as well (or instead).
+window.addEventListener('keydown', (ev) => {
   const t = ev.target;
-  if (t instanceof HTMLAudioElement || t instanceof HTMLSelectElement || t instanceof HTMLTextAreaElement) return;
+  if (t instanceof HTMLSelectElement || t instanceof HTMLTextAreaElement) return;
   if (t instanceof HTMLInputElement && !['checkbox', 'radio', 'range', 'button'].includes(t.type)) return;
   if (t instanceof HTMLElement && t.isContentEditable) return;
   // Ctrl+Z undo, Ctrl+Shift+Z / Ctrl+Y redo (⌘ on macOS); held keys repeat.
@@ -335,13 +336,14 @@ document.addEventListener('keydown', (ev) => {
       activeAudio.currentTime = at;
       void activeAudio.play();
     }
+    ev.preventDefault();
     return;
   }
   if (ev.code !== 'Space' || !activeAudio.src) return;
   ev.preventDefault();
   if (activeAudio.paused) void activeAudio.play();
   else activeAudio.pause();
-});
+}, { capture: true });
 
 function tick(): void {
   if (activeAudio.paused) return;
@@ -495,6 +497,8 @@ async function setSource(samples: Float32Array, sampleRate: number, name: string
   if (!melody) {
     source.melody = transcribe(a.pitch, sampleRate, name);
     syncTarget();
+    // The bundled melody's take is rendered by loadTeto; any other source as soon as its notes exist.
+    autoRender();
   }
   if (melody && !referencePitch) {
     const res = await fetch(sungTakeUrl);
