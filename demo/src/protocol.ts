@@ -21,6 +21,8 @@ export type WorkerRequest =
   | {
       id: number;
       kind: 'shift';
+      /** Changes whenever the source does; the worker reuses its last render of the same source. */
+      sourceId: number;
       samples: Float32Array;
       sampleRate: number;
       target: ShiftTarget;
@@ -32,5 +34,15 @@ export type WorkerRequest =
 
 export type WorkerResponse =
   | { id: number; kind: 'analyze'; f0: number; pitch: PitchFrames }
-  | { id: number; kind: 'shift'; output: Float32Array; ms: number; peak: number; f0: number; pitch: PitchFrames }
+  | {
+      id: number;
+      kind: 'shift';
+      output: Float32Array;
+      ms: number;
+      /** Source samples shifted for this response (less than the output when only changed spans were re-rendered). */
+      rendered: number;
+      peak: number;
+      f0: number;
+      pitch: PitchFrames;
+    }
   | { id: number; kind: 'error'; message: string };

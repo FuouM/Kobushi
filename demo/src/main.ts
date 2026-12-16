@@ -396,7 +396,8 @@ document.addEventListener('drop', (ev) => {
 
 // ── State ─────────────────────────────────────────────────────────────────
 
-let source: { samples: Float32Array; sampleRate: number; name: string; melody?: Melody } | null = null;
+let source: { id: number; samples: Float32Array; sampleRate: number; name: string; melody?: Melody } | null = null;
+let sourceCount = 0;
 let referencePitch: PitchFrames | null = null;
 const urls = new Map<HTMLAudioElement, string>();
 
@@ -429,7 +430,7 @@ function markStale(): void {
 }
 
 async function setSource(samples: Float32Array, sampleRate: number, name: string, melody?: Melody): Promise<void> {
-  source = { samples, sampleRate, name, melody };
+  source = { id: ++sourceCount, samples, sampleRate, name, melody };
   procAudio.removeAttribute('src');
   download.hidden = true;
   refPlayer.hidden = !melody;
@@ -547,7 +548,7 @@ async function render(): Promise<void> {
     const f0 = f0List.value;
     const settings = optionsPanel.settings();
     const variant = optionsPanel.describe();
-    const r = await run<'shift'>({ kind: 'shift', samples, sampleRate: src.sampleRate, target, method, f0, settings });
+    const r = await run<'shift'>({ kind: 'shift', sourceId: src.id, samples, sampleRate: src.sampleRate, target, method, f0, settings });
     if (source !== src) return;
     const wav = encodeWav(r.output, src.sampleRate, 'pcm16');
     const wasPlaying = !procAudio.paused;
@@ -562,9 +563,14 @@ async function render(): Promise<void> {
     download.download = `${base}_${method}${tag}_${target.kind === 'melody' ? 'melody' : `${st >= 0 ? '+' : ''}${st}st`}.wav`;
     download.hidden = false;
     view.update({ output: { samples: r.output, sampleRate: src.sampleRate }, outputPitch: r.pitch, outputStale: rerender });
+    const renderedSecs = r.rendered / src.sampleRate;
+    const work =
+      r.rendered === samples.length
+        ? `${r.ms.toFixed(0)} ms for ${secs.toFixed(2)} s (${(r.ms / secs).toFixed(0)} ms per second of audio)`
+        : `re-rendered ${renderedSecs.toFixed(2)} of ${secs.toFixed(2)} s in ${r.ms.toFixed(0)} ms`;
     timing.textContent =
-      `${method}${variant ? ` (${variant})` : ''}, ${targetText}: ${r.ms.toFixed(0)} ms for ${secs.toFixed(2)} s ` +
-      `(${(r.ms / secs).toFixed(0)} ms per second of audio). Output median f0 ${Number.isFinite(r.f0) ? `${r.f0.toFixed(1)} Hz` : 'n/a'}` +
+      `${method}${variant ? ` (${variant})` : ''}, ${targetText}: ${work}. ` +
+      `Output median f0 ${Number.isFinite(r.f0) ? `${r.f0.toFixed(1)} Hz` : 'n/a'}` +
       (r.peak > 0.999 ? `; peak ${r.peak.toFixed(2)} normalised.` : '.');
     setStatus('');
   } catch (e: unknown) {
