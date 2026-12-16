@@ -28,7 +28,7 @@ const CHANGE_S = 0.08;
 /** Unvoiced gaps up to this long (seconds) do not end a note. */
 const BRIDGE_S = 0.04;
 /** Notes shorter than this (seconds) are dropped. */
-const MIN_NOTE_S = 0.06;
+export const MIN_NOTE_S = 0.06;
 
 const hzToMidi = (f: number) => 69 + 12 * Math.log2(f / 440);
 
@@ -109,6 +109,23 @@ export function notesCurve(track: F0Track, melody: Notes, sampleRate: number, le
     curve[i] = last;
   }
   return curve;
+}
+
+/** Notes further apart than this (seconds) are not merged. */
+export const MERGE_GAP_S = 0.5;
+
+/**
+ * Merge note `index` with the next note: one note from the first's start to
+ * the second's end, at the first note's pitch (and `from`). Null when there is
+ * no next note or it starts more than MERGE_GAP_S after the first ends.
+ */
+export function mergeNotes(melody: Notes, index: number): Note[] | null {
+  const a = melody.notes[index];
+  const b = melody.notes[index + 1];
+  if (!a || !b || b.start - a.end > MERGE_GAP_S) return null;
+  const notes = melody.notes.map((x) => ({ ...x }));
+  notes.splice(index, 2, { ...a, end: Math.max(a.end, b.end) });
+  return notes;
 }
 
 /** Split note `index` at `time` (seconds on the audio's clock); both halves keep its pitch. Notes under 2 × MIN_NOTE_S are not split. */

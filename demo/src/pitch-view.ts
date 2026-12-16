@@ -4,14 +4,15 @@
  *
  * Interaction (mouse, pen or touch):
  *   - drag a note up or down to change its pitch (semitone steps);
- *   - double-click a note to split it there;
+ *   - double-click (or double-tap) a note to split it there, or at its left /
+ *     right end to merge it with the previous / next note;
  *   - in fixed-shift mode, drag anywhere in the pitch lane to change the shift;
  *   - elsewhere (ruler, waveforms, empty pitch lane in melody mode), click or
  *     drag to seek; the playhead follows the pointer (scrubbing).
  * Colours come from SoulWindow's timeline tokens (readTokens("--tl-")).
  */
 
-import { splitNote, type Note, type Notes } from './notes.ts';
+import { mergeNotes, splitNote, MIN_NOTE_S, type Note, type Notes } from './notes.ts';
 import type { PitchFrames } from './protocol.ts';
 
 export interface Waveform {
@@ -428,8 +429,19 @@ export function createPitchView(opts: {
 
   // Double click or double tap on a note: two presses on it within DOUBLE_MS and DOUBLE_PX
   // (detected here rather than with dblclick, which touch browsers do not send).
+  // Within EDGE_PX (or MIN_NOTE_S, where a split would be refused) of an end it
+  // merges with the neighbour on that side; elsewhere it splits.
   const DOUBLE_MS = 350;
   const DOUBLE_PX = 6;
+  const EDGE_PX = 8;
+  function editAt(i: number, x: number): Note[] | null {
+    const melody = data.melody!;
+    const { x0, x1 } = noteSpan(melody.notes[i]);
+    const edge = Math.max(EDGE_PX, xOf(MIN_NOTE_S) - xOf(0));
+    if (x - x0 < edge) return i > 0 ? mergeNotes(melody, i - 1) : null;
+    if (x1 - x < edge) return mergeNotes(melody, i);
+    return splitNote(melody, i, tOf(x));
+  }
   let lastPress: { index: number; x: number; y: number; t: number } | null = null;
   canvas.addEventListener('pointerdown', (ev) => {
     const { x, y } = local(ev);
@@ -439,7 +451,7 @@ export function createPitchView(opts: {
     lastPress = i >= 0 ? { index: i, x, y, t: ev.timeStamp } : null;
     if (i >= 0 && prev?.index === i && ev.timeStamp - prev.t < DOUBLE_MS && Math.hypot(x - prev.x, y - prev.y) < DOUBLE_PX) {
       lastPress = null;
-      const notes = splitNote(data.melody!, i, tOf(x));
+      const notes = editAt(i, x);
       if (notes) {
         data.melody = { ...data.melody!, notes };
         draw();
@@ -525,7 +537,8 @@ export function createPitchView(opts: {
       if (patch.melody) data.melody = { ...patch.melody, notes: patch.melody.notes.map((n) => ({ ...n })) };
       hint.textContent =
         (data.melody
-          ? 'Drag a note up or down to change the melody; double-click (or double-tap) a note to split it there. '
+          ? 'Drag a note up or down to change the melody. Double-click (or double-tap) a note to split it, or its end to merge it ' +
+            'with the neighbour; Ctrl+Z / Ctrl+Shift+Z undo and redo. '
           : data.shift !== null
             ? 'Drag up or down in the pitch lane to change the shift. '
             : '') + 'Click or drag elsewhere to seek, Space to play or pause.';

@@ -22,7 +22,7 @@ import {
   type F0Method,
   type PitchShiftMethod,
 } from '../../src/index.ts';
-import { transcribe, type Notes } from './notes.ts';
+import { transcribe, type Note, type Notes } from './notes.ts';
 import type { PitchFrames, ShiftTarget, WorkerRequest, WorkerResponse } from './protocol.ts';
 import { createPitchView } from './pitch-view.ts';
 import { METHOD_INFO, F0_INFO } from './algorithms.ts';
@@ -212,9 +212,9 @@ shiftBox.body.append(
 const view = createPitchView({
   onNotesChange: (notes) => {
     if (!source?.melody) return;
-    source.melody = { ...source.melody, notes };
-    markStale();
-    autoRender();
+    undoStack.push(source.melody.notes);
+    redoStack.length = 0;
+    setNotes(notes);
   },
   onShiftChange: (st) => {
     stSlider.value = String(st);
@@ -255,7 +255,30 @@ const outputCard = player('Output', '2', procAudio);
 const refPlayer = player('Sung take (reference)', '3', refAudio);
 const download = h('a', { className: 'win-button', hidden: true }, v.iconText('download', 'Download WAV'));
 
-const viewBox = v.groupBox({ title: 'Pitch', icon: 'graph-up', actions: [download] });
+// Note edits (drag, split, merge) of the current source; cleared with a new source.
+const undoStack: Note[][] = [];
+const redoStack: Note[][] = [];
+const undoBtn = v.button({ icon: 'arrow-counterclockwise', title: 'Undo note edit (Ctrl+Z)', disabled: true, onClick: () => stepHistory(undoStack, redoStack) });
+const redoBtn = v.button({ icon: 'arrow-clockwise', title: 'Redo note edit (Ctrl+Shift+Z)', disabled: true, onClick: () => stepHistory(redoStack, undoStack) });
+
+/** Show and render `notes` as the current source's notes. */
+function setNotes(notes: Note[]): void {
+  source!.melody = { ...source!.melody!, notes };
+  undoBtn.disabled = undoStack.length === 0;
+  redoBtn.disabled = redoStack.length === 0;
+  syncTarget();
+  autoRender();
+}
+
+/** Undo (from = undo stack) or redo (from = redo stack): the current notes go onto the other stack. */
+function stepHistory(from: Note[][], to: Note[][]): void {
+  const notes = from.pop();
+  if (!notes || !source?.melody) return;
+  to.push(source.melody.notes);
+  setNotes(notes);
+}
+
+const viewBox = v.groupBox({ title: 'Pitch', icon: 'graph-up', actions: [undoBtn, redoBtn, download] });
 viewBox.body.append(
   view.root,
   h('div', { className: 'kb-players' }, sourceCard, outputCard, refPlayer),
@@ -291,11 +314,18 @@ setActive(procAudio);
 // Space plays / pauses the active player; 1–3 pick it. Ignored while typing in
 // a field or when a player has focus (it handles Space itself).
 document.addEventListener('keydown', (ev) => {
-  if (ev.repeat || ev.ctrlKey || ev.metaKey || ev.altKey) return;
   const t = ev.target;
   if (t instanceof HTMLAudioElement || t instanceof HTMLSelectElement || t instanceof HTMLTextAreaElement) return;
   if (t instanceof HTMLInputElement && !['checkbox', 'radio', 'range', 'button'].includes(t.type)) return;
   if (t instanceof HTMLElement && t.isContentEditable) return;
+  // Ctrl+Z undo, Ctrl+Shift+Z / Ctrl+Y redo (⌘ on macOS); held keys repeat.
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.code === 'KeyZ' || ev.code === 'KeyY')) {
+    ev.preventDefault();
+    if (ev.code === 'KeyY' || ev.shiftKey) stepHistory(redoStack, undoStack);
+    else stepHistory(undoStack, redoStack);
+    return;
+  }
+  if (ev.repeat || ev.ctrlKey || ev.metaKey || ev.altKey) return;
   const pick = ['Digit1', 'Digit2', 'Digit3'].indexOf(ev.code);
   if (pick >= 0 && !playerCards.get(players[pick])!.hidden) {
     const wasPlaying = !activeAudio.paused;
@@ -432,6 +462,10 @@ function markStale(): void {
 /** `melody`: the bundled melody (with the sung take as reference); other sources get notes transcribed from their pitch. */
 async function setSource(samples: Float32Array, sampleRate: number, name: string, melody?: Notes): Promise<void> {
   source = { id: ++sourceCount, samples, sampleRate, name, melody };
+  undoStack.length = 0;
+  redoStack.length = 0;
+  undoBtn.disabled = true;
+  redoBtn.disabled = true;
   procAudio.removeAttribute('src');
   download.hidden = true;
   refPlayer.hidden = !melody;
