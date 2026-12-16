@@ -104,7 +104,7 @@ const header = h(
   { className: 'kb-header' },
   h(
     'div',
-    {},
+    { className: 'kb-head-text' },
     h('h1', { className: 'kb-title' }, 'Kobushi'),
     h('p', { className: 'ds-muted kb-sub' }, 'Voice pitch shifting with classic algorithms, in plain TypeScript. Everything runs in this page.'),
   ),

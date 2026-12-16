@@ -112,7 +112,7 @@
     justify-content: space-between;
     gap: var(--sw-space-2, 4px) var(--sw-space-4, 12px);
   }
-  .kb-header > div {
+  .kb-head-text {
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;
