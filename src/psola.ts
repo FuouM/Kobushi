@@ -121,11 +121,71 @@ export function findPitchMarks(
       p += unvoicedHop;
     }
   }
-  return {
+  const marks = {
     positions: Int32Array.from(pos),
     voiced: Uint8Array.from(voi),
     period: Float32Array.from(per),
   };
+  regularizeMarks(marks, L);
+  return marks;
+}
+
+/**
+ * Remove period-to-period jitter of the peak picks. When a period has two
+ * peaks of similar height the pick flips between them, so neighbouring marks
+ * sit a third of a period apart in waveform phase; overlap-adding grains cut
+ * around such marks places the pulses irregularly and the output sounds rough
+ * (crackling). Within each voiced run the marks are laid on a grid that
+ * advances by the median of the surrounding peak-to-peak intervals, and each
+ * mark keeps the median of its 9 neighbours' offsets between peak and grid:
+ * the marks follow the epochs on average and a smooth period from one period
+ * to the next.
+ */
+function regularizeMarks(marks: PitchMarks, L: number): void {
+  const P = marks.positions;
+  const V = marks.voiced;
+  const M = P.length;
+  let i = 0;
+  while (i < M) {
+    if (!V[i]) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j + 1 < M && V[j + 1]) j++;
+    const n = j - i + 1;
+    if (n >= 3) {
+      // Grid step: the median of the 5 surrounding peak-to-peak intervals (a
+      // flip lengthens one interval and shortens the next, so the median
+      // ignores it while following real period changes).
+      const grid = new Float64Array(n);
+      const lag = new Float64Array(n);
+      const iv: number[] = [];
+      grid[0] = P[i];
+      for (let q = 1; q < n; q++) {
+        iv.length = 0;
+        for (let r = Math.max(1, q - 2); r <= Math.min(n - 1, q + 2); r++) iv.push(P[i + r] - P[i + r - 1]);
+        iv.sort((a, b) => a - b);
+        grid[q] = grid[q - 1] + iv[iv.length >> 1];
+        lag[q] = P[i + q] - grid[q];
+      }
+      const win: number[] = [];
+      const out = new Int32Array(n);
+      for (let q = 0; q < n; q++) {
+        win.length = 0;
+        for (let r = Math.max(0, q - 4); r <= Math.min(n - 1, q + 4); r++) win.push(lag[r]);
+        win.sort((a, b) => a - b);
+        out[q] = Math.round(grid[q] + win[win.length >> 1]);
+      }
+      for (let q = 0; q < n; q++) {
+        const k = i + q;
+        const lo = k > 0 ? P[k - 1] + 1 : 0;
+        P[k] = Math.max(lo, Math.min(L - 1, out[q]));
+      }
+    }
+    i = j + 1;
+  }
+  for (let k = 1; k < M; k++) if (P[k] <= P[k - 1]) P[k] = P[k - 1] + 1;
 }
 
 /**
