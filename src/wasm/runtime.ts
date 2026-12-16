@@ -1,7 +1,7 @@
 /**
  * runtime.ts — loads the SIMD kernels and owns their memory.
  *
- * The module is ~1.3 KB, so it compiles synchronously on first use (browsers
+ * The module is ~2 KB, so it compiles synchronously on first use (browsers
  * allow sync compilation of small modules even on the main thread). Anything
  * that goes wrong — no WebAssembly, no SIMD, a Content-Security-Policy that
  * forbids it — leaves the plain JavaScript path in place. Both paths give
@@ -24,7 +24,7 @@ declare const WebAssembly: {
 };
 
 export interface Kernels {
-  fft(z: number, tw: number, rev: number, n: number, log2: number, sign: number): void;
+  fft(re: number, im: number, src: number, interleaved: number, tw: number, rev: number, n: number, log2: number, sign: number): void;
   axpy(y: number, x: number, a: number, n: number): void;
   matmul(out: number, a: number, b: number, M: number, K: number, N: number): void;
 }

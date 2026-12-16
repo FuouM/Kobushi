@@ -92,6 +92,7 @@ export class Body {
   f64Sub() { return this.op(0xa1); }
   f64Mul() { return this.op(0xa2); }
   f64Eq() { return this.op(0x61); }
+  f64Neg() { return this.op(0x9a); }
 
   // memory
   i32Load(offset = 0) { return this.op(0x28).mem(2, offset); }

@@ -67,41 +67,55 @@ function twiddles(size: number): { c: Float64Array; s: Float64Array } {
   return t;
 }
 
+/** Interleaved complex work buffer of 2·n doubles, one per size (reused between calls). */
+interface Work {
+  /** FFT input, 2n values (interleaved or split, see FFT.transformInto). */
+  z: Float64Array;
+  re: Float64Array;
+  im: Float64Array;
+}
+const workCache = new Map<number, Work>();
+function work(n: number): Work {
+  let w = workCache.get(n);
+  if (!w) {
+    w = { z: new Float64Array(2 * n), re: new Float64Array(n), im: new Float64Array(n) };
+    workCache.set(n, w);
+  }
+  return w;
+}
+
+/** Allocate a half spectrum (bins 0..size/2). */
+export function halfSpectrum(size: number): HalfSpectrum {
+  return { re: new Float64Array(size / 2 + 1), im: new Float64Array(size / 2 + 1) };
+}
+
 /**
  * WORLD/FFTW r2c: forward transform of `size` real samples (input zero-padded).
  * Computed as one complex FFT of size/2 on the even/odd samples, then unpacked.
+ * The even/odd samples as (re, im) pairs are just the input in order, so the
+ * packing is a plain copy. Pass `out` to reuse its arrays.
  */
-export function forwardReal(x: ArrayLike<number>, size: number, length = Math.min(x.length, size)): HalfSpectrum {
+export function forwardReal(x: ArrayLike<number>, size: number, length = Math.min(x.length, size), out?: HalfSpectrum): HalfSpectrum {
   const h = size / 2;
-  const zr = new Float64Array(h);
-  const zi = new Float64Array(h);
-  const pairs = length >> 1;
-  if (x instanceof Float64Array) {
-    for (let n = 0; n < pairs; n++) {
-      zr[n] = x[2 * n];
-      zi[n] = x[2 * n + 1];
-    }
-  } else if (x instanceof Float32Array) {
-    for (let n = 0; n < pairs; n++) {
-      zr[n] = x[2 * n];
-      zi[n] = x[2 * n + 1];
-    }
+  const { z, re: zr, im: zi } = work(h);
+  if (x instanceof Float64Array || x instanceof Float32Array) {
+    z.set(length === x.length ? x : x.subarray(0, length));
   } else {
-    for (let n = 0; n < pairs; n++) {
-      zr[n] = x[2 * n];
-      zi[n] = x[2 * n + 1];
-    }
+    for (let n = 0; n < length; n++) z[n] = x[n];
   }
-  if (length & 1) zr[pairs] = x[length - 1];
-  getFFT(h).forward(zr, zi);
+  z.fill(0, length);
+  getFFT(h).transformInto(z, true, 1, zr, zi);
   const { c, s } = twiddles(size);
-  const re = new Float64Array(h + 1);
-  const im = new Float64Array(h + 1);
+  const res = out ?? halfSpectrum(size);
+  const re = res.re;
+  const im = res.im;
   // Bins 0 and h both read Z[0] (k mod h = 0).
-  unpack(zr[0], zi[0], zr[0], zi[0], c[0], s[0], re, im, 0);
+  const z0r = zr[0];
+  const z0i = zi[0];
+  unpack(z0r, z0i, z0r, z0i, c[0], s[0], re, im, 0);
   for (let k = 1; k < h; k++) unpack(zr[k], zi[k], zr[h - k], zi[h - k], c[k], s[k], re, im, k);
-  unpack(zr[0], zi[0], zr[0], zi[0], c[h], s[h], re, im, h);
-  return { re, im };
+  unpack(z0r, z0i, z0r, z0i, c[h], s[h], re, im, h);
+  return res;
 }
 
 function unpack(ar: number, ai: number, br: number, bi: number, c: number, s: number, re: Float64Array, im: Float64Array, k: number): void {
@@ -115,18 +129,22 @@ function unpack(ar: number, ai: number, br: number, bi: number, c: number, s: nu
   im[k] = ei + c * oi - s * or;
 }
 
-/** WORLD/FFTW c2r: unnormalised inverse of a Hermitian half spectrum; returns `size` samples. */
-export function inverseRealUnnormalized(spec: HalfSpectrum, size: number): Float64Array {
+/**
+ * WORLD/FFTW c2r: unnormalised inverse of a Hermitian half spectrum; returns
+ * `size` samples (into `out` when given).
+ */
+export function inverseRealUnnormalized(spec: HalfSpectrum, size: number, out?: Float64Array): Float64Array {
   const h = size / 2;
   const { c, s } = twiddles(size);
-  const zr = new Float64Array(h);
-  const zi = new Float64Array(h);
+  const { z, re: zr, im: zi } = work(h);
+  const sre = spec.re;
+  const sim = spec.im;
   for (let k = 0; k < h; k++) {
     // Imaginary parts of bins 0 and size/2 are ignored (c2r).
-    const xr = spec.re[k];
-    const xi = k === 0 ? 0 : spec.im[k];
-    const yr = spec.re[h - k];
-    const yi = k === 0 ? 0 : -spec.im[h - k];
+    const xr = sre[k];
+    const xi = k === 0 ? 0 : sim[k];
+    const yr = sre[h - k];
+    const yi = k === 0 ? 0 : -sim[h - k];
     // E = (X[k] + conj X[h−k]) / 2, O = (X[k] − conj X[h−k])·e^{+2πik/size} / 2
     const er = (xr + yr) / 2;
     const ei = (xi + yi) / 2;
@@ -135,16 +153,18 @@ export function inverseRealUnnormalized(spec: HalfSpectrum, size: number): Float
     const or = dr * c[k] - di * s[k];
     const oi = dr * s[k] + di * c[k];
     // Z[k] = E + i·O
-    zr[k] = er - oi;
-    zi[k] = ei + or;
+    z[2 * k] = er - oi;
+    z[2 * k + 1] = ei + or;
   }
-  getFFT(h).inverse(zr, zi);
-  const out = new Float64Array(size);
-  for (let n = 0; n < h; n++) {
-    out[2 * n] = zr[n] * size;
-    out[2 * n + 1] = zi[n] * size;
+  getFFT(h).transformInto(z, true, -1, zr, zi);
+  // (v · 1/h) · size, as the split-array inverse did it.
+  const scale = 1 / h;
+  const y = out ?? new Float64Array(size);
+  for (let m = 0; m < h; m++) {
+    y[2 * m] = zr[m] * scale * size;
+    y[2 * m + 1] = zi[m] * scale * size;
   }
-  return out;
+  return y;
 }
 
 /** MATLAB histc as used by interp1 (1-based bin indices). */
@@ -242,29 +262,38 @@ export function decimate(x: ArrayLike<number>, r: number, y: Float64Array): void
   for (let i = nbeg; i < L + kNFact; i += r) y[count++] = tmp1[i + kNFact - 1];
 }
 
-/** Rectangular smoothing of a power spectrum over `width` Hz (common.cpp LinearSmoothing). */
+let smoothSeg = new Float64Array(0);
+
+/**
+ * Rectangular smoothing of a power spectrum over `width` Hz (common.cpp
+ * LinearSmoothing). `output` may be `input`. Same arithmetic as WORLD's
+ * mirror → cumulative sum → two interp1Q lookups, without the temporaries.
+ */
 export function linearSmoothing(input: ArrayLike<number>, width: number, fs: number, fftSize: number, output: Float64Array): void {
   const boundary = Math.trunc((width * fftSize) / fs) + 1;
   const half = fftSize / 2;
   const len = half + boundary * 2 + 1;
-  const mirroringSpectrum = new Float64Array(len);
-  const mirroringSegment = new Float64Array(len);
-  const frequencyAxis = new Float64Array(half + 1);
-  for (let i = 0; i < boundary; ++i) mirroringSpectrum[i] = input[boundary - i];
-  for (let i = boundary; i < half + boundary; ++i) mirroringSpectrum[i] = input[i - boundary];
-  for (let i = half + boundary; i <= half + boundary * 2; ++i) mirroringSpectrum[i] = input[half - (i - (half + boundary))];
-  mirroringSegment[0] = (mirroringSpectrum[0] * fs) / fftSize;
-  for (let i = 1; i < len; ++i) mirroringSegment[i] = (mirroringSpectrum[i] * fs) / fftSize + mirroringSegment[i - 1];
-  for (let i = 0; i <= half; ++i) frequencyAxis[i] = (i / fftSize) * fs - width / 2;
-
-  const lowLevels = new Float64Array(half + 1);
-  const highLevels = new Float64Array(half + 1);
+  if (smoothSeg.length < len) smoothSeg = new Float64Array(len);
+  const seg = smoothSeg;
+  // Cumulative sum of the mirrored spectrum (input reflected at 0 and at half).
+  seg[0] = (input[boundary] * fs) / fftSize;
+  for (let i = 1; i < boundary; ++i) seg[i] = (input[boundary - i] * fs) / fftSize + seg[i - 1];
+  for (let i = Math.max(1, boundary); i < half + boundary; ++i) seg[i] = (input[i - boundary] * fs) / fftSize + seg[i - 1];
+  for (let i = half + boundary; i < len; ++i) seg[i] = (input[half - (i - (half + boundary))] * fs) / fftSize + seg[i - 1];
   const origin = (-(boundary - 0.5) * fs) / fftSize;
   const df = fs / fftSize;
-  interp1Q(origin, df, mirroringSegment, len, frequencyAxis, half + 1, lowLevels);
-  for (let i = 0; i <= half; ++i) frequencyAxis[i] += width;
-  interp1Q(origin, df, mirroringSegment, len, frequencyAxis, half + 1, highLevels);
-  for (let i = 0; i <= half; ++i) output[i] = (highLevels[i] - lowLevels[i]) / width;
+  const last = len - 1;
+  for (let i = 0; i <= half; ++i) {
+    const lowF = (i / fftSize) * fs - width / 2;
+    const highF = lowF + width;
+    let pos = (lowF - origin) / df;
+    let base = Math.trunc(pos);
+    const lo = seg[base] + (base < last ? seg[base + 1] - seg[base] : 0) * (pos - base);
+    pos = (highF - origin) / df;
+    base = Math.trunc(pos);
+    const hi = seg[base] + (base < last ? seg[base + 1] - seg[base] : 0) * (pos - base);
+    output[i] = (hi - lo) / width;
+  }
 }
 
 /** Fold the spectrum below f0 back onto itself (common.cpp DCCorrection). */
@@ -292,51 +321,62 @@ export class Randn {
     this.w = 88675123;
   }
 
-  private step(): number {
-    const t = (this.x ^ (this.x << 11)) >>> 0;
-    this.x = this.y;
-    this.y = this.z;
-    this.z = this.w;
-    this.w = ((this.w ^ (this.w >>> 19)) ^ (t ^ (t >>> 8))) >>> 0;
-    return this.w;
-  }
-
+  /** One draw: the sum of 12 uniform 28-bit values, minus 6 (12 xorshift128 steps, unrolled on locals). */
   next(): number {
-    let tmp = this.step() >>> 4;
-    for (let i = 0; i < 11; ++i) tmp += this.step() >>> 4;
+    let x = this.x;
+    let y = this.y;
+    let z = this.z;
+    let w = this.w;
+    let tmp = 0;
+    for (let i = 0; i < 12; ++i) {
+      const t = (x ^ (x << 11)) >>> 0;
+      x = y;
+      y = z;
+      z = w;
+      w = (w ^ (w >>> 19) ^ (t ^ (t >>> 8))) >>> 0;
+      tmp += w >>> 4;
+    }
+    this.x = x;
+    this.y = y;
+    this.z = z;
+    this.w = w;
     return tmp / 268435456.0 - 6.0;
   }
 }
 
-/** Minimum-phase spectrum of a log-amplitude spectrum (bins 0..size/2), common.cpp GetMinimumPhaseSpectrum. */
-export function minimumPhaseSpectrum(logSpectrum: Float64Array, size: number): HalfSpectrum {
+/**
+ * Minimum-phase spectrum of a log-amplitude spectrum (bins 0..size/2),
+ * common.cpp GetMinimumPhaseSpectrum. Pass `out` to reuse its arrays.
+ */
+export function minimumPhaseSpectrum(logSpectrum: Float64Array, size: number, out?: HalfSpectrum): HalfSpectrum {
   const half = size / 2;
-  // Real cepstrum of the (mirrored, real, even) log spectrum.
-  const re = new Float64Array(size);
-  const im = new Float64Array(size);
-  for (let i = 0; i <= half; i++) re[i] = logSpectrum[i];
-  for (let i = half + 1; i < size; i++) re[i] = logSpectrum[size - i];
+  // Real cepstrum of the (mirrored, real, even) log spectrum; z is split (all re, then all im).
+  const { z, re, im } = work(size);
+  for (let i = 0; i <= half; i++) z[i] = logSpectrum[i];
+  for (let i = half + 1; i < size; i++) z[i] = logSpectrum[size - i];
+  z.fill(0, size);
   const fft = getFFT(size);
-  fft.forward(re, im);
+  fft.transformInto(z, false, 1, re, im);
   // WORLD: forward FFT, then flip the imaginary sign (= unnormalised inverse), fold to causal.
-  im[0] = -im[0];
+  z[0] = re[0];
+  z[size] = -im[0];
   for (let i = 1; i < half; ++i) {
-    re[i] *= 2;
-    im[i] *= -2;
+    z[i] = re[i] * 2;
+    z[size + i] = im[i] * -2;
   }
-  im[half] = -im[half];
-  for (let i = half + 1; i < size; ++i) {
-    re[i] = 0;
-    im[i] = 0;
-  }
-  fft.forward(re, im);
-  const out: HalfSpectrum = { re: new Float64Array(half + 1), im: new Float64Array(half + 1) };
+  z[half] = re[half];
+  z[size + half] = -im[half];
+  z.fill(0, half + 1, size);
+  z.fill(0, size + half + 1);
+  fft.transformInto(z, false, 1, re, im);
+  const res = out ?? halfSpectrum(size);
   for (let i = 0; i <= half; ++i) {
     const mag = Math.exp(re[i] / size);
-    out.re[i] = mag * Math.cos(im[i] / size);
-    out.im[i] = mag * Math.sin(im[i] / size);
+    const ph = im[i] / size;
+    res.re[i] = mag * Math.cos(ph);
+    res.im[i] = mag * Math.sin(ph);
   }
-  return out;
+  return res;
 }
 
 /** Fast FIR filtering by FFT (matlabfunctions.cpp fast_fftfilt): returns `fftSize` samples. */

@@ -27,7 +27,7 @@ import {
   kPi,
   minimumPhaseSpectrum,
   Randn,
-  type HalfSpectrum,
+  halfSpectrum,
 } from './common.ts';
 
 function fftshift(x: Float64Array, n: number, y: Float64Array): void {
@@ -134,6 +134,10 @@ export function worldSynthesis(
   const periodic = new Float64Array(fftSize);
   const aperiodic = new Float64Array(fftSize);
   const noise = new Float64Array(fftSize);
+  const mp = halfSpectrum(fftSize);
+  const ns = halfSpectrum(fftSize);
+  const prod = halfSpectrum(fftSize);
+  const response = new Float64Array(fftSize);
 
   for (let p = 0; p < tb.count; ++p) {
     const noiseSize = tb.index[Math.min(tb.count - 1, p + 1)] - tb.index[p];
@@ -159,7 +163,7 @@ export function worldSynthesis(
       periodic.fill(0);
     } else {
       for (let i = 0; i <= half; ++i) logSpec[i] = Math.log(env[i] * (1 - ap[i]) + kMySafeGuardMinimum) / 2;
-      const mp = minimumPhaseSpectrum(logSpec, fftSize);
+      minimumPhaseSpectrum(logSpec, fftSize, mp);
       const coefficient = (2 * kPi * tb.shift[p] * fs) / fftSize;
       for (let i = 0; i <= half; ++i) {
         const re = mp.re[i];
@@ -169,8 +173,7 @@ export function worldSynthesis(
         mp.re[i] = re * re2 + im * im2;
         mp.im[i] = im * re2 - re * im2;
       }
-      const w = inverseRealUnnormalized(mp, fftSize);
-      fftshift(w, fftSize, periodic);
+      fftshift(inverseRealUnnormalized(mp, fftSize, response), fftSize, periodic);
       // RemoveDCComponent (in place, as in WORLD: the first half is replaced).
       let dc = 0;
       for (let i = half; i < fftSize; ++i) dc += periodic[i];
@@ -187,16 +190,15 @@ export function worldSynthesis(
     }
     average /= noiseSize;
     for (let i = 0; i < noiseSize; ++i) noise[i] -= average;
-    const ns = forwardReal(noise, fftSize);
+    forwardReal(noise, fftSize, fftSize, ns);
     if (currentVuv !== 0) for (let i = 0; i <= half; ++i) logSpec[i] = Math.log(env[i] * ap[i]) / 2;
     else for (let i = 0; i <= half; ++i) logSpec[i] = Math.log(env[i]) / 2;
-    const mp = minimumPhaseSpectrum(logSpec, fftSize);
-    const prod: HalfSpectrum = { re: new Float64Array(half + 1), im: new Float64Array(half + 1) };
+    minimumPhaseSpectrum(logSpec, fftSize, mp);
     for (let i = 0; i <= half; ++i) {
       prod.re[i] = mp.re[i] * ns.re[i] - mp.im[i] * ns.im[i];
       prod.im[i] = mp.re[i] * ns.im[i] + mp.im[i] * ns.re[i];
     }
-    fftshift(inverseRealUnnormalized(prod, fftSize), fftSize, aperiodic);
+    fftshift(inverseRealUnnormalized(prod, fftSize, response), fftSize, aperiodic);
 
     const sq = Math.sqrt(noiseSize);
     const offset = tb.index[p] - half + 1;

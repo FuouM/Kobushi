@@ -32,10 +32,34 @@ import {
   matlabRound,
   nuttallWindow,
   Randn,
+  halfSpectrum,
+  type HalfSpectrum,
 } from './common.ts';
 
 const HANNING = 1;
 const BLACKMAN = 2;
+
+/** The last window of each kind (it depends only on type, ratio and f0, not on position). */
+const windowCache = new Map<number, { f0: number; window: Float64Array }>();
+
+function getWindow(fs: number, f0: number, windowType: number, ratio: number, hw: number): Float64Array {
+  const key = windowType * 16 + ratio;
+  const hit = windowCache.get(key);
+  if (hit && hit.f0 === f0 && hit.window.length === hw * 2 + 1) return hit.window;
+  const n = hw * 2 + 1;
+  const window = new Float64Array(n);
+  // Symmetric about hw (p and −p give cos values that match exactly), so compute half.
+  for (let i = 0; i <= hw; ++i) {
+    const p = (2 * (i - hw)) / ratio / fs;
+    window[i] =
+      windowType === HANNING
+        ? 0.5 * Math.cos(kPi * p * f0) + 0.5
+        : 0.42 + 0.5 * Math.cos(kPi * p * f0) + 0.08 * Math.cos(kPi * p * f0 * 2);
+    window[n - 1 - i] = window[i];
+  }
+  windowCache.set(key, { f0, window });
+  return window;
+}
 
 /** F0-adaptive window (Hann or Blackman, `ratio` periods long), DC removed; written to wave[0..2·half]. */
 function getWindowedWaveform(
@@ -50,48 +74,68 @@ function getWindowedWaveform(
 ): void {
   const hw = matlabRound((ratio * fs) / f0 / 2);
   const n = hw * 2 + 1;
-  const window = new Float64Array(n);
+  const window = getWindow(fs, f0, windowType, ratio, hw);
   const origin = matlabRound(position * fs + 0.001);
-  for (let i = 0; i < n; ++i) {
-    const p = (2 * (i - hw)) / ratio / fs;
-    window[i] =
-      windowType === HANNING
-        ? 0.5 * Math.cos(kPi * p * f0) + 0.5
-        : 0.42 + 0.5 * Math.cos(kPi * p * f0) + 0.08 * Math.cos(kPi * p * f0 * 2);
-  }
-  for (let i = 0; i < n; ++i) {
-    const safe = Math.min(x.length - 1, Math.max(0, origin + i - hw));
-    wave[i] = x[safe] * window[i] + randn.next() * kSafeGuardD4C;
-  }
+  const last = x.length - 1;
   let w1 = 0;
   let w2 = 0;
   for (let i = 0; i < n; ++i) {
-    w1 += wave[i];
+    const safe = Math.min(last, Math.max(0, origin + i - hw));
+    const v = x[safe] * window[i] + randn.next() * kSafeGuardD4C;
+    wave[i] = v;
+    w1 += v;
     w2 += window[i];
   }
   const coef = w1 / w2;
   for (let i = 0; i < n; ++i) wave[i] -= window[i] * coef;
 }
 
+/** Per-size work buffers for one D4C frame. */
+interface D4CWork {
+  wave: Float64Array;
+  a: HalfSpectrum;
+  b: HalfSpectrum;
+  c1: Float64Array;
+  c2: Float64Array;
+}
+const d4cWork = new Map<number, D4CWork>();
+function workFor(fftSize: number): D4CWork {
+  let w = d4cWork.get(fftSize);
+  if (!w) {
+    const half = fftSize / 2;
+    w = {
+      wave: new Float64Array(fftSize),
+      a: halfSpectrum(fftSize),
+      b: halfSpectrum(fftSize),
+      c1: new Float64Array(half + 1),
+      c2: new Float64Array(half + 1),
+    };
+    d4cWork.set(fftSize, w);
+  }
+  return w;
+}
+
 function getCentroid(x: Float32Array, fs: number, f0: number, fftSize: number, position: number, out: Float64Array, randn: Randn): void {
   const half = fftSize / 2;
-  const wave = new Float64Array(fftSize);
+  const w = workFor(fftSize);
+  const wave = w.wave;
+  wave.fill(0);
   getWindowedWaveform(x, fs, f0, position, BLACKMAN, 4, wave, randn);
   const m = matlabRound((2 * fs) / f0) * 2;
   let power = 0;
   for (let i = 0; i <= m; ++i) power += wave[i] * wave[i];
   const norm = Math.sqrt(power);
   for (let i = 0; i <= m; ++i) wave[i] /= norm;
-  const a = forwardReal(wave, fftSize);
-  for (let i = 0; i < fftSize; ++i) wave[i] *= i + 1;
-  const b = forwardReal(wave, fftSize);
+  const a = forwardReal(wave, fftSize, fftSize, w.a);
+  // wave is zero past m, so only the first m + 1 samples change.
+  for (let i = 0; i <= m; ++i) wave[i] *= i + 1;
+  const b = forwardReal(wave, fftSize, fftSize, w.b);
   for (let i = 0; i <= half; ++i) out[i] = b.re[i] * a.re[i] + a.im[i] * b.im[i];
 }
 
 function getStaticCentroid(x: Float32Array, fs: number, f0: number, fftSize: number, position: number, out: Float64Array, randn: Randn): void {
   const half = fftSize / 2;
-  const c1 = new Float64Array(half + 1);
-  const c2 = new Float64Array(half + 1);
+  const { c1, c2 } = workFor(fftSize);
   getCentroid(x, fs, f0, fftSize, position - 0.25 / f0, c1, randn);
   getCentroid(x, fs, f0, fftSize, position + 0.25 / f0, c2, randn);
   for (let i = 0; i <= half; ++i) out[i] = c1[i] + c2[i];
@@ -100,9 +144,11 @@ function getStaticCentroid(x: Float32Array, fs: number, f0: number, fftSize: num
 
 function getSmoothedPowerSpectrum(x: Float32Array, fs: number, f0: number, fftSize: number, position: number, out: Float64Array, randn: Randn): void {
   const half = fftSize / 2;
-  const wave = new Float64Array(fftSize);
+  const w = workFor(fftSize);
+  const wave = w.wave;
+  wave.fill(0);
   getWindowedWaveform(x, fs, f0, position, HANNING, 4, wave, randn);
-  const s = forwardReal(wave, fftSize);
+  const s = forwardReal(wave, fftSize, fftSize, w.a);
   for (let i = 0; i <= half; ++i) out[i] = s.re[i] * s.re[i] + s.im[i] * s.im[i];
   dcCorrection(out, f0, fs, fftSize, out);
   linearSmoothing(out, f0, fs, fftSize, out);
@@ -112,11 +158,52 @@ function getStaticGroupDelay(centroid: Float64Array, power: Float64Array, fs: nu
   const half = fftSize / 2;
   for (let i = 0; i <= half; ++i) out[i] = centroid[i] / power[i];
   linearSmoothing(out, f0 / 2, fs, fftSize, out);
-  const smoothed = new Float64Array(half + 1);
+  const smoothed = workFor(fftSize).c1;
   linearSmoothing(out, f0, fs, fftSize, smoothed);
   for (let i = 0; i <= half; ++i) out[i] -= smoothed[i];
 }
 
+/**
+ * Rearrange a[lo..hi] so that a[k] holds the value it would have after an
+ * ascending sort, with nothing larger before it and nothing smaller after it.
+ */
+function selectKth(a: Float64Array, k: number, lo: number, hi: number): void {
+  while (hi > lo) {
+    // Median of three as pivot.
+    const mid = (lo + hi) >>> 1;
+    if (a[mid] < a[lo]) swap(a, mid, lo);
+    if (a[hi] < a[lo]) swap(a, hi, lo);
+    if (a[hi] < a[mid]) swap(a, hi, mid);
+    const pivot = a[mid];
+    let i = lo;
+    let j = hi;
+    while (i <= j) {
+      while (a[i] < pivot) i++;
+      while (a[j] > pivot) j--;
+      if (i <= j) {
+        swap(a, i, j);
+        i++;
+        j--;
+      }
+    }
+    if (k <= j) hi = j;
+    else if (k >= i) lo = i;
+    else return;
+  }
+}
+
+function swap(a: Float64Array, i: number, j: number): void {
+  const t = a[i];
+  a[i] = a[j];
+  a[j] = t;
+}
+
+/**
+ * Per 3 kHz band: share of the windowed group delay's power spectrum outside
+ * its `boundary + 1` strongest bins, in dB. WORLD sorts the spectrum and reads
+ * two cumulative sums; a selection gives the same split in linear time, and
+ * the two sums then differ from WORLD's only in summation order (≈1e-15).
+ */
 function getCoarseAperiodicity(
   groupDelay: Float64Array,
   fs: number,
@@ -130,16 +217,22 @@ function getCoarseAperiodicity(
   const windowLength = window.length;
   const boundary = matlabRound((fftSize * 8) / windowLength);
   const hw = Math.trunc(windowLength / 2);
-  const wave = new Float64Array(fftSize);
-  const power = new Float64Array(half + 1);
+  const w = workFor(fftSize);
+  const wave = w.wave;
+  wave.fill(0);
+  const power = w.c2;
+  const keep = half - boundary; // bins 0..keep−1 of the sorted spectrum form the numerator
   for (let i = 0; i < count; ++i) {
     const center = Math.trunc((kFrequencyInterval * (i + 1) * fftSize) / fs);
     for (let j = 0; j <= hw * 2; ++j) wave[j] = groupDelay[center - hw + j] * window[j];
-    const s = forwardReal(wave, fftSize);
+    const s = forwardReal(wave, fftSize, hw * 2 + 1, w.a);
     for (let j = 0; j <= half; ++j) power[j] = s.re[j] * s.re[j] + s.im[j] * s.im[j];
-    power.sort();
-    for (let j = 1; j <= half; ++j) power[j] += power[j - 1];
-    out[outOffset + i] = 10 * Math.log10(power[half - boundary - 1] / power[half]);
+    selectKth(power, keep - 1, 0, half);
+    let low = 0;
+    for (let j = 0; j < keep; ++j) low += power[j];
+    let high = 0;
+    for (let j = keep; j <= half; ++j) high += power[j];
+    out[outOffset + i] = 10 * Math.log10(low / (low + high));
   }
 }
 

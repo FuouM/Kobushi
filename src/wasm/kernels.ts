@@ -5,8 +5,9 @@
  * the same order and without fused multiply-add, so the two paths give
  * bit-identical results (test/acceleration.test.ts checks this).
  *
- *   fft(z, tw, rev, n, log2, sign)   in-place complex FFT, interleaved re/im,
- *                                     same radix-4 schedule as FFT in fft.ts
+ *   fft(re, im, src, interleaved,    complex FFT into split re/im arrays from an
+ *       tw, rev, n, log2, sign)       interleaved or split source, same radix-4
+ *                                     schedule as FFT in fft.ts
  *   axpy(y, x, a, n)                 y[i] += a·x[i]
  *   matmul(out, a, b, M, K, N)       out[M×N] += a[M×K]·b[K×N], skipping a = 0
  *
@@ -33,99 +34,157 @@ function loopRange(b: Body, i: number, init: () => void, end: () => void, step: 
   );
 }
 
-function fftKernel(): Body {
-  // params: z, tw, rev, n, log2, sign
-  const b = new Body([I32, I32, I32, I32, I32, F64]);
-  const [Z, TW, REV, N, LOG2, SG] = [0, 1, 2, 3, 4, 5];
+/**
+ * Complex FFT on split real/imaginary arrays (same schedule and arithmetic as
+ * FFT.transformJs in fft.ts). The bit-reversal permutation is done out of
+ * place while copying the input in, from either an interleaved (re, im, …)
+ * or a split source, so callers never need a separate (de)interleave pass.
+ *
+ * Radix-4 stages with quarter length q ≥ 2 run two butterflies per step with
+ * f64x2 lanes (k, k + 1): every multiply and add then works on plain lanes,
+ * with no shuffles. Their twiddles are stored per pair of k as
+ * (w1r, w1r′, w1i, w1i′, w2r, w2r′, w2i, w2i′); the q = 1 stage (even log2)
+ * and the radix-2 stage (odd log2) are scalar.
+ */
+function fftSplitKernel(): Body {
+  // params: re, im, src, interleaved, tw, rev, n, log2, sign
+  const b = new Body([I32, I32, I32, I32, I32, I32, I32, I32, F64]);
+  const [RE, IM, SRC, INTER, TW, REV, N, LOG2, SG] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
   const i = b.local(I32);
   const j = b.local(I32);
-  const p0 = b.local(I32);
-  const p1 = b.local(I32);
-  const p2 = b.local(I32);
-  const p3 = b.local(I32);
   const len = b.local(I32);
-  const len16 = b.local(I32);
+  const len8 = b.local(I32);
   const L = b.local(I32);
   const s = b.local(I32);
   const k = b.local(I32);
   const t = b.local(I32);
   const o = b.local(I32);
-  const [va, vb, vc, vd, e0, e1, f0, f1, g0, g1, w1, w2, sgv, rot] = Array.from({ length: 14 }, () => b.local(V128));
+  const r0 = b.local(I32);
+  const m0 = b.local(I32);
+  const nsg = b.local(F64);
 
-  // Bit-reversal permutation.
+  // Permuted copy: re[i] = src[rev[i]].
   loopRange(b, i, () => b.i32(0), () => b.get(N), () => b.i32(1), () => {
     b.get(REV).get(i).i32(2).shl().add().i32Load().set(j);
-    b.get(j).get(i).gtU().if(() => {
-      b.get(Z).get(i).i32(4).shl().add().set(p0);
-      b.get(Z).get(j).i32(4).shl().add().set(p1);
-      b.get(p0).v128Load().set(va);
-      b.get(p0).get(p1).v128Load().v128Store();
-      b.get(p1).get(va).v128Store();
+    b.get(RE).get(i).i32(3).shl().add().set(r0);
+    b.get(IM).get(i).i32(3).shl().add().set(m0);
+    b.get(INTER).if(() => {
+      b.get(SRC).get(j).i32(4).shl().add().set(o);
+      b.get(r0).get(o).f64Load().f64Store();
+      b.get(m0).get(o).f64Load(8).f64Store();
+    });
+    b.get(INTER).eqz().if(() => {
+      b.get(SRC).get(j).i32(3).shl().add().set(o);
+      b.get(r0).get(o).f64Load().f64Store();
+      b.get(m0).get(o).get(N).i32(3).shl().add().f64Load().f64Store();
     });
   });
 
-  // Odd log2: one radix-2 stage of length 2 first.
+  // Odd log2: radix-2 stage of length 2 (x[a] + x[a+1], x[a] − x[a+1]).
+  const xr = b.local(F64);
   b.i32(1).set(len);
   b.get(LOG2).i32(1).and().if(() => {
     loopRange(b, i, () => b.i32(0), () => b.get(N), () => b.i32(2), () => {
-      b.get(Z).get(i).i32(4).shl().add().set(p0);
-      b.get(p0).v128Load().set(va);
-      b.get(p0).v128Load(16).set(vb);
-      b.get(p0).get(va).get(vb).vAdd().v128Store();
-      b.get(p0).get(va).get(vb).vSub().v128Store(16);
+      for (const base of [RE, IM]) {
+        b.get(base).get(i).i32(3).shl().add().set(o);
+        b.get(o).f64Load(8).set(xr);
+        b.get(o).get(o).f64Load().get(xr).f64Sub().f64Store(8);
+        b.get(o).get(o).f64Load().get(xr).f64Add().f64Store();
+      }
     });
     b.i32(2).set(len);
   });
 
-  // sgv = (1, sign) conjugates twiddles for the inverse; rot = (sign, −sign) applies ∓i.
-  b.v128Const(1, 0).get(SG).splat().v128Const(0, 1).vMul().vAdd().set(sgv);
-  b.get(SG).splat().v128Const(1, -1).vMul().set(rot);
+  b.get(SG).f64Neg().set(nsg);
 
-  const cmul = (x: number, w: number) => {
-    b.get(x).get(w).dupLane(0).vMul();
-    b.get(x).get(x).swapLanes().get(w).dupLane(1).vMul().v128Const(-1, 1).vMul();
-    b.vAdd();
-  };
+  /** One radix-4 butterfly (scalar) or two (vector), on locals of the matching type. */
+  function butterfly(vec: boolean): void {
+    const T = vec ? V128 : F64;
+    const [w1r, w1i, w2r, w2i, ar, ai, br, bi, cr, ci, dr, di, e0r, e0i, e1r, e1i, f0r, f0i, f1r, f1i, sgv, nsgv] = Array.from(
+      { length: 22 },
+      () => b.local(T),
+    );
+    const ld = (off: number) => (vec ? b.v128Load(off) : b.f64Load(off));
+    const st = (off: number) => (vec ? b.v128Store(off) : b.f64Store(off));
+    const mul = () => (vec ? b.vMul() : b.f64Mul());
+    const add = () => (vec ? b.vAdd() : b.f64Add());
+    const sub = () => (vec ? b.vSub() : b.f64Sub());
+    if (vec) {
+      b.get(SG).splat().set(sgv);
+      b.get(nsg).splat().set(nsgv);
+    } else {
+      b.get(SG).set(sgv);
+      b.get(nsg).set(nsgv);
+    }
+    const step = vec ? 2 : 1;
+    loopRange(b, s, () => b.i32(0), () => b.get(N), () => b.get(L), () => {
+      loopRange(b, k, () => b.i32(0), () => b.get(len), () => b.i32(step), () => {
+        // Twiddles: w1i and w2i get the sign (conjugate for the inverse).
+        b.get(t).get(k).i32(5).shl().add().set(o);
+        if (vec) {
+          b.get(o); ld(0); b.set(w1r);
+          b.get(o); ld(16); b.get(sgv); b.vMul(); b.set(w1i);
+          b.get(o); ld(32); b.set(w2r);
+          b.get(o); ld(48); b.get(sgv); b.vMul(); b.set(w2i);
+        } else {
+          b.get(o).f64Load(0).set(w1r);
+          b.get(sgv).get(o).f64Load(8).f64Mul().set(w1i);
+          b.get(o).f64Load(16).set(w2r);
+          b.get(sgv).get(o).f64Load(24).f64Mul().set(w2i);
+        }
+        b.get(s).get(k).add().i32(3).shl().set(o); // byte offset of i0
+        const at = (base: number, quarter: number) => {
+          b.get(base).get(o).add();
+          for (let q = 0; q < quarter; q++) b.get(len8).add();
+        };
+        // a, c
+        at(RE, 0); ld(0); b.set(ar);
+        at(IM, 0); ld(0); b.set(ai);
+        at(RE, 2); ld(0); b.set(cr);
+        at(IM, 2); ld(0); b.set(ci);
+        // b = x1·w2, d = x3·w2: (xr·wr − xi·wi, xr·wi + xi·wr)
+        for (const [q, yr, yi] of [[1, br, bi], [3, dr, di]] as const) {
+          at(RE, q); ld(0); b.set(e0r);
+          at(IM, q); ld(0); b.set(e0i);
+          b.get(e0r).get(w2r); mul(); b.get(e0i).get(w2i); mul(); sub(); b.set(yr);
+          b.get(e0r).get(w2i); mul(); b.get(e0i).get(w2r); mul(); add(); b.set(yi);
+        }
+        b.get(ar).get(br); add(); b.set(e0r);
+        b.get(ai).get(bi); add(); b.set(e0i);
+        b.get(ar).get(br); sub(); b.set(e1r);
+        b.get(ai).get(bi); sub(); b.set(e1i);
+        b.get(cr).get(dr); add(); b.set(f0r);
+        b.get(ci).get(di); add(); b.set(f0i);
+        b.get(cr).get(dr); sub(); b.set(f1r);
+        b.get(ci).get(di); sub(); b.set(f1i);
+        // g0 = f0·w1 (into br, bi); h1 = f1·w1 (into cr, ci); g1 = (sg·h1i, −sg·h1r) (into dr, di)
+        b.get(f0r).get(w1r); mul(); b.get(f0i).get(w1i); mul(); sub(); b.set(br);
+        b.get(f0r).get(w1i); mul(); b.get(f0i).get(w1r); mul(); add(); b.set(bi);
+        b.get(f1r).get(w1r); mul(); b.get(f1i).get(w1i); mul(); sub(); b.set(cr);
+        b.get(f1r).get(w1i); mul(); b.get(f1i).get(w1r); mul(); add(); b.set(ci);
+        b.get(sgv).get(ci); mul(); b.set(dr);
+        b.get(nsgv).get(cr); mul(); b.set(di);
+        at(RE, 0); b.get(e0r).get(br); add(); st(0);
+        at(IM, 0); b.get(e0i).get(bi); add(); st(0);
+        at(RE, 2); b.get(e0r).get(br); sub(); st(0);
+        at(IM, 2); b.get(e0i).get(bi); sub(); st(0);
+        at(RE, 1); b.get(e1r).get(dr); add(); st(0);
+        at(IM, 1); b.get(e1i).get(di); add(); st(0);
+        at(RE, 3); b.get(e1r).get(dr); sub(); st(0);
+        at(IM, 3); b.get(e1i).get(di); sub(); st(0);
+      });
+    });
+  }
 
   b.get(TW).set(t);
   b.block(() =>
     b.loop(() => {
       b.get(len).get(N).geU().brIf(1);
       b.get(len).i32(2).shl().set(L);
-      b.get(len).i32(4).shl().set(len16);
-      loopRange(b, s, () => b.i32(0), () => b.get(N), () => b.get(L), () => {
-        loopRange(b, k, () => b.i32(0), () => b.get(len), () => b.i32(1), () => {
-          b.get(t).get(k).i32(32).mul().add().set(o);
-          b.get(o).v128Load().get(sgv).vMul().set(w1);
-          b.get(o).v128Load(16).get(sgv).vMul().set(w2);
-          b.get(Z).get(s).get(k).add().i32(4).shl().add().set(p0);
-          b.get(p0).get(len16).add().set(p1);
-          b.get(p1).get(len16).add().set(p2);
-          b.get(p2).get(len16).add().set(p3);
-          b.get(p0).v128Load().set(va);
-          b.get(p1).v128Load().set(vb);
-          cmul(vb, w2);
-          b.set(vb);
-          b.get(p2).v128Load().set(vc);
-          b.get(p3).v128Load().set(vd);
-          cmul(vd, w2);
-          b.set(vd);
-          b.get(va).get(vb).vAdd().set(e0);
-          b.get(va).get(vb).vSub().set(e1);
-          b.get(vc).get(vd).vAdd().set(f0);
-          b.get(vc).get(vd).vSub().set(f1);
-          cmul(f0, w1);
-          b.set(g0);
-          cmul(f1, w1);
-          b.set(g1);
-          b.get(g1).get(g1).swapLanes().get(rot).vMul().set(g1);
-          b.get(p0).get(e0).get(g0).vAdd().v128Store();
-          b.get(p2).get(e0).get(g0).vSub().v128Store();
-          b.get(p1).get(e1).get(g1).vAdd().v128Store();
-          b.get(p3).get(e1).get(g1).vSub().v128Store();
-        });
-      });
-      b.get(t).get(len).i32(32).mul().add().set(t);
+      b.get(len).i32(3).shl().set(len8);
+      b.get(len).i32(2).ltU().if(() => butterfly(false));
+      b.get(len).i32(2).geU().if(() => butterfly(true));
+      b.get(t).get(len).i32(5).shl().add().set(t);
       b.get(L).set(len);
       b.br(0);
     }),
@@ -188,5 +247,5 @@ function matmulKernel(): Body {
 
 /** The kernel module's bytes (a few KB, built once). */
 export function kernelModuleBytes(): Uint8Array<ArrayBuffer> {
-  return encodeModule({ fft: fftKernel(), axpy: axpyKernel(), matmul: matmulKernel() });
+  return encodeModule({ fft: fftSplitKernel(), axpy: axpyKernel(), matmul: matmulKernel() });
 }

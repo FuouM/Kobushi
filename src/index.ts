@@ -60,7 +60,7 @@ export type { SignalsmithOptions } from './signalsmith.ts';
 export { PghiIntegrator } from './pghi.ts';
 export { hnmShift } from './hnm.ts';
 export type { HnmOptions } from './hnm.ts';
-export { worldShift } from './world/shift.ts';
+export { worldShift, f0TrackToWorld } from './world/shift.ts';
 export type { WorldOptions } from './world/shift.ts';
 export { cheapTrick } from './world/cheaptrick.ts';
 export { d4c } from './world/d4c.ts';
