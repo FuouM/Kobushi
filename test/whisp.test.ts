@@ -7,7 +7,7 @@
 
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { pitchShift, whispShift, trackF0, synthVoice, type WhispOptions } from '../src/index.ts';
+import { pitchShift, whispShift, whispDecompose, trackF0, synthVoice, type WhispOptions } from '../src/index.ts';
 import { SR, SIGNALS, measureF0 } from './support.ts';
 
 function maxAbsDiff(a: Float32Array, b: Float32Array): number {
@@ -53,6 +53,39 @@ describe('whisp', () => {
     const y = pitchShift(silent, SR, 5, { method: 'whisp' });
     assert.equal(y.length, silent.length);
     assert.ok(y.every((v) => v === 0));
+  });
+
+  test('whispDecompose: parts sum to the input, a clean voice is harmonic, a noise burst is residual', () => {
+    for (const s of SIGNALS) {
+      const x = s.signal;
+      const d = whispDecompose(x, SR, { f0Track: trackF0(x, SR) });
+      assert.equal(d.harmonic.length, x.length);
+      assert.equal(d.residual.length, x.length);
+      assert.equal(d.voiced.length, x.length);
+      let sumError = 0;
+      for (let i = 0; i < x.length; i++) sumError = Math.max(sumError, Math.abs(d.harmonic[i] + d.residual[i] - x[i]));
+      assert.ok(sumError < 1e-6, `${s.name}: harmonic + residual differs from the input by ${sumError}`);
+
+      // Steady voiced stretch: nearly everything is in the harmonic part.
+      let er = 0;
+      let ex = 0;
+      for (let i = Math.round(0.2 * SR); i < Math.round(0.6 * SR); i++) {
+        er += d.residual[i] ** 2;
+        ex += x[i] ** 2;
+        assert.equal(d.voiced[i], 1, `${s.name}: sample ${i} not marked voiced`);
+      }
+      const residualDb = 10 * Math.log10(er / ex);
+      assert.ok(residualDb < -30, `${s.name}: residual ${residualDb.toFixed(1)} dB re input in a clean voiced stretch`);
+
+      // Inside the unvoiced noise burst (0.8–1.1 s): no harmonic part at all.
+      for (let i = Math.round(0.85 * SR); i < Math.round(1.05 * SR); i++) {
+        assert.equal(d.harmonic[i], 0, `${s.name}: harmonic part in the noise burst at ${i}`);
+        assert.equal(d.residual[i], x[i]);
+        assert.equal(d.voiced[i], 0);
+      }
+    }
+    const empty = whispDecompose(new Float32Array(0), SR, { f0Track: trackF0(new Float32Array(SR), SR) });
+    assert.equal(empty.harmonic.length + empty.residual.length + empty.voiced.length, 0);
   });
 
   const variants: WhispOptions[] = [
