@@ -27,7 +27,10 @@
  * is the next power of two ≥ the block (the library picks a 2^a·3^b·5^c size);
  * the transpose factor and the formant base frequency are set per block from
  * the per-sample ratio curve and the f0 track (the library's API allows
- * changing both between blocks). Input time = output time (no stretch), so the
+ * changing both between blocks); a block with no f0 (no track, or 0 in the
+ * track) uses the library's own rough estimate from the three highest
+ * spectral peaks, as the library does when no base frequency is set. Input
+ * time = output time (no stretch), so the
  * previous analysis is always exactly one interval back. Added here: optional
  * loudness compensation (`loudnessCompensation`).
  */
@@ -51,7 +54,7 @@ export interface SignalsmithOptions {
    * Default true.
    */
   loudnessCompensation?: boolean;
-  /** f0 used as the formant analysis base frequency (unvoiced frames keep the last voiced value). Needed for formant processing unless `formantBaseHz` is set. */
+  /** f0 used as the formant analysis base frequency. Blocks where it is 0, and every block without a track, use the library's estimate from the spectrum. */
   f0Track?: F0Track;
   /**
    * Formant shift as a frequency ratio, the library's `setFormantFactor`
@@ -62,7 +65,7 @@ export interface SignalsmithOptions {
   /**
    * Fixed formant analysis base frequency in Hz, the library's
    * `setFormantBase` (sets how much the envelope is smoothed). Default 0: use
-   * the f0 track.
+   * the f0 track, or the library's estimate.
    */
   formantBaseHz?: number;
 }
@@ -120,9 +123,6 @@ export function signalsmithShift(
   const formantComp = opts.formantCompensation ?? true;
   const formantShift = opts.formantShift ?? 1;
   const formantBaseHz = opts.formantBaseHz ?? 0;
-  if ((formantComp || formantShift !== 1) && !opts.f0Track && !(formantBaseHz > 0)) {
-    throw new Error('signalsmith: formant processing needs an f0 track or formantBaseHz');
-  }
   const B = Math.trunc(sampleRate * (opts.blockSeconds ?? 0.12));
   const H = Math.trunc(sampleRate * (opts.intervalSeconds ?? 0.03));
   const tonalityHz = opts.tonalityLimit ?? 8000;
@@ -170,6 +170,45 @@ export function signalsmithShift(
     shiftSin[i] = Math.sin((Math.PI * m) / N);
   }
   const idx = (m: number) => (m < 0 ? m + N : m);
+
+  // estimateFrequency(): base frequency in bands from the three highest local maxima of formantMetric.
+  let freqEstimateWeighted = 0;
+  let freqEstimateWeight = 0;
+  const estimateFrequency = (): number => {
+    let p0 = 0;
+    let p1 = 0;
+    let p2 = 0;
+    for (let b = 1; b < bands - 1; ++b) {
+      const e = formantMetric[b];
+      if (e < formantMetric[b - 1] || e <= formantMetric[b + 1]) continue;
+      if (e > formantMetric[p0]) {
+        if (e > formantMetric[p1]) {
+          p0 = p1;
+          if (e > formantMetric[p2]) {
+            p1 = p2;
+            p2 = b;
+          } else {
+            p1 = b;
+          }
+        } else {
+          p0 = b;
+        }
+      }
+    }
+    let peakEstimate = p2;
+    if (formantMetric[p1] > formantMetric[p2] * 0.1) {
+      let diff = Math.abs(peakEstimate - p1);
+      if (diff > Math.trunc(peakEstimate / 8) && diff < Math.trunc((peakEstimate * 7) / 8)) peakEstimate %= diff;
+      if (formantMetric[p0] > formantMetric[p2] * 0.01) {
+        diff = Math.abs(peakEstimate - p0);
+        if (diff > Math.trunc(peakEstimate / 8) && diff < Math.trunc((peakEstimate * 7) / 8)) peakEstimate %= diff;
+      }
+    }
+    const weight = formantMetric[p2];
+    freqEstimateWeighted += (peakEstimate * weight - freqEstimateWeighted) * 0.25;
+    freqEstimateWeight += (weight - freqEstimateWeight) * 0.25;
+    return freqEstimateWeighted / (freqEstimateWeight + 1e-30);
+  };
 
   /** Modified (half-bin) spectrum of the block whose window peak sits at sample c. */
   const analyse = (c: number, dRe: Float64Array, dIm: Float64Array) => {
@@ -312,26 +351,37 @@ export function signalsmithShift(
     }
 
     if (formantShift !== 1 || (formantComp && mapped)) {
-      let freqEstimate: number;
-      if (formantBaseHz > 0) {
-        freqEstimate = freqToBand(formantBaseHz / sampleRate);
-      } else {
-        const track = opts.f0Track!;
-        const fIdx = Math.max(0, Math.min(track.f0.length - 1, Math.round(cc / track.hop)));
-        freqEstimate = freqToBand(track.f0[fIdx] / sampleRate);
-      }
       for (let b = 0; b < bands; b++) formantMetric[b] = inputEnergy[b];
       formantMetric[bands] = formantMetric[bands + 1] = 0;
+      let baseHz = formantBaseHz;
+      if (!(baseHz > 0) && opts.f0Track) {
+        const track = opts.f0Track;
+        baseHz = track.f0[Math.max(0, Math.min(track.f0.length - 1, Math.round(cc / track.hop)))];
+      }
+      const freqEstimate = baseHz > 0 ? freqToBand(baseHz / sampleRate) : estimateFrequency();
+      // std::max / std::min semantics: a NaN product (0 · ∞ on a silent block) keeps the metric.
       let decay = 1 - 1 / (freqEstimate * 0.5 + 1);
       let e = 0;
       for (let rep = 0; rep < 2; rep++) {
-        for (let b = bands - 1; b >= 0; --b) formantMetric[b] = e = Math.max(formantMetric[b], e * decay);
-        for (let b = 0; b < bands; ++b) formantMetric[b] = e = Math.max(formantMetric[b], e * decay);
+        for (let b = bands - 1; b >= 0; --b) {
+          const d = e * decay;
+          formantMetric[b] = e = formantMetric[b] < d ? d : formantMetric[b];
+        }
+        for (let b = 0; b < bands; ++b) {
+          const d = e * decay;
+          formantMetric[b] = e = formantMetric[b] < d ? d : formantMetric[b];
+        }
       }
       decay = 1 / decay;
       for (let rep = 0; rep < 2; rep++) {
-        for (let b = bands - 1; b >= 0; --b) formantMetric[b] = e = Math.min(formantMetric[b], e * decay);
-        for (let b = 0; b < bands; ++b) formantMetric[b] = e = Math.min(formantMetric[b], e * decay);
+        for (let b = bands - 1; b >= 0; --b) {
+          const d = e * decay;
+          formantMetric[b] = e = d < formantMetric[b] ? d : formantMetric[b];
+        }
+        for (let b = 0; b < bands; ++b) {
+          const d = e * decay;
+          formantMetric[b] = e = d < formantMetric[b] ? d : formantMetric[b];
+        }
       }
       const getFormant = (band: number) => {
         if (band < 0) return 0;

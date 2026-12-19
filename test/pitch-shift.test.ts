@@ -110,6 +110,40 @@ describe('pitch curve 0 → +7 st', () => {
   }
 });
 
+describe('inputs with no f0: finite output of the same level', () => {
+  const voice = SIGNALS[0].signal;
+  const n = SR;
+  const noise = new Float32Array(n);
+  let seed = 12345;
+  for (let i = 0; i < n; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    noise[i] = (seed / 4294967296 - 0.5) * 0.2;
+  }
+  const lateVoice = new Float32Array(n);
+  lateVoice.set(voice.subarray(0, n >> 1), n >> 1);
+  const cases: [string, Float32Array][] = [
+    ['silence then voice', lateVoice],
+    ['white noise', noise],
+    ['digital silence', new Float32Array(n)],
+  ];
+  const rms = (v: Float32Array) => Math.sqrt(v.reduce((a, s) => a + s * s, 0) / v.length);
+  for (const [name, x] of cases) {
+    for (const method of PITCH_SHIFT_METHODS) {
+      for (const st of [-7, 7]) {
+        test(`${name}, ${method} ${st} st`, () => {
+          const y = pitchShift(x, SR, st, { method });
+          assert.equal(y.length, x.length);
+          assert.ok(y.every(Number.isFinite), 'non-finite samples');
+          const ratio = rms(y) / (rms(x) || 1);
+          // WORLD's spectral floor leaves noise near −160 dBFS.
+          if (rms(x) === 0) assert.ok(rms(y) < 1e-6, `RMS ${rms(y)}`);
+          else assert.ok(ratio > 0.4 && ratio < 2.5, `RMS ratio ${ratio.toFixed(3)}`);
+        });
+      }
+    }
+  }
+});
+
 describe('a constant curve matches the constant shift', () => {
   const x = SIGNALS[0].signal;
   const curve = new Float32Array(x.length).fill(7);

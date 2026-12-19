@@ -84,5 +84,8 @@ export function viterbiPath(
     if (voiced[t]) last = f0[t];
     else f0[t] = last;
   }
+  // Frames before the first voiced one take its value.
+  const firstVoiced = voiced.indexOf(1);
+  if (firstVoiced > 0) f0.fill(f0[firstVoiced], 0, firstVoiced);
   return { f0, voiced, aperiodicity, hop, sampleRate };
 }
