@@ -14,7 +14,9 @@
  *   tracking.signals  ── 'shs' ────────────▶ SHS graph on a task's outputs (for the shift back);
  *                     ◀── candidates ──────   the Viterbi path runs in the worker (src/shs.ts)
  *   worldShift(x, st) ── 'world' ──────────▶ WORLD analysis of x (kept while the worker shifts the
- *     Harvest, pulse plan in the worker        same signal again) and synthesis (bench/gpu/world.ts)
+ *     pulse plan in the worker                 same signal again) and synthesis (bench/gpu/world.ts)
+ *   a shifter's device half ── 'device' ───▶ the named method of one of `Devices`: the worker runs
+ *     (`remote`)                               the shifter's CPU stages around it (e.g. harvest.ts)
  *
  * The worker resamples to 16 kHz for UTMOS, runs its head on the encoder's
  * activations, and does the period picking, so the main thread only drives
@@ -28,9 +30,13 @@ import { expectedTrack, type InputAnalysis, type Scoring } from '../scoring.ts';
 import { utmosInput } from '../utmos/index.ts';
 import { loadUtmosHead, type Ssl, type UtmosEncoder } from '../utmos/gpu.ts';
 import { analysisOf, shsTrackOf, type GpuDsp, type RawAnalysis, type RawShs } from './dsp.ts';
-import { harvestRaw } from '../../src/world/harvest.ts';
+import { harvestOn, type HarvestDevice } from './harvest.ts';
 import { worldPlan, type GpuWorld, type WorldAnalysis, type WorldPlan } from './world.ts';
-import { WORLD_FRAME_MS } from './world-shape.ts';
+
+/** The device halves of the shifters' GPU ports: what a worker calls on the main thread by name. */
+export interface Devices {
+  harvest: HarvestDevice;
+}
 
 interface InputRequest {
   kind: 'input';
@@ -76,7 +82,15 @@ interface WorldRequest {
   plan: WorldPlan;
 }
 
-type Request = InputRequest | OutputsRequest | LsdRequest | ShsRequest | WorldRequest;
+/** `method` of `Devices[device]` with `args`: plain typed arrays and numbers in, the same out. */
+interface DeviceRequest {
+  kind: 'device';
+  device: keyof Devices;
+  method: string;
+  args: unknown[];
+}
+
+type Request = InputRequest | OutputsRequest | LsdRequest | ShsRequest | WorldRequest | DeviceRequest;
 
 /** Worker → main; `gpu` numbers the request within its worker. */
 export type GpuRequest = { gpu: number } & Request;
@@ -101,7 +115,7 @@ interface OutputsResult {
 /** Main → worker: the answer to request `gpuReply`, or why it failed. */
 export interface GpuReply {
   gpuReply: number;
-  result?: InputResult | OutputsResult | RawShs | Float32Array;
+  result?: unknown;
   error?: string;
 }
 
@@ -114,13 +128,18 @@ export interface GpuReply {
 export function gpuService(
   dsp: GpuDsp,
   world: GpuWorld,
+  devices: Devices,
   encoder: UtmosEncoder | undefined,
   onFailure: (e: Error) => void,
 ): (worker: Worker, request: GpuRequest) => void {
   const inputs = new Map<string, Promise<InputResult>>();
   /** Each worker's latest WORLD analysis. */
   const analyses = new Map<Worker, { signal: number; analysis: Promise<WorldAnalysis> }>();
-  const answer = (worker: Worker, r: GpuRequest): Promise<InputResult | OutputsResult | RawShs | Float32Array> => {
+  const answer = (worker: Worker, r: GpuRequest): Promise<unknown> => {
+    if (r.kind === 'device') {
+      const methods = devices[r.device] as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+      return methods[r.method](...r.args);
+    }
     if (r.kind === 'world') {
       let kept = analyses.get(worker);
       if (kept?.signal !== r.signal) {
@@ -156,7 +175,7 @@ export function gpuService(
       (result) => worker.postMessage({ gpuReply: request.gpu, result } satisfies GpuReply),
       (e: Error) => {
         worker.postMessage({ gpuReply: request.gpu, error: e.message } satisfies GpuReply);
-        onFailure(new Error(`GPU scoring failed (${request.kind}, ${request.sampleRate} Hz): ${e.message}`));
+        onFailure(new Error(`GPU request failed (${request.kind === 'device' ? `${request.device}.${request.method}` : `${request.kind}, ${request.sampleRate} Hz`}): ${e.message}`));
       },
     );
   };
@@ -165,7 +184,7 @@ export function gpuService(
 /**
  * Worker thread: a `Scoring` whose numbers come from the main thread's GPU
  * service, and src/world's shift through its WORLD graphs (`worldShift`:
- * Harvest and the pulse plan here, once per signal for the f0).
+ * Harvest's CPU stages and the pulse plan here, once per signal for the f0).
  */
 export function gpuScoring(
   port: MessagePort,
@@ -229,15 +248,19 @@ export function gpuScoring(
       return Array.from(r);
     },
   };
-  const signals = new WeakMap<Float32Array, { signal: number; f0: Float64Array }>();
+  /** A device half as seen from here: every method is a request to the main thread. */
+  const remote = <K extends keyof Devices>(device: K): Devices[K] =>
+    new Proxy({}, { get: (_, method: string) => (...args: unknown[]) => ask({ kind: 'device', device, method, args }) }) as Devices[K];
+  const harvest = harvestOn(remote('harvest'));
+  const signals = new WeakMap<Float32Array, { signal: number; f0: Promise<Float64Array> }>();
   let nextSignal = 0;
-  const worldShift = (x: Float32Array, sampleRate: number, semitones: number): Promise<Float32Array> => {
+  const worldShift = async (x: Float32Array, sampleRate: number, semitones: number): Promise<Float32Array> => {
     let s = signals.get(x);
     if (!s) {
-      s = { signal: nextSignal++, f0: harvestRaw(x, sampleRate, { framePeriod: WORLD_FRAME_MS }).f0 };
+      s = { signal: nextSignal++, f0: harvest(x, sampleRate) };
       signals.set(x, s);
     }
-    return ask<Float32Array>({ kind: 'world', sampleRate, signal: s.signal, x, plan: worldPlan(x, sampleRate, s.f0, Math.pow(2, semitones / 12)) });
+    return ask<Float32Array>({ kind: 'world', sampleRate, signal: s.signal, x, plan: worldPlan(x, sampleRate, await s.f0, Math.pow(2, semitones / 12)) });
   };
   const onReply = (reply: GpuReply): void => {
     const w = waiting.get(reply.gpuReply)!;

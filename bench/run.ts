@@ -62,6 +62,7 @@ import { loadUtmosEncoder } from './utmos/gpu.ts';
 import { cpuScoring, measureTask, type Scoring } from './scoring.ts';
 import { loadGpuDsp } from './gpu/dsp.ts';
 import { deviceSeconds } from './gpu/device.ts';
+import { loadHarvestDevice } from './gpu/harvest.ts';
 import { loadGpuWorld } from './gpu/world.ts';
 import { gpuScoring, gpuService, type GpuReply, type GpuRequest } from './gpu/service.ts';
 
@@ -149,8 +150,11 @@ async function runPool(tasks: Task[], jobs: number, cfg: WorkerConfig, onResult:
   const gpuFailure = new Promise<never>((_, reject) => {
     gpuFailed = reject;
   });
-  const gpu = cfg.device === 'gpu' ? { dsp: await loadGpuDsp(), world: await loadGpuWorld(), encoder: cfg.mos ? await loadUtmosEncoder() : undefined } : undefined;
-  const serve = gpu && gpuService(gpu.dsp, gpu.world, gpu.encoder, gpuFailed);
+  const gpu =
+    cfg.device === 'gpu'
+      ? { dsp: await loadGpuDsp(), world: await loadGpuWorld(), devices: { harvest: await loadHarvestDevice() }, encoder: cfg.mos ? await loadUtmosEncoder() : undefined }
+      : undefined;
+  const serve = gpu && gpuService(gpu.dsp, gpu.world, gpu.devices, gpu.encoder, gpuFailed);
 
   const pool = Promise.all(
     workers.map(async (w) => {
@@ -186,7 +190,7 @@ async function runPool(tasks: Task[], jobs: number, cfg: WorkerConfig, onResult:
     await Promise.all(workers.map((w) => w.terminate()));
     throw e;
   }
-  if (gpu) await Promise.all([gpu.dsp.close(), gpu.world.close(), gpu.encoder?.close()]);
+  if (gpu) await Promise.all([gpu.dsp.close(), gpu.world.close(), gpu.encoder?.close(), ...Object.values(gpu.devices).map((d) => d.close())]);
   return results;
 }
 

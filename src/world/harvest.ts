@@ -51,7 +51,8 @@ interface IntervalSet {
   count: number;
 }
 
-function getWaveformAndSpectrum(x: Float32Array, yLength: number, fftSize: number, r: number): { y: Float64Array; spec: HalfSpectrum } {
+/** Harvest's working signal: `x` decimated by `r` with its mean removed (yLength samples, zero-padded to fftSize), and its spectrum. */
+export function getWaveformAndSpectrum(x: Float32Array, yLength: number, fftSize: number, r: number): { y: Float64Array; spec: HalfSpectrum } {
   const y = new Float64Array(fftSize);
   const xLength = x.length;
   if (r === 1) {
@@ -165,7 +166,8 @@ function f0CandidateContour(zc: IntervalSet[], boundaryF0: number, f0Floor: numb
   }
 }
 
-function detectOfficialCandidates(raw: Float64Array[], nCh: number, f0Length: number, maxCand: number, cands: Float64Array[]): number {
+/** Per frame, the mean of each run of 10 or more adjacent channels that agree (raw[channel][frame] > 0) -> cands[frame]; returns the most a frame has. */
+export function detectOfficialCandidates(raw: Float64Array[], nCh: number, f0Length: number, maxCand: number, cands: Float64Array[]): number {
   let numberOfCandidates = 0;
   const vuv = new Int32Array(nCh);
   const st = new Int32Array(nCh);
@@ -192,7 +194,8 @@ function detectOfficialCandidates(raw: Float64Array[], nCh: number, f0Length: nu
   return numberOfCandidates;
 }
 
-function overlapCandidates(f0Length: number, n: number, cands: Float64Array[]): void {
+/** Copy each frame's `n` candidates to the three frames either side (7·n per frame afterwards). */
+export function overlapCandidates(f0Length: number, n: number, cands: Float64Array[]): void {
   const N = 3;
   for (let i = 1; i <= N; ++i) {
     for (let j = 0; j < n; ++j) {
@@ -310,7 +313,8 @@ function selectBestF0(reference: number, cands: Float64Array, n: number, allowed
   return [best, bestError];
 }
 
-function removeUnreliable(f0Length: number, n: number, cands: Float64Array[], scores: Float64Array[]): void {
+/** Zero the refined candidates that neither neighbouring frame continues within 5 %. */
+export function removeUnreliable(f0Length: number, n: number, cands: Float64Array[], scores: Float64Array[]): void {
   const tmp = cands.map((c) => c.slice());
   for (let i = 1; i < f0Length - 1; ++i) {
     for (let j = 0; j < n; ++j) {
@@ -437,7 +441,8 @@ function fixStep3(f0Step2: Float64Array, f0Length: number, n: number, cands: Flo
   return out;
 }
 
-function fixF0Contour(cands: Float64Array[], scores: Float64Array[], f0Length: number, n: number): Float64Array {
+/** The contour from the refined candidates and their scores (Harvest's four fixing steps). */
+export function fixF0Contour(cands: Float64Array[], scores: Float64Array[], f0Length: number, n: number): Float64Array {
   // SearchF0Base.
   const base = new Float64Array(f0Length);
   for (let i = 0; i < f0Length; ++i) {
@@ -481,7 +486,8 @@ function fixF0Contour(cands: Float64Array[], scores: Float64Array[], f0Length: n
   return step4;
 }
 
-function smoothF0Contour(f0: Float64Array, f0Length: number): Float64Array {
+/** Zero-phase Butterworth smoothing of each voiced section. */
+export function smoothF0Contour(f0: Float64Array, f0Length: number): Float64Array {
   const b = [0.0078202080334971724, 0.015640416066994345];
   const a = [1.7347257688092754, -0.76600660094326412];
   const lag = 300;

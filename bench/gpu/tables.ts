@@ -21,7 +21,7 @@ import { shsGrid, shsSumMatrix } from '../../src/shs.ts';
 import { getFFTSizeForCheapTrick } from '../../src/world/cheaptrick.ts';
 import { d4cLayout } from '../../src/world/d4c.ts';
 import { getDCRemover } from '../../src/world/synthesis.ts';
-import { matlabRound, Randn } from '../../src/world/common.ts';
+import { kCeilF0, kFloorF0, kLog2, matlabRound, Randn } from '../../src/world/common.ts';
 import { WORLD_CLASSES, WORLD_F0_CAP, WORLD_FRAME_MS, WORLD_PULSES } from './world-shape.ts';
 
 /**
@@ -108,6 +108,43 @@ function worldTables(sampleRate: number, maxSamples: number) {
   };
 }
 
+/** Candidate evaluations per run of the Harvest refinement graph (bench/gpu/harvest.ts makes as many runs as a signal needs). */
+const HARVEST_SLOTS = 8192;
+
+/**
+ * Harvest's layout (src/world/harvest.ts harvestGeneralBody with harvestRaw's
+ * defaults) at 1 ms frames: the decimation, the band-pass channels and the
+ * frame positions, in the library's own arithmetic.
+ */
+function harvestTables(sampleRate: number, maxSamples: number) {
+  const decimation = Math.max(Math.min(matlabRound(sampleRate / 8000), 12), 1);
+  const fs = sampleRate / decimation;
+  const adjFloor = kFloorF0 * 0.9;
+  const channels = 1 + Math.trunc((Math.log((kCeilF0 * 1.1) / adjFloor) / kLog2) * 40);
+  const boundaries = Array.from({ length: channels }, (_, i) => adjFloor * Math.pow(2, (i + 1) / 40));
+  const frames = Math.trunc((1000 * maxSamples) / sampleRate) + 1;
+  // refinedF0's window is 2 * halfLen + 1 samples; candidates lie at or above the floor (0.1 % of slack for float32).
+  const halfLen = Math.trunc((1.5 * fs) / (kFloorF0 * 0.999) + 1);
+  const window = 2 * halfLen + 1;
+  return {
+    decimation,
+    fs,
+    samples: Math.ceil(maxSamples / decimation),
+    frames,
+    f0Floor: kFloorF0,
+    f0Ceil: kCeilF0,
+    boundaries,
+    /** The band-pass filter of a channel has 2 * half + 1 taps. */
+    halves: boundaries.map((b) => matlabRound((fs / b) * 2)),
+    /** Frame positions in decimated samples. */
+    positions: Array.from({ length: frames }, (_, i) => (i / 1000) * fs),
+    slots: HARVEST_SLOTS,
+    window,
+    /** refinedF0's largest DFT size: its twiddles for every size come from one table of this many points. */
+    circle: Math.trunc(Math.pow(2, 2 + Math.trunc(Math.log(window) / kLog2))),
+  };
+}
+
 const args = process.argv.slice(2);
 const opt = (name: string, def: string): string => {
   const i = args.indexOf(name);
@@ -118,7 +155,14 @@ mkdirSync(out, { recursive: true });
 for (const sampleRate of opt('--rates', '44100,48000').split(',').map(Number)) {
   const file = join(out, `tables_${sampleRate}.json`);
   const maxSamples = Math.round(MAX_SECONDS * sampleRate);
-  const tables = { sampleRate, maxSamples, batch: BATCH, shs: shsTables(sampleRate, maxSamples), world: worldTables(sampleRate, maxSamples) };
+  const tables = {
+    sampleRate,
+    maxSamples,
+    batch: BATCH,
+    shs: shsTables(sampleRate, maxSamples),
+    world: worldTables(sampleRate, maxSamples),
+    harvest: harvestTables(sampleRate, maxSamples),
+  };
   writeFileSync(file, JSON.stringify(tables));
   const r = tables.shs.resample;
   console.log(`wrote ${file}: SHS at ${tables.shs.grid.rate} Hz, resample ${r.phases} phases x ${r.taps} taps, stride ${r.stride}`);
