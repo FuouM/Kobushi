@@ -17,9 +17,14 @@
  *              prefix stays balanced across speakers / sex).
  * --jobs       worker threads, default cores − 1; tasks are (clip, method).
  * --no-roundtrip  skip the shift-back pass (halves the run time); RT columns are dropped.
- * --mos        also score every output (and input) with UTMOS (bench/utmos; weights
- *              from bench/utmos/fetch.ts). About 0.7 s of compute per second of
- *              audio and ~0.5 GB of memory per worker; roughly doubles the run.
+ * --mos [cpu|gpu]  also score every output (and input) with UTMOS (bench/utmos).
+ *              cpu (default): the TypeScript model in every worker (weights from
+ *              bench/utmos/fetch.ts); about 0.55 s of compute per second of audio
+ *              on an idle core and ~0.5 GB of memory per worker.
+ *              gpu: one ONNX Runtime session on DirectML in the main thread
+ *              (bench/utmos/gpu.ts; files from bench/utmos/export_onnx.py); about
+ *              0.011 s per second of audio on an RTX 3060, the same scores to 4
+ *              decimals. Fails at start-up where DirectML is not available.
  * --resume     continue a stopped run: tasks already in <out>/progress.jsonl are
  *              skipped. Every finished task (one clip × one method, all shifts) is
  *              appended there as it completes, so Ctrl-C loses only the tasks the
@@ -27,9 +32,11 @@
  * Logging: progress (tasks done, share of the estimated work, elapsed, time
  *              left) every 15 s on stderr, errors as they happen; <out>/run.log
  *              gets the same plus one line per finished task (clip, method, seconds).
- * --external   JSON list of command-line shifters (see shifters.ts):
+ * --external   JSON list of extra shifters (see shifters.ts): command-line tools,
  *              [{"id":"rubberband-r3","command":["rubberband","-3","-F","-p","{st}","{in}","{out}"],
  *                "license":"GPL-2.0+","preservesFormants":true}]
+ *              and built-in methods with other options,
+ *              [{"id":"whisp-4","options":{"method":"whisp","whisp":{"periods":4}}}]
  * --out        default .scratch/bench; gets results.json (every row), results.csv, report.md.
  * --baseline   also save the per-corpus, per-method medians to bench/baselines/<name>.json.
  * --compare    add Δ vs bench/baselines/<name>.json to the report and flag
@@ -37,21 +44,21 @@
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { once } from 'node:events';
 import { availableParallelism } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import type { Clip, Measurement, PitchShifter } from './types.ts';
 import type { F0Track } from '../src/yin.ts';
-import { builtinShifters, commandShifter, type CommandShifterSpec } from './shifters.ts';
+import { builtinShifters, externalShifter, type CommandShifterSpec, type VariantShifterSpec } from './shifters.ts';
 import { wavFolderClips } from './dataset.ts';
 import { CORPORA, CORPUS_INFO, loadCorpus } from './corpora/index.ts';
 import { cacheRoot } from './corpora/remote.ts';
 import { MAX_SECONDS } from './corpora/prepare.ts';
 import { f0Track, referenceToTrack, f0Scores, envelopeDistance, harmonicsToNoise, logSpectralDistance, siSdr, peakAbs, fitLength } from './metrics.ts';
 import { activeMetrics, aggregate, loadBaseline, renderReport, saveBaseline, findRegressions, methodTable, toCsv, type Settings } from './report.ts';
-import { loadUtmos } from './utmos/index.ts';
+import { loadUtmos, utmosInput } from './utmos/index.ts';
+import { loadUtmosGpu } from './utmos/gpu.ts';
 
 const REPO = fileURLToPath(new URL('../', import.meta.url));
 
@@ -64,15 +71,19 @@ export interface InputAnalysis {
   mos: number;
 }
 
-/** A MOS predictor, e.g. `await loadUtmos()`. */
-type MosScorer = (x: Float32Array, sampleRate: number) => number;
+/**
+ * A MOS predictor, e.g. `await loadUtmos()`. `inputKey` names a clip's input
+ * (every worker that meets the clip asks for it), so a scorer shared between
+ * workers can score it once.
+ */
+type MosScorer = (x: Float32Array, sampleRate: number, inputKey?: string) => number | Promise<number>;
 
-export function analyseInput(clip: Clip, mos?: MosScorer): InputAnalysis {
+export async function analyseInput(clip: Clip, mos?: MosScorer, inputKey?: string): Promise<InputAnalysis> {
   const own = f0Track(clip.signal, clip.sampleRate);
   return {
     track: clip.referenceF0 ? referenceToTrack(clip.referenceF0, own) : own,
     hnr: harmonicsToNoise(clip.signal, clip.sampleRate),
-    mos: mos ? mos(clip.signal, clip.sampleRate) : NaN,
+    mos: mos ? await mos(clip.signal, clip.sampleRate, inputKey) : NaN,
   };
 }
 
@@ -87,7 +98,7 @@ export interface MeasureOptions {
 
 export async function measure(sh: PitchShifter, clip: Clip, st: number, opts: MeasureOptions = {}): Promise<Measurement> {
   const { signal: x, sampleRate: sr } = clip;
-  const input = opts.input ?? analyseInput(clip, opts.mos);
+  const input = opts.input ?? (await analyseInput(clip, opts.mos));
   const ratio = Math.pow(2, st / 12);
   const t0 = performance.now();
   const raw = await sh.shift(x, sr, st);
@@ -97,7 +108,7 @@ export async function measure(sh: PitchShifter, clip: Clip, st: number, opts: Me
   const f0 = f0Scores(input.track, f0Track(y, sr), ratio);
   const extra: Record<string, number> = {};
   if (opts.mos) {
-    extra.utmos = opts.mos(y, sr);
+    extra.utmos = await opts.mos(y, sr);
     extra.utmosDelta = extra.utmos - input.mos;
   }
   return {
@@ -123,7 +134,22 @@ export async function measure(sh: PitchShifter, clip: Clip, st: number, opts: Me
 interface WorkerConfig {
   external?: string;
   roundTrip: boolean;
-  mos: boolean;
+  /** UTMOS: off, the TypeScript model in every worker, or one GPU scorer in the main thread. */
+  mos: false | 'cpu' | 'gpu';
+}
+
+/** Worker → main: score this 16 kHz audio on the GPU. */
+interface ScoreRequest {
+  score: number;
+  wave16: Float32Array;
+  inputKey?: string;
+}
+
+/** Main → worker: the answer to ScoreRequest `scored`. */
+interface ScoreReply {
+  scored: number;
+  value?: number;
+  error?: string;
 }
 
 interface Task {
@@ -155,7 +181,7 @@ const sameRun = (a: Settings, b: Settings) =>
 
 function shiftersFor(external?: string): PitchShifter[] {
   const list = builtinShifters();
-  if (external) list.push(...(JSON.parse(readFileSync(external, 'utf8')) as CommandShifterSpec[]).map(commandShifter));
+  if (external) list.push(...(JSON.parse(readFileSync(external, 'utf8')) as (CommandShifterSpec | VariantShifterSpec)[]).map(externalShifter));
   return list;
 }
 
@@ -163,20 +189,45 @@ function shiftersFor(external?: string): PitchShifter[] {
 function serveTasks(cfg: WorkerConfig): void {
   const shifters = new Map(shiftersFor(cfg.external).map((s) => [s.id, s]));
   const inputs = new Map<string, InputAnalysis>();
-  const mosReady = cfg.mos ? loadUtmos() : undefined;
-  parentPort!.on('message', async (t: Task) => {
+  // GPU: resample here, score in the main thread (it owns the one GPU session).
+  const waiting = new Map<number, { resolve: (v: number) => void; reject: (e: Error) => void }>();
+  let nextScore = 0;
+  // Executor form here and in runPool: Promise.withResolvers is ES2024, and the project's lib is ES2022.
+  const askMain: MosScorer = (x, sampleRate, inputKey) =>
+    new Promise<number>((resolve, reject) => {
+      const wave16 = utmosInput(x, sampleRate);
+      // The buffer is transferred, so a 16 kHz clip (returned as is) is copied first.
+      const request: ScoreRequest = { score: nextScore++, wave16: wave16 === x ? wave16.slice() : wave16, inputKey };
+      waiting.set(request.score, { resolve, reject });
+      parentPort!.postMessage(request, [request.wave16.buffer as ArrayBuffer]);
+    });
+  const mosReady: Promise<MosScorer | undefined> = cfg.mos === 'cpu' ? loadUtmos() : Promise.resolve(cfg.mos === 'gpu' ? askMain : undefined);
+  parentPort!.on('message', async (m: Task | ScoreReply) => {
+    if ('scored' in m) {
+      const w = waiting.get(m.scored)!;
+      waiting.delete(m.scored);
+      if (m.error === undefined) w.resolve(m.value!);
+      else w.reject(new Error(m.error));
+      return;
+    }
+    const t = m;
     const t0 = performance.now();
-    const mos = await mosReady;
-    const key = `${t.corpus}/${t.clip.id}`;
-    let input = inputs.get(key);
-    if (!input) inputs.set(key, (input = analyseInput(t.clip, mos)));
     const result: TaskResult = { id: t.id, rows: [], errors: [], seconds: 0 };
-    for (const st of t.shifts) {
-      try {
-        result.rows.push(await measure(shifters.get(t.method)!, t.clip, st, { corpus: t.corpus, roundTrip: cfg.roundTrip, input, mos }));
-      } catch (e) {
-        result.errors.push(`${t.corpus}/${t.clip.id} ${t.method} ${st} st: ${(e as Error).message}`);
+    const key = `${t.corpus}/${t.clip.id}`;
+    try {
+      const mos = await mosReady;
+      let input = inputs.get(key);
+      if (!input) inputs.set(key, (input = await analyseInput(t.clip, mos, key)));
+      for (const st of t.shifts) {
+        try {
+          result.rows.push(await measure(shifters.get(t.method)!, t.clip, st, { corpus: t.corpus, roundTrip: cfg.roundTrip, input, mos }));
+        } catch (e) {
+          result.errors.push(`${key} ${t.method} ${st} st: ${(e as Error).message}`);
+        }
       }
+    } catch (e) {
+      // The input analysis or the scorer failed: no shift of this task can be measured.
+      result.errors.push(`${key} ${t.method}: ${(e as Error).message}`);
     }
     result.seconds = (performance.now() - t0) / 1000;
     parentPort!.postMessage(result);
@@ -188,16 +239,45 @@ async function runPool(tasks: Task[], jobs: number, cfg: WorkerConfig, onResult:
   const queue = tasks.slice();
   const results: TaskResult[] = [];
   const workers = Array.from({ length: Math.min(jobs, tasks.length) }, () => new Worker(fileURLToPath(import.meta.url), { workerData: cfg }));
+
+  // GPU scoring: one session, one run at a time; a clip's input is scored once for all workers.
+  const gpu = cfg.mos === 'gpu' ? await loadUtmosGpu() : undefined;
+  let gpuQueue: Promise<unknown> = Promise.resolve();
+  const inputScores = new Map<string, Promise<number>>();
+  const scoreOnGpu = (r: ScoreRequest): Promise<number> => {
+    const cached = r.inputKey === undefined ? undefined : inputScores.get(r.inputKey);
+    if (cached) return cached;
+    const run = gpuQueue.then(() => gpu!(r.wave16));
+    gpuQueue = run.catch(() => undefined);
+    if (r.inputKey !== undefined) inputScores.set(r.inputKey, run);
+    return run;
+  };
+
   await Promise.all(
     workers.map(async (w) => {
+      let finish: (r: TaskResult) => void = () => undefined;
+      let fail: (e: Error) => void = () => undefined;
+      w.on('message', (m: TaskResult | ScoreRequest) => {
+        if (!('score' in m)) return finish(m);
+        scoreOnGpu(m).then(
+          (value) => w.postMessage({ scored: m.score, value } satisfies ScoreReply),
+          (e: Error) => w.postMessage({ scored: m.score, error: e.message } satisfies ScoreReply),
+        );
+      });
+      w.on('error', (e: Error) => fail(e));
+      w.on('exit', (code) => fail(new Error(`a worker exited with code ${code} while it had a task`)));
       while (queue.length) {
-        const done = once(w, 'message');
         const task = queue.shift()!;
+        const done = new Promise<TaskResult>((resolve, reject) => {
+          finish = resolve;
+          fail = reject;
+        });
         w.postMessage(task);
-        const result = (await done)[0] as TaskResult;
+        const result = await done;
         results.push(result);
         onResult(task, result);
       }
+      fail = () => undefined;
       await w.terminate();
     }),
   );
@@ -231,7 +311,11 @@ async function main(): Promise<void> {
   const jobs = Number(arg('jobs') ?? Math.max(1, availableParallelism() - 1));
   const outDir = resolve(arg('out') ?? join(REPO, '.scratch', 'bench'));
   const cache = cacheRoot(arg('cache'));
-  const cfg: WorkerConfig = { external: arg('external') && resolve(arg('external')!), roundTrip: !argv.includes('--no-roundtrip'), mos: argv.includes('--mos') };
+  // --mos [cpu|gpu]: the value is optional (the next token may be another flag).
+  const mosValue = arg('mos');
+  const mosDevice = mosValue === undefined || mosValue.startsWith('--') ? 'cpu' : mosValue;
+  if (mosDevice !== 'cpu' && mosDevice !== 'gpu') throw new Error(`--mos takes cpu or gpu, got ${mosDevice}`);
+  const cfg: WorkerConfig = { external: arg('external') && resolve(arg('external')!), roundTrip: !argv.includes('--no-roundtrip'), mos: argv.includes('--mos') && mosDevice };
   const wanted = arg('methods')?.split(',');
   const methods = shiftersFor(cfg.external)
     .map((s) => s.id)
@@ -258,7 +342,7 @@ async function main(): Promise<void> {
     shifts,
     limit: Number.isFinite(limit) ? limit : null,
     roundTrip: cfg.roundTrip,
-    mos: cfg.mos,
+    mos: cfg.mos !== false,
     clips: Object.fromEntries([...clipsByCorpus].map(([c, clips]) => [c, clips.length])),
   };
 

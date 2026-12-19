@@ -3,6 +3,7 @@
  * PitchShifter interface.
  *
  * - builtinShifters(): every method in PITCH_SHIFT_METHODS, at its defaults.
+ * - variantShifter(): a built-in method with other options than its defaults.
  * - commandShifter(): any external tool that reads and writes WAV files
  *   (Rubber Band CLI, a Python script running NSF-HiFiGAN, WORLD, etc.).
  *   Node only. The command template gets {in}, {out}, {st}, {ratio}, {sr}.
@@ -19,7 +20,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PitchShifter } from './types.ts';
-import { pitchShift, decodeWav, encodeWav, toMono, PITCH_SHIFT_METHODS, type PitchShiftMethod } from '../src/index.ts';
+import { pitchShift, decodeWav, encodeWav, toMono, PITCH_SHIFT_METHODS, type PitchShiftMethod, type PitchShiftOptions } from '../src/index.ts';
 
 const BUILTIN: Record<PitchShiftMethod, { label: string; license: string; formants: boolean }> = {
   psola: { label: 'TD-PSOLA (Moulines & Charpentier 1990)', license: 'MIT (Kobushi)', formants: true },
@@ -51,6 +52,30 @@ export interface CommandShifterSpec {
   preservesFormants?: boolean;
   /** argv template, e.g. ["rubberband", "-3", "-F", "-p", "{st}", "{in}", "{out}"]. */
   command: string[];
+}
+
+export interface VariantShifterSpec {
+  id: string;
+  label?: string;
+  /** `pitchShift` options, e.g. {"method": "whisp", "whisp": {"periods": 4}}. */
+  options: PitchShiftOptions;
+}
+
+/** A built-in method with other options than its defaults. */
+export function variantShifter(spec: VariantShifterSpec): PitchShifter {
+  const base = BUILTIN[spec.options.method ?? 'psola'];
+  return {
+    id: spec.id,
+    label: spec.label ?? `${base.label}, ${JSON.stringify(spec.options)}`,
+    license: base.license,
+    preservesFormants: base.formants,
+    shift: (x: Float32Array, sr: number, st: number) => pitchShift(x, sr, st, spec.options),
+  };
+}
+
+/** An entry of `--external`: a command-line tool, or a built-in method with options. */
+export function externalShifter(spec: CommandShifterSpec | VariantShifterSpec): PitchShifter {
+  return 'options' in spec ? variantShifter(spec) : commandShifter(spec);
 }
 
 /** Wrap a command-line tool that converts in.wav → out.wav. */
