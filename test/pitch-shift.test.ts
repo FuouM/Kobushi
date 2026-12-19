@@ -24,6 +24,7 @@ import {
   PITCH_SHIFT_METHODS,
   type PitchShiftMethod,
 } from '../src/index.ts';
+import { mulberry32 } from '../src/synth.ts';
 import { SR, F1_TRUE, SIGNALS, measureF0, estimateF1, saveAudio } from './support.ts';
 
 const SHIFTS = [-12, -5, 4, 7, 12];
@@ -114,11 +115,8 @@ describe('inputs with no f0: finite output of the same level', () => {
   const voice = SIGNALS[0].signal;
   const n = SR;
   const noise = new Float32Array(n);
-  let seed = 12345;
-  for (let i = 0; i < n; i++) {
-    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    noise[i] = (seed / 4294967296 - 0.5) * 0.2;
-  }
+  const random = mulberry32(5);
+  for (let i = 0; i < n; i++) noise[i] = (random() - 0.5) * 0.2;
   const lateVoice = new Float32Array(n);
   lateVoice.set(voice.subarray(0, n >> 1), n >> 1);
   const cases: [string, Float32Array][] = [
