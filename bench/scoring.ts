@@ -1,0 +1,149 @@
+/**
+ * bench/scoring.ts — one task of the benchmark (a clip, a shifter, every
+ * shift) turned into Measurement rows, on top of a `Scoring` backend.
+ *
+ * The backend computes what the rows are made of: the f0 track and
+ * harmonics-to-noise ratio of a signal, its envelope and log-spectral
+ * distance to the input, and UTMOS. `cpuScoring` does it with
+ * bench/metrics.ts on the calling thread; bench/gpu/service.ts does it on the
+ * GPU, a task's outputs in one batch. The rows are assembled here either way.
+ */
+
+import type { Clip, Measurement, PitchShifter } from './types.ts';
+import type { F0Track } from '../src/yin.ts';
+import { f0Track, referenceToTrack, f0Scores, envelopeDistance, harmonicsToNoise, logSpectralDistance, siSdr, peakAbs, fitLength } from './metrics.ts';
+
+/** What a task needs about its input; the same for every shifter and shift of a clip. */
+export interface InputAnalysis {
+  /** Expected f0 before the ratio: the clip's reference, else YIN on the input. */
+  track: F0Track;
+  hnr: number;
+  /** UTMOS of the input (NaN when MOS is off). */
+  mos: number;
+}
+
+export interface OutputScores {
+  /** bench/metrics.ts f0Track of the output. */
+  track: F0Track;
+  hnr: number;
+  /** envelopeDistance(input, output). */
+  envelope: number;
+  /** UTMOS of the output (NaN when MOS is off). */
+  mos: number;
+}
+
+export interface Scoring {
+  /** Whether UTMOS is scored (extra.utmos, extra.utmosDelta in the rows). */
+  readonly mos: boolean;
+  /** `key` names the clip across tasks, so a backend can analyse each input once. */
+  input(clip: Clip, key: string): Promise<InputAnalysis>;
+  /** Scores of each output of `clip` (all of the clip's length). */
+  outputs(clip: Clip, ys: Float32Array[]): Promise<OutputScores[]>;
+  /** logSpectralDistance(input, back) for each round-trip result. */
+  roundTrips(clip: Clip, backs: Float32Array[]): Promise<number[]>;
+}
+
+/** The input's own track, replaced by the clip's reference f0 where it has one. */
+export function expectedTrack(clip: Clip, own: F0Track): F0Track {
+  return clip.referenceF0 ? referenceToTrack(clip.referenceF0, own) : own;
+}
+
+/** Scoring with bench/metrics.ts on this thread. `mos`: a MOS predictor, e.g. `await loadUtmos()`. */
+export function cpuScoring(mos?: (x: Float32Array, sampleRate: number) => number): Scoring {
+  const inputs = new Map<string, InputAnalysis>();
+  return {
+    mos: mos !== undefined,
+    async input(clip, key) {
+      let a = inputs.get(key);
+      if (!a) {
+        a = {
+          track: expectedTrack(clip, f0Track(clip.signal, clip.sampleRate)),
+          hnr: harmonicsToNoise(clip.signal, clip.sampleRate),
+          mos: mos ? mos(clip.signal, clip.sampleRate) : NaN,
+        };
+        inputs.set(key, a);
+      }
+      return a;
+    },
+    async outputs(clip, ys) {
+      const sr = clip.sampleRate;
+      return ys.map((y) => ({
+        track: f0Track(y, sr),
+        hnr: harmonicsToNoise(y, sr),
+        envelope: envelopeDistance(clip.signal, y, sr),
+        mos: mos ? mos(y, sr) : NaN,
+      }));
+    },
+    async roundTrips(clip, backs) {
+      return backs.map((b) => logSpectralDistance(clip.signal, b, clip.sampleRate));
+    },
+  };
+}
+
+export interface TaskOptions {
+  corpus?: string;
+  /** Names the clip for the backend's input cache. Default: corpus/clip id. */
+  key?: string;
+  /** Shift back and score the round trip (default true). */
+  roundTrip?: boolean;
+}
+
+/** Every shift of one clip by one shifter: a row per shift that ran, an error line per shift that threw. */
+export async function measureTask(
+  sh: PitchShifter,
+  clip: Clip,
+  shifts: number[],
+  scoring: Scoring,
+  opts: TaskOptions = {},
+): Promise<{ rows: Measurement[]; errors: string[] }> {
+  const { signal: x, sampleRate: sr } = clip;
+  const corpus = opts.corpus ?? '';
+  const key = opts.key ?? `${corpus}/${clip.id}`;
+  const input = await scoring.input(clip, key);
+  const errors: string[] = [];
+  const done: { st: number; raw: Float32Array; y: Float32Array; back?: Float32Array; ms: number }[] = [];
+  for (const st of shifts) {
+    try {
+      const t0 = performance.now();
+      const raw = await sh.shift(x, sr, st);
+      const ms = performance.now() - t0;
+      const y = fitLength(raw, x.length);
+      const back = opts.roundTrip === false ? undefined : fitLength(await sh.shift(y, sr, -st), x.length);
+      done.push({ st, raw, y, back, ms });
+    } catch (e) {
+      errors.push(`${key} ${sh.id} ${st} st: ${(e as Error).message}`);
+    }
+  }
+  if (done.length === 0) return { rows: [], errors };
+  const scores = await scoring.outputs(clip, done.map((d) => d.y));
+  const lsd = opts.roundTrip === false ? [] : await scoring.roundTrips(clip, done.map((d) => d.back!));
+  const rows = done.map((d, i): Measurement => {
+    const f0 = f0Scores(input.track, scores[i].track, Math.pow(2, d.st / 12));
+    return {
+      corpus,
+      clip: clip.id,
+      method: sh.id,
+      semitones: d.st,
+      lengthOk: d.raw.length === x.length,
+      lengthDelta: d.raw.length - x.length,
+      f0MedianAbsCents: f0.medianAbsCents,
+      grossPitchErrorPct: f0.grossPitchErrorPct,
+      vuvErrorPct: f0.vuvErrorPct,
+      envelopeLsdDb: scores[i].envelope,
+      hnrDeltaDb: scores[i].hnr - input.hnr,
+      roundTripLsdDb: d.back ? lsd[i] : NaN,
+      roundTripSiSdrDb: d.back ? siSdr(x, d.back) : NaN,
+      msPerSecond: d.ms / (x.length / sr),
+      peak: peakAbs(d.y),
+      extra: scoring.mos ? { utmos: scores[i].mos, utmosDelta: scores[i].mos - input.mos } : {},
+    };
+  });
+  return { rows, errors };
+}
+
+/** One shift, scored on the CPU; throws if the shifter does. */
+export async function measure(sh: PitchShifter, clip: Clip, st: number, opts: TaskOptions = {}): Promise<Measurement> {
+  const { rows, errors } = await measureTask(sh, clip, [st], cpuScoring(), opts);
+  if (rows.length === 0) throw new Error(errors[0]);
+  return rows[0];
+}

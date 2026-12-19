@@ -279,7 +279,8 @@ export function harmonicsToNoise(x: Float32Array, sr: number): number {
   const bRe = new Float64Array(M);
   const bIm = new Float64Array(M);
   const cumE = new Float64Array(N + hi + 2);
-  const vals: number[] = [];
+  const peaks: number[] = [];
+  const energies: number[] = [];
   for (let s = 0; s + N + hi < x.length; s += step) {
     let e0 = 0;
     for (let i = 0; i < N; i++) e0 += x[s + i] * x[s + i];
@@ -308,7 +309,24 @@ export function harmonicsToNoise(x: Float32Array, sr: number): number {
       const r = bRe[l] / Math.sqrt(e0 * e1 + 1e-30);
       if (r > best) best = r;
     }
-    if (best > 0.5) vals.push(10 * Math.log10(best / Math.max(1e-9, 1 - best)));
+    peaks.push(best);
+    energies.push(e0);
+  }
+  return hnrFromPeaks(peaks, energies, sr);
+}
+
+/**
+ * The last step of `harmonicsToNoise`, shared with the GPU path
+ * (bench/gpu/dsp.ts): from each 40 ms frame's peak normalised autocorrelation
+ * and energy, skip silent (mean square < 1e-4) and non-periodic (peak ≤ 0.5)
+ * frames and return the median HNR in dB (NaN when none is left).
+ */
+export function hnrFromPeaks(peak: ArrayLike<number>, energy: ArrayLike<number>, sr: number): number {
+  const N = Math.round(0.04 * sr);
+  const vals: number[] = [];
+  for (let i = 0; i < peak.length; i++) {
+    if (energy[i] / N < 1e-4 || !(peak[i] > 0.5)) continue;
+    vals.push(10 * Math.log10(peak[i] / Math.max(1e-9, 1 - peak[i])));
   }
   vals.sort((a, b) => a - b);
   return vals.length ? vals[vals.length >> 1] : NaN;

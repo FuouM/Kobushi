@@ -11,7 +11,7 @@
 
 import { readFileSync } from 'node:fs';
 import { syntheticClips } from './dataset.ts';
-import { measure } from './run.ts';
+import { measure } from './scoring.ts';
 import type { Clip, PitchShifter } from './types.ts';
 import { decodeWav, toMono, pitchShift, harvest, swiftF0, f0TrackToWorld } from '../src/index.ts';
 

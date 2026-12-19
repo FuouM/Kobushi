@@ -47,16 +47,10 @@ export interface F0Track {
 
 /** Run YIN over a whole signal. Frame i is centred on sample i*hop. */
 export function yin(x: Float32Array, sampleRate: number, opts: YinOptions = {}): F0Track {
-  const fmin = opts.fmin ?? 60;
-  const fmax = opts.fmax ?? 800;
-  const W = opts.windowSize ?? Math.round(0.025 * sampleRate);
-  const hop = opts.hop ?? Math.max(1, Math.round(0.005 * sampleRate));
+  const { tauMin, tauMax, window: W, hop, segment: segLen } = yinLayout(sampleRate, opts);
   const threshold = opts.threshold ?? 0.15;
   const rmsThreshold = opts.rmsThreshold ?? 1e-3;
-
-  const tauMin = Math.max(2, Math.floor(sampleRate / fmax));
-  const tauMax = Math.max(tauMin + 2, Math.ceil(sampleRate / fmin));
-  const segLen = W + tauMax;
+  const pick: PeriodPick = { tau: 0, voiced: false, aperiodicity: 1 };
   const M = nextPowerOfTwo(segLen);
   const fft = getFFT(M);
 
@@ -120,61 +114,113 @@ export function yin(x: Float32Array, sampleRate: number, opts: YinOptions = {}):
       dn[tau] = running > 0 ? (d[tau] * tau) / running : 1;
     }
 
-    // Step 4: absolute threshold.
-    let best = -1;
-    for (let tau = tauMin; tau <= tauMax; tau++) {
-      if (dn[tau] < threshold) {
-        while (tau + 1 <= tauMax && dn[tau + 1] < dn[tau]) tau++;
-        best = tau;
-        break;
-      }
-    }
-    // Octave check (added after benchmarking): a strong 2nd harmonic, e.g. a
-    // 330 Hz voice with F1 near 660 Hz, can dip under the threshold at T/2.
-    // If the dip near 2τ is much deeper, the true period is 2τ.
-    if (best > 0 && dn[best] > 0.02) {
-      const lo = Math.max(tauMin, 2 * best - 3);
-      const hi = Math.min(tauMax, 2 * best + 3);
-      let t2 = -1;
-      let v2 = Infinity;
-      for (let tau = lo; tau <= hi; tau++) {
-        if (dn[tau] < v2) {
-          v2 = dn[tau];
-          t2 = tau;
-        }
-      }
-      if (t2 > 0 && v2 < 0.5 * dn[best]) best = t2;
-    }
-    let isVoiced = best > 0;
-    if (best < 0) {
-      // No dip under threshold: fall back to the global minimum (unvoiced).
-      let minV = Infinity;
-      for (let tau = tauMin; tau <= tauMax; tau++) {
-        if (dn[tau] < minV) {
-          minV = dn[tau];
-          best = tau;
-        }
-      }
-    }
-
-    // Step 5: parabolic interpolation on d'.
-    let tauRefined = best;
-    if (best > tauMin && best < tauMax) {
-      const a = dn[best - 1];
-      const b = dn[best];
-      const c = dn[best + 1];
-      const denom = a - 2 * b + c;
-      if (denom > 1e-12) {
-        const shift = (0.5 * (a - c)) / denom;
-        if (Math.abs(shift) < 1) tauRefined = best + shift;
-      }
-    }
-    if (rms < rmsThreshold) isVoiced = false;
-    f0[fi] = sampleRate / tauRefined;
-    voiced[fi] = isVoiced ? 1 : 0;
-    aper[fi] = dn[best];
+    pickPeriod(dn, 0, tauMin, tauMax, threshold, pick);
+    f0[fi] = sampleRate / pick.tau;
+    voiced[fi] = pick.voiced && rms >= rmsThreshold ? 1 : 0;
+    aper[fi] = pick.aperiodicity;
   }
   return { f0, voiced, aperiodicity: aper, hop, sampleRate };
+}
+
+/** YIN's lag range and frame layout for a sample rate and options; shared by `yin` and `yinFromDifference`. */
+export function yinLayout(sampleRate: number, opts: YinOptions = {}): { tauMin: number; tauMax: number; window: number; hop: number; segment: number } {
+  const window = opts.windowSize ?? Math.round(0.025 * sampleRate);
+  const hop = opts.hop ?? Math.max(1, Math.round(0.005 * sampleRate));
+  const tauMin = Math.max(2, Math.floor(sampleRate / (opts.fmax ?? 800)));
+  const tauMax = Math.max(tauMin + 2, Math.ceil(sampleRate / (opts.fmin ?? 60)));
+  return { tauMin, tauMax, window, hop, segment: window + tauMax };
+}
+
+/** What `pickPeriod` found in one frame. */
+export interface PeriodPick {
+  /** Period in samples, refined by parabolic interpolation. */
+  tau: number;
+  /** A dip under the threshold was found. */
+  voiced: boolean;
+  /** d'(τ) at the chosen integer lag. */
+  aperiodicity: number;
+}
+
+/**
+ * YIN steps 4 and 5 on one frame's cumulative-mean-normalised difference
+ * d'(τ), read from `dn[offset + τ]` for τ = 0..tauMax: absolute threshold,
+ * octave check, parabolic interpolation. Writes into `out`.
+ */
+export function pickPeriod(dn: ArrayLike<number>, offset: number, tauMin: number, tauMax: number, threshold: number, out: PeriodPick): void {
+  // Step 4: absolute threshold.
+  let best = -1;
+  for (let tau = tauMin; tau <= tauMax; tau++) {
+    if (dn[offset + tau] < threshold) {
+      while (tau + 1 <= tauMax && dn[offset + tau + 1] < dn[offset + tau]) tau++;
+      best = tau;
+      break;
+    }
+  }
+  // Octave check (added after benchmarking): a strong 2nd harmonic, e.g. a
+  // 330 Hz voice with F1 near 660 Hz, can dip under the threshold at T/2.
+  // If the dip near 2τ is much deeper, the true period is 2τ.
+  if (best > 0 && dn[offset + best] > 0.02) {
+    const lo = Math.max(tauMin, 2 * best - 3);
+    const hi = Math.min(tauMax, 2 * best + 3);
+    let t2 = -1;
+    let v2 = Infinity;
+    for (let tau = lo; tau <= hi; tau++) {
+      if (dn[offset + tau] < v2) {
+        v2 = dn[offset + tau];
+        t2 = tau;
+      }
+    }
+    if (t2 > 0 && v2 < 0.5 * dn[offset + best]) best = t2;
+  }
+  out.voiced = best > 0;
+  if (best < 0) {
+    // No dip under threshold: fall back to the global minimum (unvoiced).
+    let minV = Infinity;
+    for (let tau = tauMin; tau <= tauMax; tau++) {
+      if (dn[offset + tau] < minV) {
+        minV = dn[offset + tau];
+        best = tau;
+      }
+    }
+  }
+
+  // Step 5: parabolic interpolation on d'.
+  let tauRefined = best;
+  if (best > tauMin && best < tauMax) {
+    const a = dn[offset + best - 1];
+    const b = dn[offset + best];
+    const c = dn[offset + best + 1];
+    const denom = a - 2 * b + c;
+    if (denom > 1e-12) {
+      const shift = (0.5 * (a - c)) / denom;
+      if (Math.abs(shift) < 1) tauRefined = best + shift;
+    }
+  }
+  out.tau = tauRefined;
+  out.aperiodicity = dn[offset + best];
+}
+
+/**
+ * A YIN track from a difference function computed elsewhere (e.g. on a GPU):
+ * `dn` holds d'(τ) for τ = 0..tauMax per frame, row after row, and `rms` the
+ * frame's window RMS. Frame i is centred on sample i·hop, as in `yin`.
+ */
+export function yinFromDifference(dn: ArrayLike<number>, rms: ArrayLike<number>, sampleRate: number, opts: YinOptions = {}): F0Track {
+  const { tauMin, tauMax, hop } = yinLayout(sampleRate, opts);
+  const threshold = opts.threshold ?? 0.15;
+  const rmsThreshold = opts.rmsThreshold ?? 1e-3;
+  const nFrames = rms.length;
+  const f0 = new Float32Array(nFrames);
+  const voiced = new Uint8Array(nFrames);
+  const aperiodicity = new Float32Array(nFrames);
+  const pick: PeriodPick = { tau: 0, voiced: false, aperiodicity: 1 };
+  for (let fi = 0; fi < nFrames; fi++) {
+    pickPeriod(dn, fi * (tauMax + 1), tauMin, tauMax, threshold, pick);
+    f0[fi] = sampleRate / pick.tau;
+    voiced[fi] = pick.voiced && rms[fi] >= rmsThreshold ? 1 : 0;
+    aperiodicity[fi] = pick.aperiodicity;
+  }
+  return { f0, voiced, aperiodicity, hop, sampleRate };
 }
 
 /**
