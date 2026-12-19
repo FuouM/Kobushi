@@ -113,6 +113,15 @@ export interface WhispOptions {
    * harmonic energy the model missed moves to the new pitch too.
    */
   residual?: 'pitch-sync' | 'keep';
+  /**
+   * Window, in pitch periods, for the harmonics' amplitudes and phases: 2, 4
+   * or 8 (never longer than `periods`). The f0 refinement and the voicing
+   * gains always use `periods`, which need the bins between harmonics; a
+   * shorter window here follows fast changes of level and timbre (speech)
+   * that a long one averages over. With 2 periods each harmonic still sits on
+   * its own bin and on its neighbours' nulls. Default 8.
+   */
+  detailPeriods?: number;
   /** Harmonics are modelled up to this frequency, Hz. Default 0.45·sampleRate. */
   maxHarmonicHz?: number;
   /** Multiply the harmonic part by √ratio. Default true. */
@@ -272,6 +281,7 @@ function analyse(x: Float32Array, sr: number, f0Track: F0Track, opts: Required<O
   const n = x.length;
   const hop = Math.max(1, Math.round(opts.hopSeconds * sr));
   const P = opts.periods >= 8 ? 8 : 4;
+  const Pd = Math.min(P, opts.detailPeriods >= 8 ? 8 : opts.detailPeriods >= 4 ? 4 : 2);
   const f0s = f0PerSample(f0Track, n);
   const nf = Math.floor((n - 1) / hop) + 2;
   const frames: Frame[] = [];
@@ -307,7 +317,8 @@ function analyse(x: Float32Array, sr: number, f0Track: F0Track, opts: Required<O
       alpha = clampSlope(alpha, f, P);
     }
     const a = analyseFrame(x, sr, l * hop, f, alpha, P, opts.maxHarmonicHz);
-    frames.push({ voiced: true, f0: f, alpha, amp: a.amp, phase: a.phase, gain: a.gain });
+    const d = Pd < P ? analyseFrame(x, sr, l * hop, f, alpha, Pd, opts.maxHarmonicHz) : a;
+    frames.push({ voiced: true, f0: f, alpha, amp: d.amp, phase: d.phase, gain: a.gain });
   }
   return { frames, hop };
 }
@@ -477,33 +488,27 @@ function phaseAt(ph: Float64Array, hz: number, sr: number): number {
   return (1 - u) * ph[i] + u * ph[i + 1];
 }
 
-/**
- * WHiSP pitch shift. `ratio` is a constant or a per-sample pitch curve
- * (frequency multipliers). Output length = input length.
- */
-export function whispShift(input: Float32Array, sampleRate: number, ratio: number | Float32Array, opts: WhispOptions = {}): Float32Array {
-  if (!opts.f0Track) throw new Error('whispShift: f0Track is required');
-  const n = input.length;
-  const sr = sampleRate;
-  const o: Required<Omit<WhispOptions, 'f0Track'>> = {
+type Resolved = Required<Omit<WhispOptions, 'f0Track'>>;
+
+function withDefaults(opts: WhispOptions, sr: number): Resolved {
+  return {
     hopSeconds: opts.hopSeconds ?? 0.005,
     periods: opts.periods ?? 8,
     phase: opts.phase ?? 'source',
     warp: opts.warp ?? true,
     refineF0: opts.refineF0 ?? true,
     residual: opts.residual ?? 'keep',
+    detailPeriods: opts.detailPeriods ?? 8,
     maxHarmonicHz: Math.min(opts.maxHarmonicHz ?? 0.45 * sr, 0.49 * sr),
     loudnessCompensation: opts.loudnessCompensation ?? true,
     formantShift: opts.formantShift ?? 1,
   };
-  if (n === 0) return new Float32Array(0);
-  const rAt = typeof ratio === 'number' ? () => ratio : (s: number) => ratio[Math.min(ratio.length - 1, Math.max(0, s))];
+}
 
-  const { frames, hop } = analyse(input, sr, opts.f0Track, o);
+/** The harmonic part at the original pitch, from the analysed frames. */
+function resynthesise(frames: Frame[], hop: number, n: number, sr: number) {
   const { phi, active } = fundamentalPhase(frames, hop, n, sr);
-
-  // Harmonic part at the original pitch, and the residual.
-  const sfOrig: SynthFrame[] = frames.map((fr) => {
+  const sf: SynthFrame[] = frames.map((fr) => {
     if (!fr.voiced) return { amp: EMPTY, rel: EMPTY };
     const K = fr.amp.length;
     const amp = new Float64Array(K);
@@ -514,7 +519,51 @@ export function whispShift(input: Float32Array, sampleRate: number, ratio: numbe
     }
     return { amp, rel };
   });
-  const h = synthesise(sfOrig, phi, active, hop, n);
+  return { phi, active, harmonic: synthesise(sf, phi, active, hop, n) };
+}
+
+/** Analysis, fundamental phase and the harmonic part at the original pitch. */
+function model(x: Float32Array, sr: number, f0Track: F0Track, o: Resolved) {
+  const { frames, hop } = analyse(x, sr, f0Track, o);
+  return { frames, hop, ...resynthesise(frames, hop, x.length, sr) };
+}
+
+/**
+ * Split a voice into WHiSP's harmonic part and the residual (breath,
+ * consonants, and whatever the harmonic model missed); harmonic + residual =
+ * input. `voiced[s]` is 1 where sample s lies within or next to a voiced frame.
+ */
+export function whispDecompose(
+  input: Float32Array,
+  sampleRate: number,
+  opts: WhispOptions = {},
+): { harmonic: Float32Array; residual: Float32Array; voiced: Uint8Array } {
+  if (!opts.f0Track) throw new Error('whispDecompose: f0Track is required');
+  const n = input.length;
+  const harmonic = new Float32Array(n);
+  const residual = new Float32Array(n);
+  if (n === 0) return { harmonic, residual, voiced: new Uint8Array(0) };
+  const m = model(input, sampleRate, opts.f0Track, withDefaults(opts, sampleRate));
+  for (let s = 0; s < n; s++) {
+    harmonic[s] = m.harmonic[s];
+    residual[s] = input[s] - m.harmonic[s];
+  }
+  return { harmonic, residual, voiced: m.active };
+}
+
+/**
+ * WHiSP pitch shift. `ratio` is a constant or a per-sample pitch curve
+ * (frequency multipliers). Output length = input length.
+ */
+export function whispShift(input: Float32Array, sampleRate: number, ratio: number | Float32Array, opts: WhispOptions = {}): Float32Array {
+  if (!opts.f0Track) throw new Error('whispShift: f0Track is required');
+  const n = input.length;
+  const sr = sampleRate;
+  const o = withDefaults(opts, sr);
+  if (n === 0) return new Float32Array(0);
+  const rAt = typeof ratio === 'number' ? () => ratio : (s: number) => ratio[Math.min(ratio.length - 1, Math.max(0, s))];
+
+  const { frames, hop, phi, active, harmonic: h } = model(input, sr, opts.f0Track, o);
   const res = new Float64Array(n);
   for (let s = 0; s < n; s++) res[s] = input[s] - h[s];
 

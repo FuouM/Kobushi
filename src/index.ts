@@ -62,7 +62,7 @@ export type { SignalsmithOptions } from './signalsmith.ts';
 export { PghiIntegrator } from './pghi.ts';
 export { hnmShift } from './hnm.ts';
 export type { HnmOptions } from './hnm.ts';
-export { whispShift } from './whisp.ts';
+export { whispShift, whispDecompose } from './whisp.ts';
 export type { WhispOptions } from './whisp.ts';
 export { worldShift, f0TrackToWorld } from './world/shift.ts';
 export type { WorldOptions } from './world/shift.ts';
