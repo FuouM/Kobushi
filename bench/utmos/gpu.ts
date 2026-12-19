@@ -1,8 +1,10 @@
 /**
- * gpu.ts — UTMOS22 strong on the GPU, through ONNX Runtime.
+ * gpu.ts — UTMOS22 strong through ONNX Runtime: the encoder on the GPU, the
+ * head on the calling thread.
  *
- *   const mos = await loadUtmosGpu();         // .scratch/models/utmos22/utmos22.{encoder,head}.onnx
- *   const score = await mos(utmosInput(samples, 44100));   // 16 kHz in
+ *   const { encode } = await loadUtmosEncoder();   // .scratch/models/utmos22/utmos22.encoder.onnx
+ *   const head = await loadUtmosHead();        // utmos22.head.onnx
+ *   const scores = await head(await encode(waves16, rows));   // 16 kHz in, row after row
  *
  * The two ONNX files come from bench/utmos/export_onnx.py, built from the
  * same weights as the TypeScript model (model.ts), which stays the reference:
@@ -13,15 +15,17 @@
  * without it throws at session creation ("backend not found") rather than
  * scoring on the CPU under a GPU label, and one run at a time with the other
  * GPU sessions. ONNX Runtime still places the graph's shape arithmetic on
- * the CPU, as it does for any provider. The head (BLSTM, projection) runs on
- * the CPU, where a recurrent layer is fast; on DirectML it is slow to set up.
+ * the CPU, as it does for any provider. A batch is `rows` signals of one
+ * length, so nothing is padded and each row scores as it would alone.
  *
- * Takes 16 kHz audio (`utmosInput`, the TypeScript scorer's resampling), so
- * callers can resample off the thread that owns the sessions. Measured on an
- * RTX 3060, per second of audio: encoder 5.9 ms, head 5.0 ms, against 546 ms
- * for the TypeScript model on one core; scores equal to 4 decimals
- * (gpu-check.ts). Needs the `onnxruntime-node` dev dependency, whose Windows
- * build bundles DirectML.
+ * The head (BLSTM, projection) is a recurrence, 13 ms per second of audio on
+ * one core; DirectML's recurrent kernels are slow to set up and fail on long
+ * sequences. It is a separate loader so that the bench's workers each run
+ * their own, off the thread that owns the device.
+ *
+ * Takes 16 kHz audio (`utmosInput`, the TypeScript scorer's resampling).
+ * Needs the `onnxruntime-node` dev dependency, whose Windows build bundles
+ * DirectML.
  */
 
 import { join } from 'node:path';
@@ -29,15 +33,36 @@ import * as ort from 'onnxruntime-node';
 import { DEFAULT_MODEL_DIR } from './index.ts';
 import { gpuSession, onDevice } from '../gpu/device.ts';
 
-/** MOS of 16 kHz mono audio. */
-export type Wave16Scorer = (wave16: Float32Array) => Promise<number>;
+/** The encoder's activations of `rows` signals: rows × frames × width values. */
+export interface Ssl {
+  data: Float32Array;
+  rows: number;
+  frames: number;
+}
 
-export async function loadUtmosGpu(modelDir: string = DEFAULT_MODEL_DIR): Promise<Wave16Scorer> {
+export interface UtmosEncoder {
+  /** `rows` signals of one length at 16 kHz, row after row, to their activations. */
+  encode(waves16: Float32Array, rows: number): Promise<Ssl>;
+  /** Release the session and its GPU memory. */
+  close(): Promise<void>;
+}
+
+export async function loadUtmosEncoder(modelDir: string = DEFAULT_MODEL_DIR): Promise<UtmosEncoder> {
   const encoder = await gpuSession(join(modelDir, 'utmos22.encoder.onnx'));
-  const head = await ort.InferenceSession.create(join(modelDir, 'utmos22.head.onnx'), { executionProviders: ['cpu'] });
-  return async (wave) => {
-    const { ssl } = await onDevice(() => encoder.run({ wave16: new ort.Tensor('float32', wave, [1, wave.length]) }));
-    const { score } = await head.run({ ssl });
-    return (score.data as Float32Array)[0];
+  return {
+    async encode(waves16, rows) {
+      const { ssl } = await onDevice(() => encoder.run({ wave16: new ort.Tensor('float32', waves16, [rows, waves16.length / rows]) }));
+      return { data: ssl.data as Float32Array, rows, frames: ssl.dims[1] };
+    },
+    close: () => encoder.release(),
+  };
+}
+
+/** Activations to one MOS per row, on the calling thread's CPU. */
+export async function loadUtmosHead(modelDir: string = DEFAULT_MODEL_DIR): Promise<(ssl: Ssl) => Promise<Float32Array>> {
+  const head = await ort.InferenceSession.create(join(modelDir, 'utmos22.head.onnx'), { executionProviders: ['cpu'], intraOpNumThreads: 1, interOpNumThreads: 1 });
+  return async ({ data, rows, frames }) => {
+    const { score } = await head.run({ ssl: new ort.Tensor('float32', data, [rows, frames, data.length / rows / frames]) });
+    return score.data as Float32Array;
   };
 }

@@ -58,9 +58,11 @@ import { cacheRoot } from './corpora/remote.ts';
 import { MAX_SECONDS } from './corpora/prepare.ts';
 import { activeMetrics, aggregate, loadBaseline, renderReport, saveBaseline, findRegressions, methodTable, toCsv, type Settings } from './report.ts';
 import { loadUtmos } from './utmos/index.ts';
-import { loadUtmosGpu } from './utmos/gpu.ts';
+import { loadUtmosEncoder } from './utmos/gpu.ts';
 import { cpuScoring, measureTask, type Scoring } from './scoring.ts';
 import { loadGpuDsp } from './gpu/dsp.ts';
+import { deviceSeconds } from './gpu/device.ts';
+import { loadGpuWorld } from './gpu/world.ts';
 import { gpuScoring, gpuService, type GpuReply, type GpuRequest } from './gpu/service.ts';
 
 const REPO = fileURLToPath(new URL('../', import.meta.url));
@@ -86,8 +88,9 @@ interface TaskResult {
   id: number;
   rows: Measurement[];
   errors: string[];
-  /** Worker time for the task. */
+  /** Worker time for the task, and the part of it inside the shifter. */
   seconds: number;
+  shiftSeconds: number;
 }
 
 /** One line of progress.jsonl: the settings (first line), or a finished task. */
@@ -111,16 +114,20 @@ function shiftersFor(external?: string): PitchShifter[] {
 function serveTasks(cfg: WorkerConfig): void {
   const shifters = new Map(shiftersFor(cfg.external).map((s) => [s.id, s]));
   const gpu = cfg.device === 'gpu' ? gpuScoring(parentPort!, cfg.mos) : undefined;
+  // The built-in WORLD at its defaults runs its analysis and synthesis on the device too.
+  const world = shifters.get('world');
+  if (gpu && world) shifters.set('world', { ...world, shift: gpu.worldShift });
   const scoringReady: Promise<Scoring> = gpu ? Promise.resolve(gpu.scoring) : cfg.mos ? loadUtmos().then(cpuScoring) : Promise.resolve(cpuScoring());
   parentPort!.on('message', async (m: Task | GpuReply) => {
     if ('gpuReply' in m) return gpu!.onReply(m);
     const t = m;
     const t0 = performance.now();
-    const result: TaskResult = { id: t.id, rows: [], errors: [], seconds: 0 };
+    const result: TaskResult = { id: t.id, rows: [], errors: [], seconds: 0, shiftSeconds: 0 };
     try {
-      const { rows, errors } = await measureTask(shifters.get(t.method)!, t.clip, t.shifts, await scoringReady, { corpus: t.corpus, roundTrip: cfg.roundTrip });
+      const { rows, errors, shiftSeconds } = await measureTask(shifters.get(t.method)!, t.clip, t.shifts, await scoringReady, { corpus: t.corpus, roundTrip: cfg.roundTrip });
       result.rows = rows;
       result.errors = errors;
+      result.shiftSeconds = shiftSeconds;
     } catch (e) {
       // The input analysis or the scoring failed: no shift of this task can be measured.
       result.errors.push(`${t.corpus}/${t.clip.id} ${t.method}: ${(e as Error).message}`);
@@ -142,7 +149,8 @@ async function runPool(tasks: Task[], jobs: number, cfg: WorkerConfig, onResult:
   const gpuFailure = new Promise<never>((_, reject) => {
     gpuFailed = reject;
   });
-  const serve = cfg.device === 'gpu' ? gpuService(await loadGpuDsp(), cfg.mos ? await loadUtmosGpu() : undefined, gpuFailed) : undefined;
+  const gpu = cfg.device === 'gpu' ? { dsp: await loadGpuDsp(), world: await loadGpuWorld(), encoder: cfg.mos ? await loadUtmosEncoder() : undefined } : undefined;
+  const serve = gpu && gpuService(gpu.dsp, gpu.world, gpu.encoder, gpuFailed);
 
   const pool = Promise.all(
     workers.map(async (w) => {
@@ -178,6 +186,7 @@ async function runPool(tasks: Task[], jobs: number, cfg: WorkerConfig, onResult:
     await Promise.all(workers.map((w) => w.terminate()));
     throw e;
   }
+  if (gpu) await Promise.all([gpu.dsp.close(), gpu.world.close(), gpu.encoder?.close()]);
   return results;
 }
 
@@ -280,7 +289,11 @@ async function main(): Promise<void> {
   let finished = 0;
   let lastReport = 0;
   const t0 = performance.now();
-  const results = await runPool(tasks, jobs, cfg, (task, r) => {
+  // On the GPU, one sample rate at a time: each rate has its own graphs, and two rates' do not fit in 12 GB together.
+  const rates = cfg.device === 'gpu' ? [...new Set(tasks.map((t) => t.clip.sampleRate))] : [];
+  const phases = rates.length > 1 ? rates.map((sr) => tasks.filter((t) => t.clip.sampleRate === sr)) : [tasks];
+  const results: TaskResult[] = [];
+  const onResult = (task: Task, r: TaskResult): void => {
     const elapsed = (performance.now() - t0) / 1000;
     const line: ProgressLine = { kind: 'task', key: taskKey({ ...task, clip: task.clip.id }), rows: r.rows, errors: r.errors, session, elapsed };
     appendFileSync(progressPath, JSON.stringify(line) + '\n');
@@ -296,7 +309,8 @@ async function main(): Promise<void> {
           `${minutes(elapsed)} elapsed, ~${minutes((elapsed / share) * (1 - share))} left`,
       );
     }
-  });
+  };
+  for (const phase of phases) results.push(...(await runPool(phase, jobs, cfg, onResult)));
   if (results.length !== tasks.length) throw new Error(`${tasks.length - results.length} tasks returned no result`);
   // Wall time over every session: each one's last finished task.
   const sessionEnd = new Map<number, number>([[session, (performance.now() - t0) / 1000]]);
@@ -329,6 +343,11 @@ async function main(): Promise<void> {
     console.log(`\nsaved baseline ${baselinePath(baseline)}`);
   }
   if (errors.length) log(`${errors.length} errors (listed in report.md and run.log)`);
+  const sum = (pick: (r: TaskResult) => number) => results.reduce((a, r) => a + pick(r), 0);
+  log(
+    `worker time ${minutes(sum((r) => r.seconds))}, ${minutes(sum((r) => r.shiftSeconds))} of it in the shifters` +
+      (cfg.device === 'gpu' ? `; the device ran for ${minutes(deviceSeconds())}` : ''),
+  );
   log(`wall time ${(wallSeconds / 60).toFixed(1)} min; wrote ${join(outDir, 'report.md')}, results.json, results.csv`);
 }
 

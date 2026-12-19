@@ -236,9 +236,22 @@ function getCoarseAperiodicity(
   }
 }
 
+const LOVE_TRAIN_FLOOR = 40;
+
+/** The sizes D4C works with at a sample rate: its FFT, the love train's, and the aperiodicity bands with their window. */
+export function d4cLayout(fs: number): { fftSize: number; loveTrainFftSize: number; bands: number; window: Float64Array } {
+  const fftSize = Math.pow(2, 1 + Math.trunc(Math.log((4 * fs) / kFloorF0D4C + 1) / kLog2));
+  return {
+    fftSize,
+    loveTrainFftSize: Math.pow(2, 1 + Math.trunc(Math.log((3 * fs) / LOVE_TRAIN_FLOOR + 1) / kLog2)),
+    bands: Math.trunc(Math.min(kUpperLimit, fs / 2 - kFrequencyInterval) / kFrequencyInterval),
+    window: nuttallWindow(Math.trunc((kFrequencyInterval * fftSize) / fs) * 2 + 1),
+  };
+}
+
 function d4cLoveTrain(x: Float32Array, fs: number, f0: ArrayLike<number>, positions: ArrayLike<number>, randn: Randn): Float64Array {
-  const lowestF0 = 40;
-  const fftSize = Math.pow(2, 1 + Math.trunc(Math.log((3 * fs) / lowestF0 + 1) / kLog2));
+  const lowestF0 = LOVE_TRAIN_FLOOR;
+  const fftSize = d4cLayout(fs).loveTrainFftSize;
   const b0 = Math.ceil((100 * fftSize) / fs);
   const b1 = Math.ceil((4000 * fftSize) / fs);
   const b2 = Math.ceil((7900 * fftSize) / fs);
@@ -283,10 +296,7 @@ export function d4c(
   const out: Float64Array[] = [];
   for (let i = 0; i < f0.length; ++i) out.push(new Float64Array(half + 1).fill(1 - kMySafeGuardMinimum));
 
-  const fftSizeD4C = Math.pow(2, 1 + Math.trunc(Math.log((4 * fs) / kFloorF0D4C + 1) / kLog2));
-  const count = Math.trunc(Math.min(kUpperLimit, fs / 2 - kFrequencyInterval) / kFrequencyInterval);
-  const windowLength = Math.trunc((kFrequencyInterval * fftSizeD4C) / fs) * 2 + 1;
-  const window = nuttallWindow(windowLength);
+  const { fftSize: fftSizeD4C, bands: count, window } = d4cLayout(fs);
 
   const ap0 = d4cLoveTrain(x, fs, f0, temporalPositions, randn);
 

@@ -18,6 +18,11 @@ import { fileURLToPath } from 'node:url';
 import { hann, resampleByStep } from '../../src/index.ts';
 import { MAX_SECONDS } from '../corpora/prepare.ts';
 import { shsGrid, shsSumMatrix } from '../../src/shs.ts';
+import { getFFTSizeForCheapTrick } from '../../src/world/cheaptrick.ts';
+import { d4cLayout } from '../../src/world/d4c.ts';
+import { getDCRemover } from '../../src/world/synthesis.ts';
+import { matlabRound, Randn } from '../../src/world/common.ts';
+import { WORLD_CLASSES, WORLD_F0_CAP, WORLD_FRAME_MS, WORLD_PULSES } from './world-shape.ts';
 
 /**
  * Rows per GPU run. The analysis graph holds about 0.4 GB of GPU memory per
@@ -72,6 +77,37 @@ function shsTables(sampleRate: number, maxSamples: number) {
   };
 }
 
+function worldTables(sampleRate: number, maxSamples: number) {
+  const fftSize = getFFTSizeForCheapTrick(sampleRate);
+  const d4c = d4cLayout(sampleRate);
+  if (d4c.loveTrainFftSize !== d4c.fftSize) throw new Error(`the WORLD graphs share one FFT size between D4C and its love train; ${sampleRate} Hz has ${d4c.fftSize} and ${d4c.loveTrainFftSize}`);
+  const frames = Math.trunc((1000 * maxSamples) / sampleRate / WORLD_FRAME_MS) + 1;
+  const positions = Array.from({ length: frames }, (_, i) => (i * WORLD_FRAME_MS) / 1000);
+  const randn = new Randn();
+  // Bins a rectangle of `hz` can reach either side, and bins that can lie below f0.
+  const reach = (hz: number, size: number) => Math.ceil((hz * size) / sampleRate / 2 + 0.5);
+  const below = (size: number) => Math.trunc((WORLD_F0_CAP * size) / sampleRate) + 2;
+  return {
+    frames,
+    pulses: WORLD_PULSES,
+    classes: WORLD_CLASSES,
+    fftSize,
+    positions,
+    /** matlabRound(position · fs + 0.001): the sample a frame's window is centred on. */
+    origins: positions.map((p) => matlabRound(p * sampleRate + 0.001)),
+    dcReach: below(fftSize),
+    smoothReach: reach((WORLD_F0_CAP * 2) / 3, fftSize),
+    d4cFftSize: d4c.fftSize,
+    d4cDcReach: below(d4c.fftSize),
+    d4cSmoothReach: reach(WORLD_F0_CAP, d4c.fftSize),
+    bands: d4c.bands,
+    bandWindow: Array.from(d4c.window),
+    /** Safeguard noise for D4C's four windows, from the library's generator. */
+    dither: Array.from({ length: 4 * d4c.fftSize }, () => randn.next()),
+    dcRemover: Array.from(getDCRemover(fftSize)),
+  };
+}
+
 const args = process.argv.slice(2);
 const opt = (name: string, def: string): string => {
   const i = args.indexOf(name);
@@ -82,7 +118,7 @@ mkdirSync(out, { recursive: true });
 for (const sampleRate of opt('--rates', '44100,48000').split(',').map(Number)) {
   const file = join(out, `tables_${sampleRate}.json`);
   const maxSamples = Math.round(MAX_SECONDS * sampleRate);
-  const tables = { sampleRate, maxSamples, batch: BATCH, shs: shsTables(sampleRate, maxSamples) };
+  const tables = { sampleRate, maxSamples, batch: BATCH, shs: shsTables(sampleRate, maxSamples), world: worldTables(sampleRate, maxSamples) };
   writeFileSync(file, JSON.stringify(tables));
   const r = tables.shs.resample;
   console.log(`wrote ${file}: SHS at ${tables.shs.grid.rate} Hz, resample ${r.phases} phases x ${r.taps} taps, stride ${r.stride}`);

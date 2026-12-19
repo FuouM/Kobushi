@@ -8,10 +8,13 @@ local clone (no torch.hub, no download) and loads the weights the TypeScript
 port uses (weights.bin + manifest.json from bench/utmos/fetch.ts), so both
 score with the same numbers. Writes into --model:
 
-  utmos22.encoder.onnx  wave16 (1, N) float32 at 16 kHz -> ssl (1, T, 768):
+  utmos22.encoder.onnx  wave16 (B, N) float32 at 16 kHz -> ssl (B, T, 768):
                         the wav2vec2 feature encoder and transformer
-  utmos22.head.onnx     ssl (1, T, 768) -> score (1,): embeddings, BLSTM,
+  utmos22.head.onnx     ssl (B, T, 768) -> score (B,): embeddings, BLSTM,
                         projection, mean over frames, x 2 + 3
+
+A batch holds signals of one length (nothing is padded or masked), so each
+row scores as it would alone; check 4 measures that.
 
 Two files because the recurrent part belongs on the CPU (DirectML's
 recurrent kernels are slow to set up and fail on long sequences) while the
@@ -91,8 +94,8 @@ class Head(nn.Module):
 
     def forward(self, ssl: torch.Tensor) -> torch.Tensor:
         m = self.m
-        frames = ssl.size(1)
-        cat = torch.cat([ssl, m.domain_emb.unsqueeze(1).expand(1, frames, -1), m.judge_emb.unsqueeze(1).expand(1, frames, -1)], dim=2)
+        rows, frames = ssl.size(0), ssl.size(1)
+        cat = torch.cat([ssl, m.domain_emb.unsqueeze(1).expand(rows, frames, -1), m.judge_emb.unsqueeze(1).expand(rows, frames, -1)], dim=2)
         score = m.projection(m.blstm(cat)[0])
         return score.mean(dim=1).squeeze(1) * 2 + 3
 
@@ -142,10 +145,10 @@ def main() -> None:
     head_path = os.path.join(args.model, "utmos22.head.onnx")
     traced = wave(16000 * 4 + 91, 9)
     torch.onnx.export(encoder, traced, enc_path, input_names=["wave16"], output_names=["ssl"],
-                      dynamic_axes={"wave16": {1: "samples"}, "ssl": {1: "frames"}},
+                      dynamic_axes={"wave16": {0: "rows", 1: "samples"}, "ssl": {0: "rows", 1: "frames"}},
                       opset_version=17, do_constant_folding=True, dynamo=False)
     torch.onnx.export(head, encoder(traced), head_path, input_names=["ssl"], output_names=["score"],
-                      dynamic_axes={"ssl": {1: "frames"}},
+                      dynamic_axes={"ssl": {0: "rows", 1: "frames"}, "score": {0: "rows"}},
                       opset_version=17, do_constant_folding=True, dynamo=False)
 
     enc_sess = ort.InferenceSession(enc_path, providers=["CPUExecutionProvider"])
@@ -159,6 +162,15 @@ def main() -> None:
         ref = float(model(w, 16000)[0])
         print("   %6d samples: ssl max |diff| %.2e   score %.4f vs %.4f (|diff| %.1e)" % (w.size(1), d, score, ref, abs(score - ref)))
         failed |= d > SSL_TOLERANCE or abs(score - ref) > SCORE_TOLERANCE
+
+    print("4. three signals as one batch vs one at a time")
+    n = 16000 * 3 + 211
+    batch = torch.cat([wave(n, i) for i in range(3)]).numpy()
+    together = head_sess.run(None, {"ssl": enc_sess.run(None, {"wave16": batch})[0]})[0]
+    for i in range(3):
+        alone = float(head_sess.run(None, {"ssl": enc_sess.run(None, {"wave16": batch[i:i + 1]})[0]})[0][0])
+        print("   row %d: %.4f vs %.4f (|diff| %.1e)" % (i, float(together[i]), alone, abs(float(together[i]) - alone)))
+        failed |= abs(float(together[i]) - alone) > SCORE_TOLERANCE
 
     for p in (enc_path, head_path):
         print("wrote %s (%.1f MB)" % (p, os.path.getsize(p) / 1e6))

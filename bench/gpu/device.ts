@@ -19,14 +19,32 @@ export function gpuSession(file: string): Promise<ort.InferenceSession> {
     throw new Error(`this onnxruntime-node build has no '${GPU_PROVIDER}' provider (DirectML ships in its Windows build)`);
   }
   // DirectML needs sequential execution without memory patterns (ONNX Runtime's DirectML notes).
-  return ort.InferenceSession.create(file, { executionProviders: [GPU_PROVIDER], executionMode: 'sequential', enableMemPattern: false });
+  // One CPU thread: the graph runs on the device, and a session's idle pool threads spin beside the bench's workers.
+  return ort.InferenceSession.create(file, {
+    executionProviders: [GPU_PROVIDER],
+    executionMode: 'sequential',
+    enableMemPattern: false,
+    intraOpNumThreads: 1,
+    interOpNumThreads: 1,
+  });
 }
 
 let queue: Promise<unknown> = Promise.resolve();
+let busyMs = 0;
 
 /** Run `work` once everything queued before it has finished. */
 export function onDevice<T>(work: () => Promise<T>): Promise<T> {
-  const result = queue.then(work);
+  const result = queue.then(async () => {
+    const t0 = performance.now();
+    try {
+      return await work();
+    } finally {
+      busyMs += performance.now() - t0;
+    }
+  });
   queue = result.catch(() => undefined);
   return result;
 }
+
+/** Time the device has spent running work so far, seconds. */
+export const deviceSeconds = (): number => busyMs / 1000;

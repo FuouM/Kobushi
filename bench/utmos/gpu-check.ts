@@ -13,7 +13,7 @@
 import { loadCorpus } from '../corpora/index.ts';
 import { cacheRoot } from '../corpora/remote.ts';
 import { loadUtmos, utmosInput } from './index.ts';
-import { loadUtmosGpu } from './gpu.ts';
+import { loadUtmosEncoder, loadUtmosHead } from './gpu.ts';
 
 const args = process.argv.slice(2);
 const opt = (name: string, def: string): string => {
@@ -29,8 +29,9 @@ let t0 = performance.now();
 const cpu = await loadUtmos();
 console.log(`TypeScript model loaded in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
 t0 = performance.now();
-const gpu16 = await loadUtmosGpu();
-const gpu = (x: Float32Array, sampleRate: number): Promise<number> => gpu16(utmosInput(x, sampleRate));
+const { encode } = await loadUtmosEncoder();
+const head = await loadUtmosHead();
+const gpu = async (x: Float32Array, sampleRate: number): Promise<number> => (await head(await encode(utmosInput(x, sampleRate), 1)))[0];
 console.log(`GPU sessions created in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
 
 let worst = 0;

@@ -38,7 +38,7 @@ function fftshift(x: Float64Array, n: number, y: Float64Array): void {
   }
 }
 
-function getDCRemover(fftSize: number): Float64Array {
+export function getDCRemover(fftSize: number): Float64Array {
   const r = new Float64Array(fftSize);
   let dc = 0;
   for (let i = 0; i < fftSize / 2; ++i) {
@@ -53,7 +53,8 @@ function getDCRemover(fftSize: number): Float64Array {
   return r;
 }
 
-interface TimeBase {
+/** The pulses of a synthesis: `count` of them, between samples index[p] and index[p] + 1, `shift` seconds after the first. */
+export interface TimeBase {
   count: number;
   locations: Float64Array;
   index: Int32Array;
@@ -61,7 +62,7 @@ interface TimeBase {
   vuv: Float64Array;
 }
 
-function getTimeBase(f0: ArrayLike<number>, fs: number, framePeriod: number, yLength: number, lowestF0: number): TimeBase {
+export function getTimeBase(f0: ArrayLike<number>, fs: number, framePeriod: number, yLength: number, lowestF0: number): TimeBase {
   const f0Length = f0.length;
   const timeAxis = new Float64Array(yLength);
   for (let i = 0; i < yLength; ++i) timeAxis[i] = i / fs;

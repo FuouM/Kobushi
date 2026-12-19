@@ -1,0 +1,17 @@
+/**
+ * world-shape.ts — the fixed sizes of the WORLD graphs, shared by the tables
+ * (bench/gpu/tables.ts, which hands them to bench/gpu/world_graphs.py) and
+ * the code that feeds the graphs (bench/gpu/world.ts).
+ */
+
+/** WORLD's frame period in the bench, ms (worldShift's default). */
+export const WORLD_FRAME_MS = 5;
+/** The highest f0 the graphs' smoothing reaches (Harvest's ceiling is 800 Hz). */
+export const WORLD_F0_CAP = 1000;
+/** Pulses per synthesis run. */
+export const WORLD_PULSES = 4096;
+/**
+ * Classes of the overlap-add: pulse p goes to class p mod WORLD_CLASSES, and
+ * the responses of one class must not overlap.
+ */
+export const WORLD_CLASSES = 128;

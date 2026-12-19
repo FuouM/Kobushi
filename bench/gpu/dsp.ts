@@ -115,6 +115,8 @@ export interface GpuDsp {
   envelope(x: Float32Array, y: Float32Array, rows: number, sampleRate: number): Promise<Float32Array>;
   /** logSpectralDistance(x, row) for each row of `y`. */
   lsd(x: Float32Array, y: Float32Array, rows: number, sampleRate: number): Promise<Float32Array>;
+  /** Release the sessions and their GPU memory (the graphs of a sample rate hold about 3 GB). */
+  close(): Promise<void>;
 }
 
 /** The graphs' fixed shape for a sample rate (tables_<sr>.json of bench/gpu/tables.ts). */
@@ -244,5 +246,9 @@ export async function loadGpuDsp(dir: string = DEFAULT_GRAPH_DIR): Promise<GpuDs
     },
     envelope: (x, y, rows, sampleRate) => distance('envelope', x, y, rows, sampleRate),
     lsd: (x, y, rows, sampleRate) => distance('lsd', x, y, rows, sampleRate),
+    async close() {
+      for (const s of sessions.values()) await (await s).release();
+      sessions.clear();
+    },
   };
 }

@@ -105,8 +105,9 @@ export async function measureTask(
   shifts: number[],
   scoring: Scoring,
   opts: TaskOptions = {},
-): Promise<{ rows: Measurement[]; errors: string[] }> {
+): Promise<{ rows: Measurement[]; errors: string[]; shiftSeconds: number }> {
   const { signal: x, sampleRate: sr } = clip;
+  let shiftMs = 0;
   const corpus = opts.corpus ?? '';
   const key = opts.key ?? `${corpus}/${clip.id}`;
   const input = await scoring.input(clip, key);
@@ -122,7 +123,9 @@ export async function measureTask(
       const t0 = performance.now();
       const raw = await sh.shift(x, sr, st, own?.track);
       // The shift's time, plus its tracker's where the backend ran it.
-      const ms = performance.now() - t0 + (own?.ms ?? 0);
+      const elapsed = performance.now() - t0;
+      shiftMs += elapsed;
+      const ms = elapsed + (own?.ms ?? 0);
       forward.push({ st, raw, y: fitLength(raw, x.length), ms });
     } catch (e) {
       fail(st, e);
@@ -135,13 +138,16 @@ export async function measureTask(
     const tracks = tracking ? await tracking.signals(sr, forward.map((d) => d.y)) : undefined;
     for (const [i, d] of forward.entries()) {
       try {
-        done.push({ ...d, back: fitLength(await sh.shift(d.y, sr, -d.st, tracks?.[i]), x.length) });
+        const t0 = performance.now();
+        const back = await sh.shift(d.y, sr, -d.st, tracks?.[i]);
+        shiftMs += performance.now() - t0;
+        done.push({ ...d, back: fitLength(back, x.length) });
       } catch (e) {
         fail(d.st, e);
       }
     }
   }
-  if (done.length === 0) return { rows: [], errors };
+  if (done.length === 0) return { rows: [], errors, shiftSeconds: shiftMs / 1000 };
   const scores = await scoring.outputs(clip, done.map((d) => d.y));
   const lsd = opts.roundTrip === false ? [] : await scoring.roundTrips(clip, done.map((d) => d.back!));
   const rows = done.map((d, i): Measurement => {
@@ -165,7 +171,7 @@ export async function measureTask(
       extra: scoring.mos ? { utmos: scores[i].mos, utmosDelta: scores[i].mos - input.mos } : {},
     };
   });
-  return { rows, errors };
+  return { rows, errors, shiftSeconds: shiftMs / 1000 };
 }
 
 /** One shift, scored on the CPU; throws if the shifter does. */
