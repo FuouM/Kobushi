@@ -6,8 +6,15 @@
  * input and shift there is a reference: the same voice synthesised at f0 × ratio.
  * A formant-preserving shifter should produce exactly that. Scores against it:
  *
- *   LSD      log-spectral distance to the reference, dB (harmonic amplitudes,
- *            formants and noise all count; phase does not)
+ *   harm     harmonic-band distance to the reference, dB: the energy around
+ *            each harmonic of the true f0, audible bands only, one gain removed
+ *            per clip (metrics.ts). The reference against itself with other
+ *            noise scores 0.00 clean and 2.5 breathy (1.5–3.9; breath fills
+ *            the weak bands).
+ *   LSD      log-spectral distance to the reference, dB (every bin's dB counts
+ *            the same, so the depth of the valleys between harmonics, 70 dB
+ *            down, weighs as much as the harmonics; the reference against
+ *            itself with other noise scores 1.3 clean and 7.2 breathy)
  *   env      cepstral-envelope distance to the reference, dB (formants only)
  *   cents    median |cents| of the output f0 against the reference f0
  *   GPE      % of voiced frames more than 50 cents off
@@ -30,7 +37,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pitchShift, synthVoice, PITCH_SHIFT_METHODS, type PitchShiftOptions } from '../src/index.ts';
 import { mulberry32 } from '../src/synth.ts';
-import { f0Track, f0Scores, logSpectralDistance, envelopeDistance, harmonicsToNoise } from './metrics.ts';
+import { f0Track, f0Scores, logSpectralDistance, envelopeDistance, harmonicsToNoise, harmonicBandDistance } from './metrics.ts';
 
 const SR = 44100;
 const SHIFTS = [-12, -7, -3, 3, 7, 12];
@@ -56,13 +63,13 @@ const VOICES: Voice[] = [
  * than the input, so no shifter is rewarded for copying the input's noise
  * sample for sample; the noise only has to have the right level and spectrum.
  */
-function render(v: Voice, f0: number, reference = false): Float32Array {
-  const x = synthVoice({ sampleRate: SR, f0, vibratoDepth: v.vibrato, seed: reference ? 2 : 1 }).signal;
+function render(v: Voice, f0: number, reference = false): { signal: Float32Array; f0: Float32Array } {
+  const { signal, f0: track } = synthVoice({ sampleRate: SR, f0, vibratoDepth: v.vibrato, seed: reference ? 2 : 1 });
   if (v.breath > 0) {
     const rnd = mulberry32(reference ? 8 : 7);
-    for (let i = 0; i < x.length; i++) x[i] += v.breath * (2 * rnd() - 1);
+    for (let i = 0; i < signal.length; i++) signal[i] += v.breath * (2 * rnd() - 1);
   }
-  return x;
+  return { signal, f0: track };
 }
 
 export const GT_SHIFTERS: { id: string; opts: PitchShiftOptions }[] = PITCH_SHIFT_METHODS.map((method) => ({ id: method, opts: { method } }));
@@ -77,6 +84,7 @@ export const WHISP_VARIANTS: { id: string; opts: PitchShiftOptions }[] = [
 ];
 
 interface Row {
+  harm: number;
   lsd: number;
   env: number;
   cents: number;
@@ -101,9 +109,9 @@ function main(): void {
   const results = new Map<string, Record<Group, Row[]>>();
   for (const s of shifters) results.set(s.id, { down: [], up: [], clean: [], breathy: [] });
   for (const v of VOICES) {
-    const x = render(v, v.f0);
+    const x = render(v, v.f0).signal;
     for (const st of SHIFTS) {
-      const ref = render(v, v.f0 * Math.pow(2, st / 12), true);
+      const { signal: ref, f0: refF0 } = render(v, v.f0 * Math.pow(2, st / 12), true);
       const refTrack = f0Track(ref, SR);
       const refHnr = harmonicsToNoise(ref, SR);
       for (const s of shifters) {
@@ -111,6 +119,7 @@ function main(): void {
         if (y.length !== x.length) throw new Error(`${s.id}: length ${y.length} != ${x.length}`);
         const f = f0Scores(refTrack, f0Track(y, SR), 1);
         const row: Row = {
+          harm: harmonicBandDistance(ref, y, refF0, SR),
           lsd: logSpectralDistance(ref, y, SR),
           env: envelopeDistance(ref, y, SR),
           cents: f.medianAbsCents,
@@ -126,8 +135,8 @@ function main(): void {
   }
 
   console.log(`Ground truth: ${VOICES.length} synthetic voices × shifts ${SHIFTS.join(', ')} st; means over voices and shifts.\n`);
-  console.log('| shifter | inputs / shifts | LSD dB | env dB | cents | GPE % | ΔHNR dB | no HNR |');
-  console.log('|---|---|---|---|---|---|---|---|');
+  console.log('| shifter | inputs / shifts | harm dB | LSD dB | env dB | cents | GPE % | ΔHNR dB | no HNR |');
+  console.log('|---|---|---|---|---|---|---|---|---|');
   const groups: Group[] = args.includes('--by-voice') ? ['down', 'up', 'clean', 'breathy'] : ['down', 'up'];
   for (const s of shifters) {
     for (const grp of groups) {
@@ -135,7 +144,7 @@ function main(): void {
       const fmt = (k: keyof Row, d = 2) => mean(rows.map((r) => r[k])).toFixed(d);
       const label = grp === 'down' ? 'all / down' : grp === 'up' ? 'all / up' : `${grp} / all`;
       const noHnr = rows.filter((r) => !Number.isFinite(r.dhnr)).length;
-      console.log(`| ${s.id} | ${label} | ${fmt('lsd')} | ${fmt('env')} | ${fmt('cents', 1)} | ${fmt('gpe', 1)} | ${fmt('dhnr', 1)} | ${noHnr} |`);
+      console.log(`| ${s.id} | ${label} | ${fmt('harm')} | ${fmt('lsd')} | ${fmt('env')} | ${fmt('cents', 1)} | ${fmt('gpe', 1)} | ${fmt('dhnr', 1)} | ${noHnr} |`);
     }
   }
 }

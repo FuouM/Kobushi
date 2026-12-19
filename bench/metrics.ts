@@ -156,6 +156,74 @@ export function envelopeDistance(ref: Float32Array, est: Float32Array, sampleRat
   return lsdFromDb(a, b, sampleRate, size, 5000);
 }
 
+/**
+ * Harmonic-band distance (dB) against a reference whose f0 is known per
+ * sample. Each 2048-point frame is cut into bands [(k − ½)·f0, (k + ½)·f0),
+ * one per harmonic up to `maxHz`; the score is the RMS difference of the band
+ * energies in dB over the reference's audible bands (within `rangeDb` of the
+ * frame's strongest), averaged over voiced frames, after removing one gain
+ * for the whole clip (the mean difference), so absolute level does not count
+ * but level changes over time do. Unlike `logSpectralDistance`, which
+ * weighs every bin's dB equally, the depth of the valleys between harmonics
+ * (70 dB down and inaudible) has no effect here.
+ */
+export function harmonicBandDistance(ref: Float32Array, est: Float32Array, refF0: Float32Array, sampleRate: number, maxHz = 8000, rangeDb = 50): number {
+  const size = 2048;
+  const hop = 512;
+  const w = hann(size);
+  const frame = new Float64Array(size);
+  const power = (x: Float32Array, start: number): Float64Array => {
+    for (let i = 0; i < size; i++) frame[i] = x[start + i] * w[i];
+    const { re, im } = rfft(frame, size);
+    const p = new Float64Array(size / 2 + 1);
+    for (let k = 0; k < p.length; k++) p[k] = re[k] * re[k] + im[k] * im[k];
+    return p;
+  };
+  const diffs: number[][] = [];
+  let sum = 0;
+  let count = 0;
+  for (let start = 0; start + size <= Math.min(ref.length, est.length); start += hop) {
+    const f0 = refF0[start + size / 2];
+    // Voiced across the whole frame only.
+    if (!(f0 > 0) || !(refF0[start] > 0) || !(refF0[start + size - 1] > 0)) continue;
+    const pr = power(ref, start);
+    const pe = power(est, start);
+    const binsPerHarmonic = (f0 * size) / sampleRate;
+    const K = Math.floor(maxHz / f0);
+    const er = new Float64Array(K);
+    const ee = new Float64Array(K);
+    let top = 0;
+    for (let k = 1; k <= K; k++) {
+      const b0 = Math.max(1, Math.round((k - 0.5) * binsPerHarmonic));
+      const b1 = Math.min(size / 2, Math.round((k + 0.5) * binsPerHarmonic));
+      for (let b = b0; b < b1; b++) {
+        er[k - 1] += pr[b];
+        ee[k - 1] += pe[b];
+      }
+      top = Math.max(top, er[k - 1]);
+    }
+    const floor = top * Math.pow(10, -rangeDb / 10);
+    const d: number[] = [];
+    for (let k = 0; k < K; k++) {
+      if (er[k] < floor) continue;
+      const v = 10 * Math.log10((ee[k] + 1e-30) / (er[k] + 1e-30));
+      d.push(v);
+      sum += v;
+      count++;
+    }
+    if (d.length) diffs.push(d);
+  }
+  if (!count) return NaN;
+  const gain = sum / count;
+  let total = 0;
+  for (const d of diffs) {
+    let s = 0;
+    for (const v of d) s += (v - gain) * (v - gain);
+    total += Math.sqrt(s / d.length);
+  }
+  return total / diffs.length;
+}
+
 /** Scale-invariant SDR (Le Roux et al. 2019), dB. */
 export function siSdr(ref: Float32Array, est: Float32Array): number {
   const n = Math.min(ref.length, est.length);
