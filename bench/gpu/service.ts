@@ -75,8 +75,13 @@ export interface GpuReply {
   error?: string;
 }
 
-/** Main thread: answers the workers' requests on the device. `mos`: the UTMOS scorer, when it is on. */
-export function gpuService(dsp: GpuDsp, mos?: Wave16Scorer): (worker: Worker, request: GpuRequest) => void {
+/**
+ * Main thread: answers the workers' requests on the device. `mos`: the UTMOS
+ * scorer, when it is on. `onFailure` gets the first request that fails: a
+ * GPU failure is the run's, not the task's (after a lost device every later
+ * request fails too), so the caller should stop.
+ */
+export function gpuService(dsp: GpuDsp, mos: Wave16Scorer | undefined, onFailure: (e: Error) => void): (worker: Worker, request: GpuRequest) => void {
   const inputs = new Map<string, Promise<InputResult>>();
   const rowsOf = (flat: Float32Array, rows: number): Float32Array[] => {
     const n = flat.length / rows;
@@ -109,7 +114,10 @@ export function gpuService(dsp: GpuDsp, mos?: Wave16Scorer): (worker: Worker, re
   return (worker, request) => {
     answer(request).then(
       (result) => worker.postMessage({ gpuReply: request.gpu, result } satisfies GpuReply),
-      (e: Error) => worker.postMessage({ gpuReply: request.gpu, error: e.message } satisfies GpuReply),
+      (e: Error) => {
+        worker.postMessage({ gpuReply: request.gpu, error: e.message } satisfies GpuReply);
+        onFailure(new Error(`GPU scoring failed (${request.kind}, ${request.sampleRate} Hz): ${e.message}`));
+      },
     );
   };
 }

@@ -137,9 +137,14 @@ async function runPool(tasks: Task[], jobs: number, cfg: WorkerConfig, onResult:
   const workers = Array.from({ length: Math.min(jobs, tasks.length) }, () => new Worker(fileURLToPath(import.meta.url), { workerData: cfg }));
 
   // The GPU sessions live here; the workers send their signals (bench/gpu/service.ts).
-  const serve = cfg.device === 'gpu' ? gpuService(await loadGpuDsp(), cfg.mos ? await loadUtmosGpu() : undefined) : undefined;
+  // A failure there ends the run: finished tasks are in progress.jsonl, --resume continues.
+  let gpuFailed: (e: Error) => void = () => undefined;
+  const gpuFailure = new Promise<never>((_, reject) => {
+    gpuFailed = reject;
+  });
+  const serve = cfg.device === 'gpu' ? gpuService(await loadGpuDsp(), cfg.mos ? await loadUtmosGpu() : undefined, gpuFailed) : undefined;
 
-  await Promise.all(
+  const pool = Promise.all(
     workers.map(async (w) => {
       let finish: (r: TaskResult) => void = () => undefined;
       let fail: (e: Error) => void = () => undefined;
@@ -165,6 +170,14 @@ async function runPool(tasks: Task[], jobs: number, cfg: WorkerConfig, onResult:
       await w.terminate();
     }),
   );
+  try {
+    await Promise.race([pool, gpuFailure]);
+  } catch (e) {
+    // Stop the other workers; their rejections are this failure's consequence.
+    pool.catch(() => undefined);
+    await Promise.all(workers.map((w) => w.terminate()));
+    throw e;
+  }
   return results;
 }
 

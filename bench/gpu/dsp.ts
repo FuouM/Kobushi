@@ -13,8 +13,8 @@
  * numbers. The numbers themselves are float32 here and float64 on the CPU;
  * bench/gpu/check.ts measures the difference.
  *
- * One session per graph, DirectML as its only provider (a build without it
- * throws at load), one run at a time.
+ * One session per graph, on the shared device of bench/gpu/device.ts
+ * (DirectML only, one run at a time across every session).
  */
 
 import { existsSync } from 'node:fs';
@@ -23,9 +23,9 @@ import { fileURLToPath } from 'node:url';
 import * as ort from 'onnxruntime-node';
 import { smoothF0, yinFromDifference, yinLayout, type F0Track } from '../../src/yin.ts';
 import { hnrFromPeaks } from '../metrics.ts';
+import { gpuSession, onDevice } from './device.ts';
 
 export const DEFAULT_GRAPH_DIR = fileURLToPath(new URL('../../.scratch/models/gpu-dsp/', import.meta.url));
-const GPU_PROVIDER = 'dml';
 /** The options of bench/metrics.ts f0Track. */
 const YIN = { fmin: 40, fmax: 1000 };
 
@@ -78,17 +78,12 @@ export async function loadGpuDsp(dir: string = DEFAULT_GRAPH_DIR): Promise<GpuDs
     let s = sessions.get(file);
     if (!s) {
       if (!existsSync(file)) throw new Error(`no GPU graph ${file}: run bench/gpu/graphs.py --rates ${sampleRate}`);
-      sessions.set(file, (s = ort.InferenceSession.create(file, { executionProviders: [GPU_PROVIDER] })));
+      sessions.set(file, (s = gpuSession(file)));
     }
     return s;
   };
-  // One run at a time on the device.
-  let queue: Promise<unknown> = Promise.resolve();
-  const run = (kind: string, sampleRate: number, feeds: Record<string, ort.Tensor>): Promise<ort.InferenceSession.ReturnType> => {
-    const result = queue.then(async () => (await session(kind, sampleRate)).run(feeds));
-    queue = result.catch(() => undefined);
-    return result;
-  };
+  const run = (kind: string, sampleRate: number, feeds: Record<string, ort.Tensor>): Promise<ort.InferenceSession.ReturnType> =>
+    onDevice(async () => (await session(kind, sampleRate)).run(feeds));
   const batch = (y: Float32Array, rows: number): ort.Tensor => new ort.Tensor('float32', y, [rows, y.length / rows]);
   const distance = async (kind: string, x: Float32Array, y: Float32Array, rows: number, sampleRate: number): Promise<Float32Array> => {
     const out = await run(kind, sampleRate, { x: new ort.Tensor('float32', x, [1, x.length]), y: batch(y, rows) });
