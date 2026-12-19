@@ -3,13 +3,17 @@
     git clone --depth 1 --branch v1.2.0 https://github.com/tarepan/SpeechMOS .scratch/SpeechMOS
     <python> bench/utmos/export_onnx.py [--speechmos .scratch/SpeechMOS] [--model .scratch/models/utmos22]
 
-Needs torch, onnx and onnxruntime. Builds SpeechMOS `UTMOS22Strong` from the
+Needs torch, onnx, onnxruntime and onnxconverter-common. Builds SpeechMOS `UTMOS22Strong` from the
 local clone (no torch.hub, no download) and loads the weights the TypeScript
 port uses (weights.bin + manifest.json from bench/utmos/fetch.ts), so both
 score with the same numbers. Writes into --model:
 
   utmos22.encoder.onnx  wave16 (B, N) float32 at 16 kHz -> ssl (B, T, 768):
                         the wav2vec2 feature encoder and transformer
+  utmos22.encoder.fp16.onnx  the same encoder computing in half precision
+                        (float32 in and out): what the GPU runs, in about
+                        half the time. bench/utmos/gpu-check.ts measures its
+                        scores against the TypeScript model on real clips.
   utmos22.head.onnx     ssl (B, T, 768) -> score (B,): embeddings, BLSTM,
                         projection, mean over frames, x 2 + 3
 
@@ -40,8 +44,11 @@ import os
 import sys
 
 import numpy as np
+import onnx
 import onnxruntime as ort
 import torch
+from onnx import TensorProto
+from onnxconverter_common import float16
 from torch import nn
 
 SSL_TOLERANCE = 1e-3  # max |difference| of ssl activations (their range is about +-10)
@@ -98,6 +105,20 @@ class Head(nn.Module):
         cat = torch.cat([ssl, m.domain_emb.unsqueeze(1).expand(rows, frames, -1), m.judge_emb.unsqueeze(1).expand(rows, frames, -1)], dim=2)
         score = m.projection(m.blstm(cat)[0])
         return score.mean(dim=1).squeeze(1) * 2 + 3
+
+
+def half_precision(path: str) -> onnx.ModelProto:
+    """The model at `path` with float16 inside and its float32 inputs and outputs kept."""
+    model = float16.convert_float_to_float16(onnx.load(path), keep_io_types=True)
+    # The converter retypes a Cast's output and leaves its `to` at float32; the casts it adds at the edges stay.
+    edges = {v.name for v in list(model.graph.input) + list(model.graph.output)}
+    for node in model.graph.node:
+        if node.op_type != "Cast" or (set(node.input) | set(node.output)) & edges:
+            continue
+        for attr in node.attribute:
+            if attr.name == "to" and attr.i == TensorProto.FLOAT:
+                attr.i = TensorProto.FLOAT16
+    return model
 
 
 def wave(samples: int, seed: int) -> torch.Tensor:
@@ -172,10 +193,12 @@ def main() -> None:
         print("   row %d: %.4f vs %.4f (|diff| %.1e)" % (i, float(together[i]), alone, abs(float(together[i]) - alone)))
         failed |= abs(float(together[i]) - alone) > SCORE_TOLERANCE
 
-    for p in (enc_path, head_path):
-        print("wrote %s (%.1f MB)" % (p, os.path.getsize(p) / 1e6))
     if failed:
         raise SystemExit("FAILED: a check is over its tolerance (ssl %g, score %g)" % (SSL_TOLERANCE, SCORE_TOLERANCE))
+    half_path = os.path.join(args.model, "utmos22.encoder.fp16.onnx")
+    onnx.save(half_precision(enc_path), half_path)
+    for p in (enc_path, half_path, head_path):
+        print("wrote %s (%.1f MB)" % (p, os.path.getsize(p) / 1e6))
     print("all checks within tolerance (ssl %g, score %g MOS)" % (SSL_TOLERANCE, SCORE_TOLERANCE))
 
 

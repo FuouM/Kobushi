@@ -2,7 +2,7 @@
  * gpu.ts — UTMOS22 strong through ONNX Runtime: the encoder on the GPU, the
  * head on the calling thread.
  *
- *   const { encode } = await loadUtmosEncoder();   // .scratch/models/utmos22/utmos22.encoder.onnx
+ *   const { encode } = await loadUtmosEncoder();   // .scratch/models/utmos22/utmos22.encoder.fp16.onnx
  *   const head = await loadUtmosHead();        // utmos22.head.onnx
  *   const scores = await head(await encode(waves16, rows));   // 16 kHz in, row after row
  *
@@ -48,7 +48,7 @@ export interface UtmosEncoder {
 }
 
 export async function loadUtmosEncoder(modelDir: string = DEFAULT_MODEL_DIR): Promise<UtmosEncoder> {
-  const encoder = await gpuSession(join(modelDir, 'utmos22.encoder.onnx'));
+  const encoder = await gpuSession(join(modelDir, 'utmos22.encoder.fp16.onnx'));
   return {
     async encode(waves16, rows) {
       const { ssl } = await onDevice(() => encoder.run({ wave16: new ort.Tensor('float32', waves16, [rows, waves16.length / rows]) }));

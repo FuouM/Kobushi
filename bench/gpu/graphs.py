@@ -122,15 +122,47 @@ class Graph:
         """DFT of real x [B, F, n] -> [B, F, size, 2]."""
         return self.dft(self.op("Unsqueeze", [x, self.ints(3)]), size)
 
-    def correlate(self, head, seg, size: int, lags: int) -> str:
-        """r[l] = sum_j head[j] * seg[j + l] for l < lags, by DFT of length `size`: IDFT(conj(A) * B)."""
-        a = self.rdft(head, size)
-        b = self.rdft(seg, size)
-        ar, ai, br, bi = self.take(a, 0, 3), self.take(a, 1, 3), self.take(b, 0, 3), self.take(b, 1, 3)
+    def correlate(self, seg, width: int, length: int, size: int, lags: int) -> str:
+        """r[l] = sum_{j < width} seg[j] * seg[j + l] for l < lags, seg [B, F, length], by DFT of length `size`.
+
+        IDFT(conj(A) * S) with A the DFT of seg's first `width` samples and S that of seg, both from one
+        transform: Z = DFT(seg + i * head) = S + i * A, and conj(Z[-k]) = S[k] - i * A[k] since both are real.
+        """
+        head = self.mul(seg, self.const(np.arange(length) < width, np.float32))
+        z = self.dft(self.op("Concat", [self.op("Unsqueeze", [seg, self.ints(3)]), self.op("Unsqueeze", [head, self.ints(3)])], axis=3), size)
+        m = self.op("Gather", [z, self.const((size - np.arange(size)) % size, np.int32)], axis=2)
+        zr, zi, mr, mi = self.take(z, 0, 3), self.take(z, 1, 3), self.take(m, 0, 3), self.take(m, 1, 3)
+        half = self.scalar(0.5)
+        # S = (Z + conj(M)) / 2, A = (Z - conj(M)) / 2i, M[k] = Z[-k].
+        br, bi = self.mul(self.add(zr, mr), half), self.mul(self.sub(zi, mi), half)
+        ar, ai = self.mul(self.add(zi, mi), half), self.mul(self.sub(mr, zr), half)
         re = self.add(self.mul(ar, br), self.mul(ai, bi))
         im = self.sub(self.mul(ar, bi), self.mul(ai, br))
         z = self.op("Concat", [self.op("Unsqueeze", [re, self.ints(3)]), self.op("Unsqueeze", [im, self.ints(3)])], axis=3)
         return self.slice(self.take(self.dft(z, size, inverse=True), 0, 3), 0, lags, 2)
+
+    def frame_correlate(self, y, hop: int, count: int, width: int, lags: int) -> str:
+        """r[f][l] = sum_{j < width} y[f * hop + j] * y[f * hop + j + l] for f < count, l < lags, y [B, n] -> [B, count, lags].
+
+        Frames `hop` apart share their products: the sum over a frame is the sum over its `hop`-long blocks,
+        each correlated once (a transform of hop + lags points instead of width + lags). Where `width` is
+        not a multiple of `hop`, the last block's missing or surplus samples are single products.
+        y must reach (count + width // hop) * hop + lags samples.
+        """
+        whole, rest = divmod(width, hop)
+        surplus = rest > hop - rest
+        blocks = whole + int(surplus)
+        length = hop + lags - 1
+        seg = self.frames(y, length, np.arange(count + blocks - 1) * hop)
+        c = self.correlate(seg, hop, length, next_pow2(length), lags)
+        r = self.slice(c, 0, count, 1)
+        for k in range(1, blocks):
+            r = self.add(r, self.slice(c, k, k + count, 1))
+        for j in range(rest, hop) if surplus else range(rest):
+            at = (np.arange(count) + whole) * hop + j
+            product = self.mul(self.frames(y, 1, at), self.frames(y, lags, at))
+            r = self.sub(r, product) if surplus else self.add(r, product)
+        return r
 
     def window_energy(self, seg, width: int, lags: int) -> str:
         """E[l] = sum_{j < width} seg[j + l]^2 for l < lags, from the frame's own running sum."""
@@ -168,7 +200,7 @@ def yin(g: Graph, y: str, sr: int, n: int, fmin: float = 40, fmax: float = 1000)
     # Frame f is centred on f * hop: it starts segment // 2 samples earlier, zeros outside the signal.
     padded = g.op("Pad", [y, g.ints(0, segment >> 1, 0, segment)])
     seg = g.frames(padded, segment, np.arange(count) * hop)
-    r = g.correlate(g.slice(seg, 0, window, 2), seg, next_pow2(segment), lags)
+    r = g.frame_correlate(padded, hop, count, window, lags)
     energy = g.window_energy(seg, window, lags)
     e0 = g.slice(energy, 0, 1, 2)
     tau = np.arange(lags, dtype=np.float32)
@@ -221,7 +253,7 @@ def hnr(g: Graph, y: str, sr: int, n: int):
     size = width + hi + 1
     count = (n - size) // step + 1
     seg = g.frames(y, size, np.arange(count) * step)
-    r = g.correlate(g.slice(seg, 0, width, 2), seg, next_pow2(size), lags)
+    r = g.frame_correlate(y, step, count, width, lags)
     energy = g.window_energy(seg, width, lags)
     e0 = g.slice(energy, 0, 1, 2)
     norm = g.div(r, g.op("Sqrt", [g.add(g.mul(e0, energy), g.scalar(1e-30))]))
@@ -285,8 +317,9 @@ def shs(g: Graph, y: str, length: str, sr: int, n: int, tables: dict):
     # Periodicity: the frame against itself `lag` samples later, lag = round(sr / f).
     max_lag = math.ceil(sr / grid["fmin"]) + 1
     seg_len = corr + max_lag
-    wide = g.frames(g.op("Pad", [y, g.ints(0, corr >> 1, 0, seg_len)]), seg_len, np.arange(count) * hop)
-    xy = g.correlate(g.slice(wide, 0, corr, 2), wide, next_pow2(seg_len), max_lag + 1)
+    padded = g.op("Pad", [y, g.ints(0, corr >> 1, 0, seg_len)])
+    wide = g.frames(padded, seg_len, np.arange(count) * hop)
+    xy = g.frame_correlate(padded, hop, count, corr, max_lag + 1)
     energy = g.window_energy(wide, corr, max_lag + 1)
     xx = g.slice(energy, 0, 1, 2)
     live = g.op("And", [g.op("Greater", [xx, g.scalar(0.0)]), g.op("Greater", [energy, g.scalar(0.0)])])
