@@ -13,8 +13,8 @@
  * the true length are kept.
  *
  * The graphs do the frame-by-frame FFT work; what is cheap and decision-heavy
- * stays in the code the CPU path uses (YIN's period picking and smoothing in
- * src/yin.ts, SHS's Viterbi path in src/shs.ts, the HNR gating and the
+ * stays in the code the CPU path uses (YIN's parabolic refinement and smoothing
+ * in src/yin.ts, SHS's Viterbi path in src/shs.ts, the HNR gating and the
  * distances' mean over active frames in bench/metrics.ts), so both paths
  * decide the same way from their numbers. The numbers themselves are float32
  * here and float64 on the CPU; bench/gpu/check.ts and check-shs.ts measure
@@ -28,7 +28,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as ort from 'onnxruntime-node';
-import { smoothF0, yinFromDifference, yinLayout, type F0Track } from '../../src/yin.ts';
+import { smoothF0, yinFromPicks, yinLayout, type F0Track } from '../../src/yin.ts';
 import { periodicity, shsGrid, shsTrack, type ShsCandidate } from '../../src/shs.ts';
 import { POWER_FRAME, POWER_HOP, hnrFromPeaks, hnrLayout, meanOverActive } from '../metrics.ts';
 import { gpuSession, onDevice } from './device.ts';
@@ -44,10 +44,10 @@ export interface GpuAnalysis {
   hnr: number;
 }
 
-/** The analysis graph's outputs, per row, before the CPU-side picking (`analysisOf`). */
+/** The analysis graph's outputs, per row, before the CPU-side smoothing and gating (`analysisOf`). */
 export interface RawAnalysis {
-  /** YIN d'(τ), frames × lags. */
-  dn: Float32Array[];
+  /** YIN's period picks, frames × YIN_PICK_WIDTH (src/yin.ts yinFromPicks). */
+  picks: Float32Array[];
   /** YIN window RMS per frame. */
   rms: Float32Array[];
   /** Peak normalised autocorrelation per 40 ms frame, and the frame's energy. */
@@ -55,10 +55,10 @@ export interface RawAnalysis {
   e0: Float32Array[];
 }
 
-/** f0 track and harmonics-to-noise ratio of row `b`: the picking, smoothing and gating the CPU path does. */
+/** f0 track and harmonics-to-noise ratio of row `b`: the refinement, smoothing and gating the CPU path does. */
 export function analysisOf(raw: RawAnalysis, b: number, sampleRate: number): GpuAnalysis {
   return {
-    track: smoothF0(yinFromDifference(raw.dn[b], raw.rms[b], sampleRate, YIN)),
+    track: smoothF0(yinFromPicks(raw.picks[b], raw.rms[b], sampleRate, YIN)),
     hnr: hnrFromPeaks(raw.peak[b], raw.e0[b], sampleRate),
   };
 }
@@ -190,10 +190,10 @@ export async function loadGpuDsp(dir: string = DEFAULT_GRAPH_DIR): Promise<GpuDs
     const frames = Math.floor(n / yinLayout(sampleRate, YIN).hop) + 1;
     const h = hnrLayout(sampleRate);
     const hnrFrames = Math.max(0, Math.floor((n - h.segment) / h.step) + 1);
-    const raw: RawAnalysis = { dn: [], rms: [], peak: [], e0: [] };
+    const raw: RawAnalysis = { picks: [], rms: [], peak: [], e0: [] };
     await each('analysis', y, rows, sampleRate, {}, (out, count) => {
       for (let r = 0; r < count; r++) {
-        raw.dn.push(rowOf(out.dn, r, frames));
+        raw.picks.push(rowOf(out.picks, r, frames));
         raw.rms.push(rowOf(out.rms, r, frames));
         raw.peak.push(rowOf(out.hnr, r, hnrFrames));
         raw.e0.push(rowOf(out.e0, r, hnrFrames));

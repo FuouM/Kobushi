@@ -122,7 +122,7 @@ export function yin(x: Float32Array, sampleRate: number, opts: YinOptions = {}):
   return { f0, voiced, aperiodicity: aper, hop, sampleRate };
 }
 
-/** YIN's lag range and frame layout for a sample rate and options; shared by `yin` and `yinFromDifference`. */
+/** YIN's lag range and frame layout for a sample rate and options; shared by `yin` and `yinFromPicks`. */
 export function yinLayout(sampleRate: number, opts: YinOptions = {}): { tauMin: number; tauMax: number; window: number; hop: number; segment: number } {
   const window = opts.windowSize ?? Math.round(0.025 * sampleRate);
   const hop = opts.hop ?? Math.max(1, Math.round(0.005 * sampleRate));
@@ -185,40 +185,46 @@ export function pickPeriod(dn: ArrayLike<number>, offset: number, tauMin: number
   }
 
   // Step 5: parabolic interpolation on d'.
-  let tauRefined = best;
-  if (best > tauMin && best < tauMax) {
-    const a = dn[offset + best - 1];
-    const b = dn[offset + best];
-    const c = dn[offset + best + 1];
-    const denom = a - 2 * b + c;
-    if (denom > 1e-12) {
-      const shift = (0.5 * (a - c)) / denom;
-      if (Math.abs(shift) < 1) tauRefined = best + shift;
-    }
-  }
-  out.tau = tauRefined;
+  const inside = best > tauMin && best < tauMax;
+  out.tau = inside ? refinePeriod(best, dn[offset + best - 1], dn[offset + best], dn[offset + best + 1]) : best;
   out.aperiodicity = dn[offset + best];
 }
 
+/** YIN step 5: the lag `best` moved to the vertex of the parabola through d' at best − 1, best, best + 1 (a, b, c). */
+export function refinePeriod(best: number, a: number, b: number, c: number): number {
+  const denom = a - 2 * b + c;
+  if (denom > 1e-12) {
+    const shift = (0.5 * (a - c)) / denom;
+    if (Math.abs(shift) < 1) return best + shift;
+  }
+  return best;
+}
+
+/** Values per frame in the `picks` of `yinFromPicks`. */
+export const YIN_PICK_WIDTH = 5;
+
 /**
- * A YIN track from a difference function computed elsewhere (e.g. on a GPU):
- * `dn` holds d'(τ) for τ = 0..tauMax per frame, row after row, and `rms` the
- * frame's window RMS. Frame i is centred on sample i·hop, as in `yin`.
+ * A YIN track from period picks made elsewhere (e.g. on a GPU, where reading
+ * back the whole difference function costs more than computing it). Per
+ * frame, `picks` holds what `pickPeriod` chooses before step 5: the integer
+ * lag, whether a dip under the threshold was found (1 or 0), and d' at the
+ * lag before it, at it and after it. `rms` is the frame's window RMS. Frame
+ * i is centred on sample i·hop, as in `yin`.
  */
-export function yinFromDifference(dn: ArrayLike<number>, rms: ArrayLike<number>, sampleRate: number, opts: YinOptions = {}): F0Track {
+export function yinFromPicks(picks: ArrayLike<number>, rms: ArrayLike<number>, sampleRate: number, opts: YinOptions = {}): F0Track {
   const { tauMin, tauMax, hop } = yinLayout(sampleRate, opts);
-  const threshold = opts.threshold ?? 0.15;
   const rmsThreshold = opts.rmsThreshold ?? 1e-3;
   const nFrames = rms.length;
   const f0 = new Float32Array(nFrames);
   const voiced = new Uint8Array(nFrames);
   const aperiodicity = new Float32Array(nFrames);
-  const pick: PeriodPick = { tau: 0, voiced: false, aperiodicity: 1 };
   for (let fi = 0; fi < nFrames; fi++) {
-    pickPeriod(dn, fi * (tauMax + 1), tauMin, tauMax, threshold, pick);
-    f0[fi] = sampleRate / pick.tau;
-    voiced[fi] = pick.voiced && rms[fi] >= rmsThreshold ? 1 : 0;
-    aperiodicity[fi] = pick.aperiodicity;
+    const at = fi * YIN_PICK_WIDTH;
+    const best = picks[at];
+    const inside = best > tauMin && best < tauMax;
+    f0[fi] = sampleRate / (inside ? refinePeriod(best, picks[at + 2], picks[at + 3], picks[at + 4]) : best);
+    voiced[fi] = picks[at + 1] > 0 && rms[fi] >= rmsThreshold ? 1 : 0;
+    aperiodicity[fi] = picks[at + 3];
   }
   return { f0, voiced, aperiodicity, hop, sampleRate };
 }

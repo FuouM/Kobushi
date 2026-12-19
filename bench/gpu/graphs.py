@@ -14,10 +14,12 @@ length. With free dimensions DirectML recompiles per shape; a session that
 had run one length took 13 s on a length with one frame fewer and lost the
 device on the next run.
 
-  analysis_<sr>.onnx   y [B, N] -> dn [B, F, tauMax + 1], rms [B, F]: YIN's
-                       cumulative-mean-normalised difference and window RMS
-                       (the period picking stays in src/yin.ts, shared with
-                       the CPU path); hnr [B, Fh], e0 [B, Fh]: the peak
+  analysis_<sr>.onnx   y [B, N] -> picks [B, F, 5], rms [B, F]: YIN's period
+                       picks (src/yin.ts pickPeriod before its parabolic
+                       step: the lag, whether a dip was under the threshold,
+                       and d' before, at and after the lag; reading the whole
+                       difference function back costs more than computing
+                       it) and window RMS; hnr [B, Fh], e0 [B, Fh]: the peak
                        normalised autocorrelation and energy per 40 ms frame
                        of bench/metrics.ts harmonicsToNoise
   envelope_<sr>.onnx   x [1, N], y [B, N] -> diff [B, Fs], energy [1, Fs]:
@@ -155,7 +157,7 @@ class Graph:
 
 
 def yin(g: Graph, y: str, sr: int, n: int, fmin: float = 40, fmax: float = 1000):
-    """src/yin.ts yin(), steps 1-3, with the options bench/metrics.ts f0Track uses -> dn, rms, frames."""
+    """src/yin.ts yin() up to its parabolic step, with the options bench/metrics.ts f0Track uses -> picks, rms, frames."""
     window = js_round(0.025 * sr)
     hop = max(1, js_round(0.005 * sr))
     tau_min = max(2, math.floor(sr / fmax))
@@ -176,7 +178,37 @@ def yin(g: Graph, y: str, sr: int, n: int, fmin: float = 40, fmax: float = 1000)
     valid = g.op("And", [g.op("Greater", [running, g.scalar(0.0)]), g.const(tau > 0, np.bool_)])
     dn = g.op("Where", [valid, ratio, g.scalar(1.0)])
     rms = g.op("Sqrt", [g.div(g.op("Squeeze", [e0, g.ints(2)]), g.scalar(float(window)))])
-    return dn, rms, count, lags
+    return yin_pick(g, dn, tau_min, tau_max), rms, count
+
+
+def yin_pick(g: Graph, dn: str, tau_min: int, tau_max: int, threshold: float = 0.15) -> str:
+    """src/yin.ts pickPeriod, steps 4 and the octave check, on dn [B, F, tau_max + 1] -> [B, F, 5]: lag, found, d' around it."""
+    lags = tau_max + 1
+    tau = np.arange(lags)
+    far = g.scalar(1e30)
+    first = lambda mask: g.op("ArgMax", [g.cast(mask, T.FLOAT)], axis=2, keepdims=1)
+    at = lambda index: g.op("GatherElements", [dn, index], axis=2)
+    in_range = g.const(tau >= tau_min, np.bool_)
+    # The first lag under the threshold, then down to the bottom of its dip.
+    below = g.op("And", [g.op("Less", [dn, g.scalar(threshold)]), in_range])
+    found = g.op("Greater", [g.op("ReduceMax", [g.cast(below, T.FLOAT)], axes=[2], keepdims=1), g.scalar(0.0)])
+    under = g.cast(first(below), T.FLOAT)
+    after = g.op("Pad", [g.slice(dn, 1, lags, 2), g.ints(0, 0, 0, 0, 0, 1), far])
+    bottom = g.op("And", [g.op("GreaterOrEqual", [after, dn]), g.op("GreaterOrEqual", [g.const(tau, np.float32), under])])
+    dip = first(bottom)
+    depth = at(dip)
+    # Octave check: a much deeper dip within 3 lags of twice the lag.
+    double = g.add(g.mul(g.cast(dip, T.FLOAT), g.scalar(2.0)), g.const(np.arange(-3, 4), np.float32))
+    reachable = g.op("And", [g.op("GreaterOrEqual", [double, g.scalar(float(tau_min))]), g.op("LessOrEqual", [double, g.scalar(float(tau_max))])])
+    near = g.op("Where", [reachable, at(g.cast(g.op("Clip", [double, g.scalar(0.0), g.scalar(float(tau_max))]), T.INT64)), far])
+    deepest = g.op("ReduceMin", [near], axes=[2], keepdims=1)
+    octave = g.op("And", [g.op("Greater", [depth, g.scalar(0.02)]), g.op("Less", [deepest, g.mul(depth, g.scalar(0.5))])])
+    doubled = g.add(g.sub(g.mul(g.cast(dip, T.FLOAT), g.scalar(2.0)), g.scalar(3.0)), g.cast(g.op("ArgMin", [near], axis=2, keepdims=1), T.FLOAT))
+    # No dip under the threshold: the global minimum.
+    lowest = g.cast(g.op("ArgMin", [g.op("Where", [in_range, dn, far])], axis=2, keepdims=1), T.FLOAT)
+    best = g.op("Where", [found, g.op("Where", [octave, doubled, g.cast(dip, T.FLOAT)]), lowest])
+    around = [at(g.cast(g.op("Clip", [g.add(best, g.scalar(float(k))), g.scalar(0.0), g.scalar(float(tau_max))]), T.INT64)) for k in (-1, 0, 1)]
+    return g.op("Concat", [best, g.cast(found, T.FLOAT)] + around, axis=2)
 
 
 def hnr(g: Graph, y: str, sr: int, n: int):
@@ -312,10 +344,10 @@ def build(sr: int, out: str) -> None:
     x_info = h.make_tensor_value_info("x", T.FLOAT, [1, n])
 
     g = Graph()
-    dn, rms, frames, lags = yin(g, "y", sr, n)
+    picks, rms, frames = yin(g, "y", sr, n)
     peak, e0, hnr_frames = hnr(g, "y", sr, n)
     g.save(os.path.join(out, "analysis_%d.onnx" % sr), [y_info],
-           [(dn, "dn", [batch, frames, lags]), (rms, "rms", [batch, frames]), (peak, "hnr", [batch, hnr_frames]), (e0, "e0", [batch, hnr_frames])])
+           [(picks, "picks", [batch, frames, 5]), (rms, "rms", [batch, frames]), (peak, "hnr", [batch, hnr_frames]), (e0, "e0", [batch, hnr_frames])])
 
     for name, lifter, max_hz in (("envelope", 0.0015, 5000), ("lsd", None, 8000)):
         g = Graph()
