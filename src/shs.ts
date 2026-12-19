@@ -49,47 +49,97 @@ export interface ShsOptions extends PathCosts {
 
 const POINTS_PER_OCTAVE = 48;
 
-export function shsPitch(x: Float32Array, sampleRate: number, opts: ShsOptions = {}): F0Track {
+/** The sizes and grids `shsPitch` works on for a sample rate and options. */
+export interface ShsGrid {
+  fmin: number;
+  fmax: number;
+  /** Rate the signal is band-limited to, Hz. */
+  rate: number;
+  /** Analysis frame at `rate`, samples, and its FFT size. */
+  frameLen: number;
+  nfft: number;
+  /** Points of the log2-frequency axis, which starts at `sLo` (log2 Hz). */
+  K: number;
+  sLo: number;
+  /** First and last axis points of the candidate range [fmin, fmax]. */
+  kMin: number;
+  kMax: number;
+  /** Frame hop and periodicity window at the input rate, samples. */
+  hop: number;
+  corrLen: number;
+}
+
+export function shsGrid(sampleRate: number, opts: ShsOptions = {}): ShsGrid {
   const fmin = opts.fmin ?? 50;
   const fmax = opts.fmax ?? 1000;
   const maxF = Math.max(opts.maxFrequency ?? 1250, 1.25 * fmax);
-  const N = opts.subharmonics ?? 15;
-  const h = opts.compression ?? 0.84;
+  // Band-limit by resampling to 2·maxF (rounded up to a whole rate).
+  const rate = Math.min(sampleRate, Math.ceil(2 * maxF));
+  const frameLen = Math.round(0.04 * rate);
+  // Log-frequency grid from fmin/2 (room for the parabola) to maxF.
+  const sLo = Math.log2(fmin) - 1;
+  return {
+    fmin,
+    fmax,
+    rate,
+    frameLen,
+    nfft: nextPowerOfTwo(4 * frameLen),
+    K: Math.ceil((Math.log2(maxF) - sLo) * POINTS_PER_OCTAVE) + 1,
+    sLo,
+    kMin: Math.ceil((Math.log2(fmin) - sLo) * POINTS_PER_OCTAVE),
+    kMax: Math.floor((Math.log2(fmax) - sLo) * POINTS_PER_OCTAVE),
+    hop: Math.max(1, Math.round((opts.hopSeconds ?? 0.005) * sampleRate)),
+    corrLen: Math.round(0.04 * sampleRate),
+  };
+}
+
+/** A pitch candidate of one frame: frequency and strength before the level weighting. */
+export interface ShsCandidate {
+  f: number;
+  v: number;
+}
+
+/**
+ * The last step of `shsPitch`, shared with the GPU path (bench/gpu/dsp.ts):
+ * weight each frame's candidates by its level (mean square, relative to the
+ * loudest frame) and pick the track with the Viterbi path.
+ */
+export function shsTrack(candidates: ShsCandidate[][], levels: ArrayLike<number>, hop: number, sampleRate: number, opts: ShsOptions = {}): F0Track {
   const V = opts.voicingThreshold ?? 0.5;
   const silenceDb = opts.silenceDb ?? -40;
-  const hopOut = Math.max(1, Math.round((opts.hopSeconds ?? 0.005) * sampleRate));
+  let maxLevel = 1e-20;
+  for (let i = 0; i < levels.length; i++) maxLevel = Math.max(maxLevel, levels[i]);
+  const frames: PitchCandidate[][] = candidates.map((cands, fi) => {
+    const db = 10 * Math.log10(levels[fi] / maxLevel + 1e-20);
+    // Loud frames: candidate strength is its relative subharmonic sum; quiet ones lean unvoiced.
+    const loud = Math.min(1, Math.max(0, (db - silenceDb) / 20));
+    const out: PitchCandidate[] = [{ f: 0, strength: V }];
+    for (const c of cands) out.push({ f: c.f, strength: c.v * loud });
+    return out;
+  });
+  return viterbiPath(frames, hop, sampleRate, opts);
+}
 
-  // Band-limit by resampling to 2·maxF (rounded up to a whole rate).
-  const sr = Math.min(sampleRate, Math.ceil(2 * maxF));
+export function shsPitch(x: Float32Array, sampleRate: number, opts: ShsOptions = {}): F0Track {
+  const N = opts.subharmonics ?? 15;
+  const h = opts.compression ?? 0.84;
+  const grid = shsGrid(sampleRate, opts);
+  const { rate: sr, frameLen, nfft, K, sLo, kMin, kMax, hop: hopOut, corrLen } = grid;
   const y = sr === sampleRate ? x : resampleRate(x, sampleRate, sr);
-  const frameLen = Math.round(0.04 * sr);
-  const nfft = nextPowerOfTwo(4 * frameLen);
   const fft = getFFT(nfft);
   const win = hann(frameLen, false);
   const half = nfft >> 1;
-  const binHz = sr / nfft;
-
-  // Log-frequency grid from fmin/2 (room for the parabola) to maxF.
-  const sLo = Math.log2(fmin) - 1;
-  const sHi = Math.log2(maxF);
-  const K = Math.ceil((sHi - sLo) * POINTS_PER_OCTAVE) + 1;
   const sAt = (k: number) => sLo + k / POINTS_PER_OCTAVE;
-  const weight = new Float64Array(K);
-  for (let k = 0; k < K; k++) weight[k] = 0.5 + Math.atan(3 * (sAt(k) - Math.log2(65))) / Math.PI;
-  const kMin = Math.ceil((Math.log2(fmin) - sLo) * POINTS_PER_OCTAVE);
-  const kMax = Math.floor((Math.log2(fmax) - sLo) * POINTS_PER_OCTAVE);
-  const shift = Array.from({ length: N }, (_, n) => Math.log2(n + 1) * POINTS_PER_OCTAVE);
+  const sum = subharmonicSummer(grid, N, h);
 
   const nFrames = Math.floor(x.length / hopOut) + 1;
-  const corrLen = Math.round(0.04 * sampleRate);
   const re = new Float64Array(nfft);
   const im = new Float64Array(nfft);
   const mag = new Float64Array(half + 1);
   const peaks = new Float64Array(half + 1);
-  const P = new Float64Array(K);
   const H = new Float64Array(K);
   const levels = new Float64Array(nFrames);
-  const spectra: { f: number; v: number }[][] = [];
+  const spectra: ShsCandidate[][] = [];
 
   for (let fi = 0; fi < nFrames; fi++) {
     const centre = Math.round(((fi * hopOut) / sampleRate) * sr);
@@ -113,29 +163,8 @@ export function shsPitch(x: Float32Array, sampleRate: number, opts: ShsOptions =
       }
     }
     for (let b = 1; b < half; b++) mag[b] = 0.25 * peaks[b - 1] + 0.5 * peaks[b] + 0.25 * peaks[b + 1];
-    // Log-frequency spectrum.
-    for (let k = 0; k < K; k++) {
-      const pos = Math.pow(2, sAt(k)) / binHz;
-      const b0 = Math.floor(pos);
-      const t = pos - b0;
-      P[k] = b0 + 1 <= half ? weight[k] * (mag[b0] * (1 - t) + mag[b0 + 1] * t) : 0;
-    }
-    // Subharmonic sum.
-    let best = 0;
-    for (let k = kMin; k <= kMax; k++) {
-      let s = 0;
-      let g = 1;
-      for (let n = 0; n < N; n++) {
-        const q = k + shift[n];
-        const q0 = Math.floor(q);
-        if (q0 + 1 >= K) break;
-        s += g * (P[q0] + (q - q0) * (P[q0 + 1] - P[q0]));
-        g *= h;
-      }
-      H[k] = s;
-      if (s > best) best = s;
-    }
-    const cands: { f: number; v: number }[] = [];
+    const best = sum(mag, H);
+    const cands: ShsCandidate[] = [];
     if (best > 0) {
       const frameStart = fi * hopOut - (corrLen >> 1);
       for (let k = kMin + 1; k < kMax; k++) {
@@ -151,20 +180,75 @@ export function shsPitch(x: Float32Array, sampleRate: number, opts: ShsOptions =
     spectra.push(cands);
   }
 
-  const maxLevel = Math.max(...levels, 1e-20);
-  const frames: PitchCandidate[][] = spectra.map((cands, fi) => {
-    const db = 10 * Math.log10(levels[fi] / maxLevel + 1e-20);
-    // Loud frames: candidate strength is its relative subharmonic sum; quiet ones lean unvoiced.
-    const loud = Math.min(1, Math.max(0, (db - silenceDb) / 20));
-    const out: PitchCandidate[] = [{ f: 0, strength: V }];
-    for (const c of cands) out.push({ f: c.f, strength: c.v * loud });
-    return out;
-  });
-  return viterbiPath(frames, hopOut, sampleRate, opts);
+  return shsTrack(spectra, levels, hopOut, sampleRate, opts);
+}
+
+/**
+ * Steps 2 and 3 of a frame as a function: from the smoothed magnitudes `mag`
+ * (bins 0..nfft/2) to the subharmonic sum H(s), written at `H[k]` for
+ * k = kMin..kMax; returns the largest of them.
+ */
+function subharmonicSummer(grid: ShsGrid, subharmonics: number, compression: number): (mag: ArrayLike<number>, H: Float64Array) => number {
+  const { rate, nfft, K, sLo, kMin, kMax } = grid;
+  const half = nfft >> 1;
+  const binHz = rate / nfft;
+  const sAt = (k: number) => sLo + k / POINTS_PER_OCTAVE;
+  const weight = new Float64Array(K);
+  for (let k = 0; k < K; k++) weight[k] = 0.5 + Math.atan(3 * (sAt(k) - Math.log2(65))) / Math.PI;
+  const shift = Array.from({ length: subharmonics }, (_, n) => Math.log2(n + 1) * POINTS_PER_OCTAVE);
+  const P = new Float64Array(K);
+  return (mag, H) => {
+    // Log-frequency spectrum.
+    for (let k = 0; k < K; k++) {
+      const pos = Math.pow(2, sAt(k)) / binHz;
+      const b0 = Math.floor(pos);
+      const t = pos - b0;
+      P[k] = b0 + 1 <= half ? weight[k] * (mag[b0] * (1 - t) + mag[b0 + 1] * t) : 0;
+    }
+    // Subharmonic sum.
+    let best = 0;
+    for (let k = kMin; k <= kMax; k++) {
+      let s = 0;
+      let g = 1;
+      for (let n = 0; n < subharmonics; n++) {
+        const q = k + shift[n];
+        const q0 = Math.floor(q);
+        if (q0 + 1 >= K) break;
+        s += g * (P[q0] + (q - q0) * (P[q0 + 1] - P[q0]));
+        g *= compression;
+      }
+      H[k] = s;
+      if (s > best) best = s;
+    }
+    return best;
+  };
+}
+
+/**
+ * Steps 2 and 3 as the matrix they are (both are linear in the magnitudes):
+ * H[kMin + r] = Σ_b matrix[r·(nfft/2 + 1) + b]·mag[b], rows r = 0..kMax − kMin.
+ * Built with the tracker's own code, for implementations that apply it as one
+ * product (the GPU graph of bench/gpu).
+ */
+export function shsSumMatrix(sampleRate: number, opts: ShsOptions = {}): Float64Array {
+  const grid = shsGrid(sampleRate, opts);
+  const bins = (grid.nfft >> 1) + 1;
+  const rows = grid.kMax - grid.kMin + 1;
+  const sum = subharmonicSummer(grid, opts.subharmonics ?? 15, opts.compression ?? 0.84);
+  const matrix = new Float64Array(rows * bins);
+  const unit = new Float64Array(bins);
+  const H = new Float64Array(grid.K);
+  for (let b = 0; b < bins; b++) {
+    unit[b] = 1;
+    sum(unit, H);
+    unit[b] = 0;
+    for (let r = 0; r < rows; r++) matrix[r * bins + b] = H[grid.kMin + r];
+  }
+  return matrix;
 }
 
 /** Normalised cross-correlation of x[start, start+len) with x[start+lag, start+lag+len), clamped to ≥ 0. */
-function periodicity(x: Float32Array, start: number, len: number, lag: number): number {
+export function periodicity(x: Float32Array, start: number, len: number, lag: number): number {
   let xy = 0;
   let xx = 0;
   let yy = 0;
