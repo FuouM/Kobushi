@@ -90,36 +90,49 @@ function powerFrames(x: Float32Array, size: number, hop: number): Frames {
   return { db, energy };
 }
 
-/** Frames quieter than −50 dB relative to the loudest frame are skipped. */
-function activeFrames(energy: number[]): boolean[] {
-  const max = Math.max(...energy, 1e-20);
-  return energy.map((e) => e > max * 1e-5);
-}
+/** Frame length and hop of the spectral distances, samples. */
+export const POWER_FRAME = 2048;
+export const POWER_HOP = 512;
 
-/** Mean per-frame RMS difference of dB spectra up to `maxHz`. */
-function lsdFromDb(a: Frames, b: Frames, sampleRate: number, size: number, maxHz: number): number {
-  const n = Math.min(a.db.length, b.db.length);
-  const active = activeFrames(a.energy);
-  const kMax = Math.min(size / 2, Math.floor((maxHz * size) / sampleRate));
+/**
+ * The mean of `perFrame` over the active frames: those whose reference
+ * `energy` is within 50 dB of the loudest frame's (NaN when there is none).
+ * The last step of the spectral distances, shared with the GPU path
+ * (bench/gpu/dsp.ts).
+ */
+export function meanOverActive(perFrame: ArrayLike<number>, energy: ArrayLike<number>): number {
+  let max = 1e-20;
+  for (let f = 0; f < energy.length; f++) max = Math.max(max, energy[f]);
   let sum = 0;
   let count = 0;
-  for (let f = 0; f < n; f++) {
-    if (!active[f]) continue;
-    let s = 0;
-    for (let k = 1; k <= kMax; k++) {
-      const d = a.db[f][k] - b.db[f][k];
-      s += d * d;
-    }
-    sum += Math.sqrt(s / kMax);
+  for (let f = 0; f < perFrame.length; f++) {
+    if (!(energy[f] > max * 1e-5)) continue;
+    sum += perFrame[f];
     count++;
   }
   return count ? sum / count : NaN;
 }
 
+/** Mean per-frame RMS difference of dB spectra up to `maxHz`. */
+function lsdFromDb(a: Frames, b: Frames, sampleRate: number, size: number, maxHz: number): number {
+  const n = Math.min(a.db.length, b.db.length);
+  const kMax = Math.min(size / 2, Math.floor((maxHz * size) / sampleRate));
+  const perFrame = new Float64Array(n);
+  for (let f = 0; f < n; f++) {
+    let s = 0;
+    for (let k = 1; k <= kMax; k++) {
+      const d = a.db[f][k] - b.db[f][k];
+      s += d * d;
+    }
+    perFrame[f] = Math.sqrt(s / kMax);
+  }
+  return meanOverActive(perFrame, a.energy);
+}
+
 /** Log-spectral distance (dB), 2048-point frames, up to `maxHz`. */
 export function logSpectralDistance(ref: Float32Array, est: Float32Array, sampleRate: number, maxHz = 8000): number {
-  const size = 2048;
-  return lsdFromDb(powerFrames(ref, size, 512), powerFrames(est, size, 512), sampleRate, size, maxHz);
+  const size = POWER_FRAME;
+  return lsdFromDb(powerFrames(ref, size, POWER_HOP), powerFrames(est, size, POWER_HOP), sampleRate, size, maxHz);
 }
 
 /** Replace each frame's dB spectrum by its cepstrally smoothed envelope. */
@@ -150,9 +163,9 @@ function liftered(fr: Frames, size: number, sampleRate: number, lifterSeconds: n
  * formant envelope moved; the pitch itself is smoothed away.
  */
 export function envelopeDistance(ref: Float32Array, est: Float32Array, sampleRate: number): number {
-  const size = 2048;
-  const a = liftered(powerFrames(ref, size, 512), size, sampleRate, 0.0015);
-  const b = liftered(powerFrames(est, size, 512), size, sampleRate, 0.0015);
+  const size = POWER_FRAME;
+  const a = liftered(powerFrames(ref, size, POWER_HOP), size, sampleRate, 0.0015);
+  const b = liftered(powerFrames(est, size, POWER_HOP), size, sampleRate, 0.0015);
   return lsdFromDb(a, b, sampleRate, size, 5000);
 }
 
@@ -268,10 +281,7 @@ export function fitLength(x: Float32Array, n: number): Float32Array {
  * products Σ x[s+i]·x[s+i+l] come from one FFT cross-correlation per frame.
  */
 export function harmonicsToNoise(x: Float32Array, sr: number): number {
-  const N = Math.round(0.04 * sr);
-  const lo = Math.round(sr / 800);
-  const hi = Math.round(sr / 70);
-  const step = Math.round(0.01 * sr);
+  const { width: N, lo, hi, step } = hnrLayout(sr);
   const M = nextPowerOfTwo(N + hi + 1);
   const fft = getFFT(M);
   const aRe = new Float64Array(M);
@@ -316,13 +326,23 @@ export function harmonicsToNoise(x: Float32Array, sr: number): number {
 }
 
 /**
+ * Frame layout of `harmonicsToNoise`, samples: 40 ms frames every 10 ms, lags
+ * `lo`..`hi` (800 down to 70 Hz); a frame and its longest lag take `segment`.
+ */
+export function hnrLayout(sr: number): { width: number; lo: number; hi: number; step: number; segment: number } {
+  const width = Math.round(0.04 * sr);
+  const hi = Math.round(sr / 70);
+  return { width, lo: Math.round(sr / 800), hi, step: Math.round(0.01 * sr), segment: width + hi + 1 };
+}
+
+/**
  * The last step of `harmonicsToNoise`, shared with the GPU path
  * (bench/gpu/dsp.ts): from each 40 ms frame's peak normalised autocorrelation
  * and energy, skip silent (mean square < 1e-4) and non-periodic (peak ≤ 0.5)
  * frames and return the median HNR in dB (NaN when none is left).
  */
 export function hnrFromPeaks(peak: ArrayLike<number>, energy: ArrayLike<number>, sr: number): number {
-  const N = Math.round(0.04 * sr);
+  const N = hnrLayout(sr).width;
   const vals: number[] = [];
   for (let i = 0; i < peak.length; i++) {
     if (energy[i] / N < 1e-4 || !(peak[i] > 0.5)) continue;

@@ -32,9 +32,19 @@ export interface OutputScores {
   mos: number;
 }
 
+/** f0 tracks from the backend, for shifters that declare a `tracker`. */
+export interface Tracking {
+  /** The clip's own track, and the time the backend took for it alone, ms. */
+  input(clip: Clip, key: string): Promise<{ track: F0Track; ms: number }>;
+  /** The track of each of `ys` (a task's outputs, all of one length). */
+  signals(sampleRate: number, ys: Float32Array[]): Promise<F0Track[]>;
+}
+
 export interface Scoring {
   /** Whether UTMOS is scored (extra.utmos, extra.utmosDelta in the rows). */
   readonly mos: boolean;
+  /** Runs the shifters' f0 trackers for them; without it each shift tracks its own input. */
+  readonly tracking?: Tracking;
   /** `key` names the clip across tasks, so a backend can analyse each input once. */
   input(clip: Clip, key: string): Promise<InputAnalysis>;
   /** Scores of each output of `clip` (all of the clip's length). */
@@ -100,18 +110,35 @@ export async function measureTask(
   const corpus = opts.corpus ?? '';
   const key = opts.key ?? `${corpus}/${clip.id}`;
   const input = await scoring.input(clip, key);
+  const tracking = sh.tracker ? scoring.tracking : undefined;
+  const own = tracking ? await tracking.input(clip, key) : undefined;
   const errors: string[] = [];
-  const done: { st: number; raw: Float32Array; y: Float32Array; back?: Float32Array; ms: number }[] = [];
+  const fail = (st: number, e: unknown): void => {
+    errors.push(`${key} ${sh.id} ${st} st: ${(e as Error).message}`);
+  };
+  const forward: { st: number; raw: Float32Array; y: Float32Array; ms: number }[] = [];
   for (const st of shifts) {
     try {
       const t0 = performance.now();
-      const raw = await sh.shift(x, sr, st);
-      const ms = performance.now() - t0;
-      const y = fitLength(raw, x.length);
-      const back = opts.roundTrip === false ? undefined : fitLength(await sh.shift(y, sr, -st), x.length);
-      done.push({ st, raw, y, back, ms });
+      const raw = await sh.shift(x, sr, st, own?.track);
+      // The shift's time, plus its tracker's where the backend ran it.
+      const ms = performance.now() - t0 + (own?.ms ?? 0);
+      forward.push({ st, raw, y: fitLength(raw, x.length), ms });
     } catch (e) {
-      errors.push(`${key} ${sh.id} ${st} st: ${(e as Error).message}`);
+      fail(st, e);
+    }
+  }
+  const done: { st: number; raw: Float32Array; y: Float32Array; back?: Float32Array; ms: number }[] = [];
+  if (opts.roundTrip === false) {
+    done.push(...forward);
+  } else if (forward.length > 0) {
+    const tracks = tracking ? await tracking.signals(sr, forward.map((d) => d.y)) : undefined;
+    for (const [i, d] of forward.entries()) {
+      try {
+        done.push({ ...d, back: fitLength(await sh.shift(d.y, sr, -d.st, tracks?.[i]), x.length) });
+      } catch (e) {
+        fail(d.st, e);
+      }
     }
   }
   if (done.length === 0) return { rows: [], errors };

@@ -11,6 +11,8 @@
  *                     ◀── raw tensors ─────
  *     picks periods, smooths, gates (src/yin.ts, bench/metrics.ts) in the worker
  *   roundTrips(...)   ── 'lsd' ────────────▶ log-spectral distance graph
+ *   tracking.signals  ── 'shs' ────────────▶ SHS graph on a task's outputs (for the shift back);
+ *                     ◀── candidates ──────   the Viterbi path runs in the worker (src/shs.ts)
  *
  * The worker resamples to 16 kHz for UTMOS, and does the period picking, so
  * the main thread only drives the device.
@@ -22,7 +24,7 @@ import type { Clip } from '../types.ts';
 import { expectedTrack, type InputAnalysis, type Scoring } from '../scoring.ts';
 import { utmosInput } from '../utmos/index.ts';
 import type { Wave16Scorer } from '../utmos/gpu.ts';
-import { analysisOf, type GpuDsp, type RawAnalysis } from './dsp.ts';
+import { analysisOf, shsTrackOf, type GpuDsp, type RawAnalysis, type RawShs } from './dsp.ts';
 
 interface InputRequest {
   kind: 'input';
@@ -44,6 +46,13 @@ interface OutputsRequest {
   waves16?: Float32Array;
 }
 
+interface ShsRequest {
+  kind: 'shs';
+  sampleRate: number;
+  rows: number;
+  ys: Float32Array;
+}
+
 interface LsdRequest {
   kind: 'lsd';
   sampleRate: number;
@@ -53,13 +62,16 @@ interface LsdRequest {
 }
 
 /** Worker → main; `gpu` numbers the request within its worker. */
-export type GpuRequest = { gpu: number } & (InputRequest | OutputsRequest | LsdRequest);
+export type GpuRequest = { gpu: number } & (InputRequest | OutputsRequest | LsdRequest | ShsRequest);
 
 /** The input's own analysis (the worker applies the clip's reference f0). */
 interface InputResult {
   track: F0Track;
   hnr: number;
   mos: number;
+  /** src/shs.ts shsPitch of the input, for the shifters that track with it, and the time it took, ms. */
+  shs: F0Track;
+  shsMs: number;
 }
 
 interface OutputsResult {
@@ -71,7 +83,7 @@ interface OutputsResult {
 /** Main → worker: the answer to request `gpuReply`, or why it failed. */
 export interface GpuReply {
   gpuReply: number;
-  result?: InputResult | OutputsResult | Float32Array;
+  result?: InputResult | OutputsResult | RawShs | Float32Array;
   error?: string;
 }
 
@@ -92,8 +104,9 @@ export function gpuService(dsp: GpuDsp, mos: Wave16Scorer | undefined, onFailure
     for (let b = 0; b < waves.length; b++) scores[b] = await mos!(waves[b]);
     return scores;
   };
-  const answer = (r: GpuRequest): Promise<InputResult | OutputsResult | Float32Array> => {
+  const answer = (r: GpuRequest): Promise<InputResult | OutputsResult | RawShs | Float32Array> => {
     if (r.kind === 'lsd') return dsp.lsd(r.x, r.ys, r.rows, r.sampleRate);
+    if (r.kind === 'shs') return dsp.shsRaw(r.ys, r.rows, r.sampleRate);
     if (r.kind === 'outputs') {
       return (async () => {
         const raw = await dsp.analyseRaw(r.ys, r.rows, r.sampleRate);
@@ -105,7 +118,10 @@ export function gpuService(dsp: GpuDsp, mos: Wave16Scorer | undefined, onFailure
     if (!input) {
       input = (async () => {
         const [a] = await dsp.analyse(r.x, 1, r.sampleRate);
-        return { track: a.track, hnr: a.hnr, mos: r.wave16 ? (await scoreAll([r.wave16]))[0] : NaN };
+        const t0 = performance.now();
+        const [shs] = await dsp.shs(r.x, 1, r.sampleRate);
+        const shsMs = performance.now() - t0;
+        return { track: a.track, hnr: a.hnr, mos: r.wave16 ? (await scoreAll([r.wave16]))[0] : NaN, shs, shsMs };
       })();
       inputs.set(r.key, input);
     }
@@ -127,7 +143,7 @@ export function gpuScoring(port: MessagePort, mos: boolean): { scoring: Scoring;
   const waiting = new Map<number, { resolve: (v: never) => void; reject: (e: Error) => void }>();
   let next = 0;
   // Executor form: Promise.withResolvers is ES2024, and the project's lib is ES2022.
-  const ask = <T>(request: InputRequest | OutputsRequest | LsdRequest): Promise<T> =>
+  const ask = <T>(request: InputRequest | OutputsRequest | LsdRequest | ShsRequest): Promise<T> =>
     new Promise<T>((resolve, reject) => {
       const gpu = next++;
       waiting.set(gpu, { resolve: resolve as (v: never) => void, reject });
@@ -142,18 +158,31 @@ export function gpuScoring(port: MessagePort, mos: boolean): { scoring: Scoring;
     }
     return flat;
   };
-  const inputs = new Map<string, InputAnalysis>();
+  const inputs = new Map<string, Promise<InputResult>>();
+  const inputOf = (clip: Clip, key: string): Promise<InputResult> => {
+    let r = inputs.get(key);
+    if (!r) {
+      const { signal: x, sampleRate } = clip;
+      r = ask<InputResult>({ kind: 'input', key, sampleRate, x, wave16: mos ? utmosInput(x, sampleRate) : undefined });
+      inputs.set(key, r);
+    }
+    return r;
+  };
   const scoring: Scoring = {
     mos,
-    async input(clip: Clip, key: string) {
-      let a = inputs.get(key);
-      if (!a) {
-        const { signal: x, sampleRate } = clip;
-        const r = await ask<InputResult>({ kind: 'input', key, sampleRate, x, wave16: mos ? utmosInput(x, sampleRate) : undefined });
-        a = { track: expectedTrack(clip, r.track), hnr: r.hnr, mos: r.mos };
-        inputs.set(key, a);
-      }
-      return a;
+    tracking: {
+      async input(clip, key) {
+        const r = await inputOf(clip, key);
+        return { track: r.shs, ms: r.shsMs };
+      },
+      async signals(sampleRate, ys) {
+        const raw = await ask<RawShs>({ kind: 'shs', sampleRate, rows: ys.length, ys: concat(ys) });
+        return ys.map((y, b) => shsTrackOf(raw, b, y, sampleRate));
+      },
+    },
+    async input(clip: Clip, key: string): Promise<InputAnalysis> {
+      const r = await inputOf(clip, key);
+      return { track: expectedTrack(clip, r.track), hnr: r.hnr, mos: r.mos };
     },
     async outputs(clip, ys) {
       const { signal: x, sampleRate } = clip;

@@ -1,26 +1,49 @@
 """graphs.py - the benchmark's signal analysis as ONNX graphs for the GPU.
 
+    node --experimental-strip-types --no-warnings bench/gpu/tables.ts   # first: the library's tables
     <python> bench/gpu/graphs.py [--out .scratch/models/gpu-dsp] [--rates 44100,48000]
 
-Needs onnx and numpy. Writes, per sample rate, the graphs bench/gpu/dsp.ts
-runs on DirectML (opset 17, built node by node; no exporter involved):
+Needs onnx and numpy. Reads tables_<sr>.json (bench/gpu/tables.ts) and
+writes, per sample rate, the graphs bench/gpu/dsp.ts runs on DirectML
+(opset 17, built node by node; no exporter involved).
 
-  analysis_<sr>.onnx   y [B, L] -> dn [B, F, tauMax + 1], rms [B, F]: YIN's
+Every shape is fixed: B rows of N samples, both from the tables (N is the
+bench's longest clip). bench/gpu/dsp.ts pads shorter signals with zeros and
+smaller batches with zero rows, and keeps the frames that exist at the true
+length. With free dimensions DirectML recompiles per shape; a session that
+had run one length took 13 s on a length with one frame fewer and lost the
+device on the next run.
+
+  analysis_<sr>.onnx   y [B, N] -> dn [B, F, tauMax + 1], rms [B, F]: YIN's
                        cumulative-mean-normalised difference and window RMS
                        (the period picking stays in src/yin.ts, shared with
                        the CPU path); hnr [B, Fh], e0 [B, Fh]: the peak
                        normalised autocorrelation and energy per 40 ms frame
                        of bench/metrics.ts harmonicsToNoise
-  envelope_<sr>.onnx   x [1, L], y [B, L] -> distance [B]: envelopeDistance
-  lsd_<sr>.onnx        x [1, L], y [B, L] -> distance [B]: logSpectralDistance
+  envelope_<sr>.onnx   x [1, N], y [B, N] -> diff [B, Fs], energy [1, Fs]:
+                       bench/metrics.ts envelopeDistance per frame (the RMS dB
+                       difference of the liftered spectra, and the reference
+                       frame's energy); the mean over active frames is taken
+                       on the CPU, over the frames of the true length
+  lsd_<sr>.onnx        the same for logSpectralDistance (no lifter, 0-8 kHz)
+  shs_<sr>.onnx        y [B, N], length [] -> f, rel, nc [B, F, C], levels
+                       [B, F]: src/shs.ts shsPitch up to its candidates. Per
+                       frame and point of the log-frequency axis: the
+                       candidate's frequency (0 where there is none), its
+                       subharmonic sum relative to the frame's best, and the
+                       normalised cross-correlation one period later; and the
+                       frame's level. `length` is the true sample count (the
+                       band-limited signal ends where the library's does).
+                       The Viterbi path stays in src/shs.ts.
 
 Each graph is the float32 transcription of the TypeScript it names: same
-frame layout, windows and constants. bench/gpu/check.ts compares the two on
-real clips. A batch is the outputs of one clip (one length), so B and L are
-both free.
+frame layout, windows and constants (the SHS grid, matrix and resampler
+coefficients are the library's own, from the tables). bench/gpu/check.ts and
+check-shs.ts compare the two on real clips.
 """
 
 import argparse
+import json
 import math
 import os
 
@@ -74,6 +97,9 @@ class Graph:
     def mul(self, a, b): return self.op("Mul", [a, b])
     def div(self, a, b): return self.op("Div", [a, b])
 
+    def cast(self, x, to: int) -> str:
+        return self.op("Cast", [x], to=to)
+
     def slice(self, x, start: int, end: int, axis: int, step: int = 1) -> str:
         return self.op("Slice", [x, self.ints(start), self.ints(end), self.ints(axis), self.ints(step)])
 
@@ -81,20 +107,10 @@ class Graph:
         """x[..., index, ...] with the axis dropped."""
         return self.op("Gather", [x, self.scalar(index, np.int64)], axis=axis)
 
-    def length(self, y) -> str:
-        """Samples per row of y [B, L], an int64 scalar."""
-        return self.take(self.op("Shape", [y]), 1, 0)
-
-    def frames(self, y, size: int, hop: int, count) -> str:
-        """y [B, L] -> [B, count, size]: frame f holds y[:, f * hop : f * hop + size]."""
-        starts = self.mul(self.op("Range", [self.scalar(0, np.int64), count, self.scalar(1, np.int64)]), self.scalar(hop, np.int64))
-        index = self.add(self.op("Unsqueeze", [starts, self.ints(1)]), self.const(np.arange(size)[None, :], np.int64))
-        return self.op("Gather", [y, index], axis=1)
-
-    def whole_frames(self, y, size: int, hop: int) -> str:
-        """Every frame that fits: (L - size) // hop + 1 of them."""
-        count = self.add(self.div(self.sub(self.length(y), self.scalar(size, np.int64)), self.scalar(hop, np.int64)), self.scalar(1, np.int64))
-        return self.frames(y, size, hop, count)
+    def frames(self, y, size: int, starts) -> str:
+        """y [B, n] -> [B, len(starts), size]: frame f holds y[:, starts[f] : starts[f] + size]."""
+        index = np.asarray(starts)[:, None] + np.arange(size)[None, :]
+        return self.op("Gather", [y, self.const(index, np.int32)], axis=1)
 
     def dft(self, x, size: int, inverse: bool = False) -> str:
         """Complex DFT along axis 2 of x [B, F, n, 1 or 2], zero-padded to `size` -> [B, F, size, 2]."""
@@ -120,8 +136,16 @@ class Graph:
         return self.sub(self.slice(cum, width, width + lags, 2), self.slice(cum, 0, lags, 2))
 
     def save(self, path: str, inputs, outputs) -> None:
-        """`outputs`: (name, rank) pairs; every output dimension is left symbolic."""
-        infos = [h.make_tensor_value_info(name, T.FLOAT, ["%s_%d" % (name, i) for i in range(rank)]) for name, rank in outputs]
+        """`outputs`: (tensor, name, shape) triples."""
+        for tensor, name, _ in outputs:
+            self.nodes.append(h.make_node("Identity", [tensor], [name]))
+        # DirectML compiles a fixed-shape graph whole at load and rejects one with a node nothing reads
+        # ("The parameter is incorrect").
+        read = {name for node in self.nodes for name in node.input} | {name for _, name, _ in outputs}
+        unused = [node.output[0] for node in self.nodes if not any(o in read for o in node.output)]
+        if unused:
+            raise ValueError("%s: nodes whose output is never used: %s" % (os.path.basename(path), ", ".join(unused)))
+        infos = [h.make_tensor_value_info(name, T.FLOAT, shape) for _, name, shape in outputs]
         graph = h.make_graph(self.nodes, os.path.basename(path), inputs, infos, initializer=self.inits)
         model = h.make_model(graph, opset_imports=[h.make_opsetid("", 17)])
         model.ir_version = 8
@@ -130,23 +154,18 @@ class Graph:
         print("wrote %s (%d nodes, %.2f MB)" % (path, len(self.nodes), os.path.getsize(path) / 1e6))
 
 
-def rename(g: Graph, tensor: str, name: str) -> str:
-    g.nodes.append(h.make_node("Identity", [tensor], [name]))
-    return name
-
-
-def yin(g: Graph, y: str, sr: int, fmin: float = 40, fmax: float = 1000):
-    """src/yin.ts yin(), steps 1-3, with the options bench/metrics.ts f0Track uses -> dn, rms."""
+def yin(g: Graph, y: str, sr: int, n: int, fmin: float = 40, fmax: float = 1000):
+    """src/yin.ts yin(), steps 1-3, with the options bench/metrics.ts f0Track uses -> dn, rms, frames."""
     window = js_round(0.025 * sr)
     hop = max(1, js_round(0.005 * sr))
     tau_min = max(2, math.floor(sr / fmax))
     tau_max = max(tau_min + 2, math.ceil(sr / fmin))
     segment = window + tau_max
     lags = tau_max + 1
+    count = n // hop + 1
     # Frame f is centred on f * hop: it starts segment // 2 samples earlier, zeros outside the signal.
-    count = g.add(g.div(g.length(y), g.scalar(hop, np.int64)), g.scalar(1, np.int64))
     padded = g.op("Pad", [y, g.ints(0, segment >> 1, 0, segment)])
-    seg = g.frames(padded, segment, hop, count)
+    seg = g.frames(padded, segment, np.arange(count) * hop)
     r = g.correlate(g.slice(seg, 0, window, 2), seg, next_pow2(segment), lags)
     energy = g.window_energy(seg, window, lags)
     e0 = g.slice(energy, 0, 1, 2)
@@ -157,48 +176,117 @@ def yin(g: Graph, y: str, sr: int, fmin: float = 40, fmax: float = 1000):
     valid = g.op("And", [g.op("Greater", [running, g.scalar(0.0)]), g.const(tau > 0, np.bool_)])
     dn = g.op("Where", [valid, ratio, g.scalar(1.0)])
     rms = g.op("Sqrt", [g.div(g.op("Squeeze", [e0, g.ints(2)]), g.scalar(float(window)))])
-    return dn, rms
+    return dn, rms, count, lags
 
 
-def hnr(g: Graph, y: str, sr: int):
-    """bench/metrics.ts harmonicsToNoise up to the per-frame peak -> peak, e0 (gating and the median stay on the CPU)."""
+def hnr(g: Graph, y: str, sr: int, n: int):
+    """bench/metrics.ts harmonicsToNoise up to the per-frame peak -> peak, e0, frames (gating and the median stay on the CPU)."""
     width = js_round(0.04 * sr)
     lo = js_round(sr / 800)
     hi = js_round(sr / 70)
     step = js_round(0.01 * sr)
     lags = hi + 1
-    seg = g.whole_frames(y, width + hi + 1, step)
-    r = g.correlate(g.slice(seg, 0, width, 2), seg, next_pow2(width + hi + 1), lags)
+    size = width + hi + 1
+    count = (n - size) // step + 1
+    seg = g.frames(y, size, np.arange(count) * step)
+    r = g.correlate(g.slice(seg, 0, width, 2), seg, next_pow2(size), lags)
     energy = g.window_energy(seg, width, lags)
     e0 = g.slice(energy, 0, 1, 2)
     norm = g.div(r, g.op("Sqrt", [g.add(g.mul(e0, energy), g.scalar(1e-30))]))
     peak = g.op("Relu", [g.op("ReduceMax", [g.slice(norm, lo, lags, 2)], axes=[2], keepdims=0)])
-    return peak, g.op("Squeeze", [e0, g.ints(2)])
+    return peak, g.op("Squeeze", [e0, g.ints(2)]), count
+
+
+def shs(g: Graph, y: str, length: str, sr: int, n: int, tables: dict):
+    """src/shs.ts shsPitch up to the candidates -> f, rel, nc [B, F, C], levels [B, F], F, C."""
+    grid = tables["grid"]
+    rs = tables["resample"]
+    hop, frame_len, nfft, corr = grid["hop"], grid["frameLen"], grid["nfft"], grid["corrLen"]
+    half = nfft // 2
+    rows = grid["kMax"] - grid["kMin"] + 1
+    count = n // hop + 1
+
+    # Band-limit: resampleRate as a strided convolution, one output channel per phase, interleaved.
+    padded = g.op("Pad", [g.op("Unsqueeze", [y, g.ints(1)]), g.ints(0, 0, rs["pad"], 0, 0, rs["taps"] - rs["pad"])])
+    conv = g.op("Conv", [padded, g.const(np.asarray(rs["kernel"])[:, None, :], np.float32)], strides=[rs["stride"]])
+    low = g.op("Reshape", [g.op("Transpose", [conv], perm=[0, 2, 1]), g.ints(0, -1)])
+    produced = (n // rs["stride"] + 1) * rs["phases"]
+    # The library's signal has floor(length / step) samples (in the doubles it divides); zeros after them.
+    out_len = g.op("Floor", [g.div(g.cast(length, T.DOUBLE), g.scalar(rs["step"], np.float64))])
+    inside = g.op("Less", [g.const(np.arange(produced), np.float64), out_len])
+    low = g.op("Pad", [g.op("Where", [inside, low, g.scalar(0.0)]), g.ints(0, frame_len, 0, frame_len)])
+
+    # Frames around the library's centres, zeros outside the signal.
+    seg = g.frames(low, frame_len, np.asarray(tables["centres"][:count]) - (frame_len >> 1) + frame_len)
+    levels = g.div(g.op("ReduceSum", [g.mul(seg, seg), g.ints(2)], keepdims=0), g.scalar(float(frame_len)))
+    spec = g.slice(g.rdft(g.mul(seg, g.const(tables["window"], np.float32)), nfft), 0, half + 1, 2)
+    re, im = g.take(spec, 0, 3), g.take(spec, 1, 3)
+    mag = g.op("Sqrt", [g.add(g.mul(re, re), g.mul(im, im))])
+
+    # Keep the lobes of the peaks (two bins either side), then the 3-point smoothing of bins 1..half-1.
+    mid, left, right = g.slice(mag, 1, half, 2), g.slice(mag, 0, half - 1, 2), g.slice(mag, 2, half + 1, 2)
+    is_peak = g.cast(g.op("And", [g.op("Greater", [mid, left]), g.op("GreaterOrEqual", [mid, right])]), T.FLOAT)
+    lobes = g.op("MaxPool", [g.op("Pad", [is_peak, g.ints(0, 0, 1, 0, 0, 1)])], kernel_shape=[5], pads=[2, 2], strides=[1])
+    peaks = g.mul(mag, lobes)
+    smooth = g.add(g.add(g.mul(g.slice(peaks, 0, half - 1, 2), g.scalar(0.25)), g.mul(g.slice(peaks, 1, half, 2), g.scalar(0.5))),
+                   g.mul(g.slice(peaks, 2, half + 1, 2), g.scalar(0.25)))
+    mag = g.op("Concat", [g.slice(mag, 0, 1, 2), smooth, g.slice(mag, half, half + 1, 2)], axis=2)
+
+    # Log-frequency spectrum and subharmonic sum: the library's matrix.
+    matrix = np.asarray(tables["sumMatrix"]).reshape(rows, half + 1)
+    H = g.op("MatMul", [mag, g.const(matrix.T, np.float32)])
+
+    # Candidates: local maxima above 0.3 of the frame's best, refined by a parabola.
+    best = g.op("Relu", [g.op("ReduceMax", [H], axes=[2], keepdims=1)])
+    hm, hc, hp = g.slice(H, 0, rows - 2, 2), g.slice(H, 1, rows - 1, 2), g.slice(H, 2, rows, 2)
+    is_cand = g.op("And", [g.op("And", [g.op("Greater", [hc, hm]), g.op("GreaterOrEqual", [hc, hp])]),
+                           g.op("And", [g.op("Greater", [hc, g.mul(best, g.scalar(0.3))]), g.op("Greater", [best, g.scalar(0.0)])])])
+    den = g.add(g.sub(hm, g.mul(hc, g.scalar(2.0))), hp)
+    curved = g.op("Less", [den, g.scalar(0.0)])
+    slope = g.sub(hm, hp)
+    d = g.op("Where", [curved, g.div(g.mul(slope, g.scalar(0.5)), g.op("Where", [curved, den, g.scalar(-1.0)])), g.scalar(0.0)])
+    peak = g.sub(hc, g.mul(g.mul(slope, g.scalar(0.25)), d))
+    rel = g.div(peak, g.op("Max", [best, g.scalar(1e-30)]))
+    s = g.add(g.const(grid["sLo"] + (grid["kMin"] + 1 + np.arange(rows - 2)) / 48, np.float32), g.div(d, g.scalar(48.0)))
+    f = g.op("Exp", [g.mul(s, g.scalar(math.log(2)))])
+
+    # Periodicity: the frame against itself `lag` samples later, lag = round(sr / f).
+    max_lag = math.ceil(sr / grid["fmin"]) + 1
+    seg_len = corr + max_lag
+    wide = g.frames(g.op("Pad", [y, g.ints(0, corr >> 1, 0, seg_len)]), seg_len, np.arange(count) * hop)
+    xy = g.correlate(g.slice(wide, 0, corr, 2), wide, next_pow2(seg_len), max_lag + 1)
+    energy = g.window_energy(wide, corr, max_lag + 1)
+    xx = g.slice(energy, 0, 1, 2)
+    live = g.op("And", [g.op("Greater", [xx, g.scalar(0.0)]), g.op("Greater", [energy, g.scalar(0.0)])])
+    nc = g.op("Where", [live, g.op("Relu", [g.div(xy, g.op("Sqrt", [g.op("Max", [g.mul(xx, energy), g.scalar(1e-37)])]))]), g.scalar(0.0)])
+    lag = g.op("Floor", [g.add(g.div(g.scalar(float(sr)), f), g.scalar(0.5))])
+    lag = g.cast(g.op("Clip", [lag, g.scalar(0.0), g.scalar(float(max_lag))]), T.INT64)
+    return g.mul(f, g.cast(is_cand, T.FLOAT)), rel, g.op("GatherElements", [nc, lag], axis=2), levels, count, rows - 2
 
 
 SIZE = 2048
 HOP = 512
 
 
-def power_db(g: Graph, y: str):
-    """bench/metrics.ts powerFrames: 2048-point Hann frames, hop 512 -> power in dB [B, F, 1025], frame energy [B, F]."""
+def power_frames(g: Graph, y: str, n: int):
+    """bench/metrics.ts powerFrames, the frames: 2048 points, Hann, hop 512 -> [B, F, 2048], F."""
     hann = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(SIZE) / SIZE)
-    seg = g.mul(g.whole_frames(y, SIZE, HOP), g.const(hann, np.float32))
+    count = (n - SIZE) // HOP + 1
+    return g.mul(g.frames(y, SIZE, np.arange(count) * HOP), g.const(hann, np.float32)), count
+
+
+def power_db(g: Graph, seg: str) -> str:
+    """bench/metrics.ts powerFrames, the spectra: power in dB [B, F, 1025]."""
     spec = g.slice(g.rdft(seg, SIZE), 0, SIZE // 2 + 1, 2)
     re, im = g.take(spec, 0, 3), g.take(spec, 1, 3)
     power = g.add(g.add(g.mul(re, re), g.mul(im, im)), g.scalar(1e-12))
-    db = g.mul(g.op("Log", [power]), g.scalar(10 / math.log(10)))
-    return db, g.op("ReduceSum", [g.mul(seg, seg), g.ints(2)], keepdims=0)
+    return g.mul(g.op("Log", [power]), g.scalar(10 / math.log(10)))
 
 
-def lsd(g: Graph, a: str, b: str, energy: str, k_max: int) -> str:
-    """bench/metrics.ts lsdFromDb: mean over the reference's active frames of the RMS dB difference, bins 1..k_max."""
-    top = g.op("Max", [g.op("ReduceMax", [energy], axes=[1], keepdims=1), g.scalar(1e-20)])
-    active = g.op("Cast", [g.op("Greater", [energy, g.mul(top, g.scalar(1e-5))])], to=T.FLOAT)
+def frame_distance(g: Graph, a: str, b: str, k_max: int) -> str:
+    """bench/metrics.ts lsdFromDb, one frame: the RMS dB difference over bins 1..k_max."""
     diff = g.sub(g.slice(a, 1, k_max + 1, 2), g.slice(b, 1, k_max + 1, 2))
-    per_frame = g.op("Sqrt", [g.div(g.op("ReduceSum", [g.mul(diff, diff), g.ints(2)], keepdims=0), g.scalar(float(k_max)))])
-    return g.div(g.op("ReduceSum", [g.mul(per_frame, active), g.ints(1)], keepdims=0),
-                 g.op("ReduceSum", [active, g.ints(1)], keepdims=0))
+    return g.op("Sqrt", [g.div(g.op("ReduceSum", [g.mul(diff, diff), g.ints(2)], keepdims=0), g.scalar(float(k_max)))])
 
 
 def liftered(g: Graph, db: str, sr: int, lifter_seconds: float) -> str:
@@ -217,25 +305,33 @@ def k_max(sr: int, max_hz: float) -> int:
 
 
 def build(sr: int, out: str) -> None:
-    y_info = h.make_tensor_value_info("y", T.FLOAT, ["batch", "length"])
-    x_info = h.make_tensor_value_info("x", T.FLOAT, [1, "length"])
+    with open(os.path.join(out, "tables_%d.json" % sr), encoding="ascii") as file:
+        tables = json.load(file)
+    n, batch = tables["maxSamples"], tables["batch"]
+    y_info = h.make_tensor_value_info("y", T.FLOAT, [batch, n])
+    x_info = h.make_tensor_value_info("x", T.FLOAT, [1, n])
 
     g = Graph()
-    dn, rms = yin(g, "y", sr)
-    peak, e0 = hnr(g, "y", sr)
-    names = [(rename(g, t, n), rank) for t, n, rank in ((dn, "dn", 3), (rms, "rms", 2), (peak, "hnr", 2), (e0, "e0", 2))]
-    g.save(os.path.join(out, "analysis_%d.onnx" % sr), [y_info], names)
+    dn, rms, frames, lags = yin(g, "y", sr, n)
+    peak, e0, hnr_frames = hnr(g, "y", sr, n)
+    g.save(os.path.join(out, "analysis_%d.onnx" % sr), [y_info],
+           [(dn, "dn", [batch, frames, lags]), (rms, "rms", [batch, frames]), (peak, "hnr", [batch, hnr_frames]), (e0, "e0", [batch, hnr_frames])])
+
+    for name, lifter, max_hz in (("envelope", 0.0015, 5000), ("lsd", None, 8000)):
+        g = Graph()
+        ref, frames = power_frames(g, "x", n)
+        est, _ = power_frames(g, "y", n)
+        energy = g.op("ReduceSum", [g.mul(ref, ref), g.ints(2)], keepdims=0)
+        a, b = power_db(g, ref), power_db(g, est)
+        if lifter is not None:
+            a, b = liftered(g, a, sr, lifter), liftered(g, b, sr, lifter)
+        g.save(os.path.join(out, "%s_%d.onnx" % (name, sr)), [x_info, y_info],
+               [(frame_distance(g, a, b, k_max(sr, max_hz)), "diff", [batch, frames]), (energy, "energy", [1, frames])])
 
     g = Graph()
-    a, energy = power_db(g, "x")
-    b, _ = power_db(g, "y")
-    dist = lsd(g, liftered(g, a, sr, 0.0015), liftered(g, b, sr, 0.0015), energy, k_max(sr, 5000))
-    g.save(os.path.join(out, "envelope_%d.onnx" % sr), [x_info, y_info], [(rename(g, dist, "distance"), 1)])
-
-    g = Graph()
-    a, energy = power_db(g, "x")
-    b, _ = power_db(g, "y")
-    g.save(os.path.join(out, "lsd_%d.onnx" % sr), [x_info, y_info], [(rename(g, lsd(g, a, b, energy, k_max(sr, 8000)), "distance"), 1)])
+    f, rel, nc, levels, frames, points = shs(g, "y", "length", sr, n, tables["shs"])
+    g.save(os.path.join(out, "shs_%d.onnx" % sr), [y_info, h.make_tensor_value_info("length", T.INT64, [])],
+           [(f, "f", [batch, frames, points]), (rel, "rel", [batch, frames, points]), (nc, "nc", [batch, frames, points]), (levels, "levels", [batch, frames])])
 
 
 def main() -> None:
@@ -243,7 +339,6 @@ def main() -> None:
     ap.add_argument("--out", default=os.path.join(".scratch", "models", "gpu-dsp"))
     ap.add_argument("--rates", default="44100,48000")
     args = ap.parse_args()
-    os.makedirs(args.out, exist_ok=True)
     for sr in (int(r) for r in args.rates.split(",")):
         build(sr, args.out)
 

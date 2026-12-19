@@ -3,26 +3,34 @@
  *
  *   const gpu = await loadGpuDsp();                       // graphs from bench/gpu/graphs.py
  *   const [a] = await gpu.analyse(y, 1, 48000);           // a.track, a.hnr
+ *   const [track] = await gpu.shs(y, 1, 48000);           // src/shs.ts shsPitch
  *   const env = await gpu.envelope(x, ys, rows, 48000);   // one distance per row of ys
  *
- * Each call takes a batch: `rows` signals of equal length, row after row in
- * one Float32Array (the outputs of one clip). The graphs do the frame-by-frame
- * FFT work; what is cheap and decision-heavy stays in the code the CPU path
- * uses (YIN's period picking and smoothing in src/yin.ts, the HNR gating and
- * median in bench/metrics.ts), so both paths decide the same way from their
- * numbers. The numbers themselves are float32 here and float64 on the CPU;
- * bench/gpu/check.ts measures the difference.
+ * Each call takes `rows` signals of equal length, row after row in one
+ * Float32Array (the outputs of one clip). The graphs have one fixed shape
+ * (bench/gpu/graphs.py says why): signals are zero-padded to its length and
+ * sent a fixed number of rows at a time, and only the frames that exist at
+ * the true length are kept.
+ *
+ * The graphs do the frame-by-frame FFT work; what is cheap and decision-heavy
+ * stays in the code the CPU path uses (YIN's period picking and smoothing in
+ * src/yin.ts, SHS's Viterbi path in src/shs.ts, the HNR gating and the
+ * distances' mean over active frames in bench/metrics.ts), so both paths
+ * decide the same way from their numbers. The numbers themselves are float32
+ * here and float64 on the CPU; bench/gpu/check.ts and check-shs.ts measure
+ * the difference.
  *
  * One session per graph, on the shared device of bench/gpu/device.ts
  * (DirectML only, one run at a time across every session).
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as ort from 'onnxruntime-node';
 import { smoothF0, yinFromDifference, yinLayout, type F0Track } from '../../src/yin.ts';
-import { hnrFromPeaks } from '../metrics.ts';
+import { periodicity, shsGrid, shsTrack, type ShsCandidate } from '../../src/shs.ts';
+import { POWER_FRAME, POWER_HOP, hnrFromPeaks, hnrLayout, meanOverActive } from '../metrics.ts';
 import { gpuSession, onDevice } from './device.ts';
 
 export const DEFAULT_GRAPH_DIR = fileURLToPath(new URL('../../.scratch/models/gpu-dsp/', import.meta.url));
@@ -36,31 +44,69 @@ export interface GpuAnalysis {
   hnr: number;
 }
 
-/** The analysis graph's outputs for a batch, before the CPU-side picking (`analysisOf`). */
+/** The analysis graph's outputs, per row, before the CPU-side picking (`analysisOf`). */
 export interface RawAnalysis {
-  rows: number;
-  /** YIN d'(τ), [rows, frames, lags]. */
-  dn: Float32Array;
-  /** YIN window RMS, [rows, frames]. */
-  rms: Float32Array;
-  /** Peak normalised autocorrelation, [rows, hnrFrames]. */
-  peak: Float32Array;
-  /** Energy of the same frames. */
-  e0: Float32Array;
+  /** YIN d'(τ), frames × lags. */
+  dn: Float32Array[];
+  /** YIN window RMS per frame. */
+  rms: Float32Array[];
+  /** Peak normalised autocorrelation per 40 ms frame, and the frame's energy. */
+  peak: Float32Array[];
+  e0: Float32Array[];
 }
 
 /** f0 track and harmonics-to-noise ratio of row `b`: the picking, smoothing and gating the CPU path does. */
 export function analysisOf(raw: RawAnalysis, b: number, sampleRate: number): GpuAnalysis {
-  const frames = raw.rms.length / raw.rows;
-  const lags = yinLayout(sampleRate, YIN).tauMax + 1;
-  const hnrFrames = raw.peak.length / raw.rows;
-  const dn = raw.dn.subarray(b * frames * lags, (b + 1) * frames * lags);
-  const track = smoothF0(yinFromDifference(dn, raw.rms.subarray(b * frames, (b + 1) * frames), sampleRate, YIN));
-  const hnr = hnrFromPeaks(raw.peak.subarray(b * hnrFrames, (b + 1) * hnrFrames), raw.e0.subarray(b * hnrFrames, (b + 1) * hnrFrames), sampleRate);
-  return { track, hnr };
+  return {
+    track: smoothF0(yinFromDifference(raw.dn[b], raw.rms[b], sampleRate, YIN)),
+    hnr: hnrFromPeaks(raw.peak[b], raw.e0[b], sampleRate),
+  };
+}
+
+/** The SHS graph's outputs, per row, before the Viterbi path (`shsTrackOf`). */
+export interface RawShs {
+  /** Candidate frequency per frame and axis point (frames × points), 0 where there is none. */
+  f: Float32Array[];
+  /** The candidate's subharmonic sum relative to the frame's best. */
+  rel: Float32Array[];
+  /** Its normalised cross-correlation one period later. */
+  nc: Float32Array[];
+  /** Frame levels. */
+  levels: Float32Array[];
+}
+
+/**
+ * src/shs.ts shsPitch of row `b`, whose samples are `y`: the candidates from
+ * the graph, the track from the library's Viterbi path. The graph correlates
+ * against zeros past the ends of the signal where the library shortens the
+ * sum, so candidates of frames that reach an end get the library's own
+ * `periodicity`.
+ */
+export function shsTrackOf(raw: RawShs, b: number, y: Float32Array, sampleRate: number): F0Track {
+  const { hop, corrLen } = shsGrid(sampleRate);
+  const levels = raw.levels[b];
+  const points = raw.f[b].length / levels.length;
+  const candidates: ShsCandidate[][] = [];
+  for (let fi = 0; fi < levels.length; fi++) {
+    const start = fi * hop - (corrLen >> 1);
+    const list: ShsCandidate[] = [];
+    for (let c = fi * points; c < (fi + 1) * points; c++) {
+      const f = raw.f[b][c];
+      if (!(f > 0)) continue;
+      const lag = Math.round(sampleRate / f);
+      const whole = start >= 0 && start + lag + corrLen <= y.length;
+      list.push({ f, v: raw.rel[b][c] * (whole ? raw.nc[b][c] : periodicity(y, start, corrLen, lag)) });
+    }
+    candidates.push(list);
+  }
+  return shsTrack(candidates, levels, hop, sampleRate);
 }
 
 export interface GpuDsp {
+  /** The SHS graph on each row of `y`; `shsTrackOf` turns a row into the track. */
+  shsRaw(y: Float32Array, rows: number, sampleRate: number): Promise<RawShs>;
+  /** src/shs.ts shsPitch of each row of `y`. */
+  shs(y: Float32Array, rows: number, sampleRate: number): Promise<F0Track[]>;
   /** The analysis graph on each row of `y`; `analysisOf` turns a row into a track and an HNR. */
   analyseRaw(y: Float32Array, rows: number, sampleRate: number): Promise<RawAnalysis>;
   /** f0 track and harmonics-to-noise ratio of each row of `y`. */
@@ -71,7 +117,24 @@ export interface GpuDsp {
   lsd(x: Float32Array, y: Float32Array, rows: number, sampleRate: number): Promise<Float32Array>;
 }
 
+/** The graphs' fixed shape for a sample rate (tables_<sr>.json of bench/gpu/tables.ts). */
+interface Shape {
+  maxSamples: number;
+  batch: number;
+}
+
 export async function loadGpuDsp(dir: string = DEFAULT_GRAPH_DIR): Promise<GpuDsp> {
+  const shapes = new Map<number, Shape>();
+  const shapeOf = (sampleRate: number): Shape => {
+    let s = shapes.get(sampleRate);
+    if (!s) {
+      const file = join(dir, `tables_${sampleRate}.json`);
+      if (!existsSync(file)) throw new Error(`no GPU tables ${file}: run bench/gpu/tables.ts and bench/gpu/graphs.py with --rates ${sampleRate}`);
+      const t = JSON.parse(readFileSync(file, 'utf8')) as Shape;
+      shapes.set(sampleRate, (s = { maxSamples: t.maxSamples, batch: t.batch }));
+    }
+    return s;
+  };
   const sessions = new Map<string, Promise<ort.InferenceSession>>();
   const session = (kind: string, sampleRate: number): Promise<ort.InferenceSession> => {
     const file = join(dir, `${kind}_${sampleRate}.onnx`);
@@ -82,25 +145,98 @@ export async function loadGpuDsp(dir: string = DEFAULT_GRAPH_DIR): Promise<GpuDs
     }
     return s;
   };
-  const run = (kind: string, sampleRate: number, feeds: Record<string, ort.Tensor>): Promise<ort.InferenceSession.ReturnType> =>
-    onDevice(async () => (await session(kind, sampleRate)).run(feeds));
-  const batch = (y: Float32Array, rows: number): ort.Tensor => new ort.Tensor('float32', y, [rows, y.length / rows]);
-  const distance = async (kind: string, x: Float32Array, y: Float32Array, rows: number, sampleRate: number): Promise<Float32Array> => {
-    const out = await run(kind, sampleRate, { x: new ort.Tensor('float32', x, [1, x.length]), y: batch(y, rows) });
-    return out.distance.data as Float32Array;
+
+  /** `rows` signals of n samples as the graph's rows of maxSamples, zero-padded. */
+  const padded = (y: Float32Array, from: number, rows: number, n: number, shape: Shape): ort.Tensor => {
+    if (n > shape.maxSamples) throw new Error(`the GPU graphs take up to ${shape.maxSamples} samples, got ${n}`);
+    const data = new Float32Array(shape.batch * shape.maxSamples);
+    for (let r = 0; r < rows; r++) data.set(y.subarray((from + r) * n, (from + r + 1) * n), r * shape.maxSamples);
+    return new ort.Tensor('float32', data, [shape.batch, shape.maxSamples]);
+  };
+
+  /**
+   * Run `kind` on `y` a batch at a time; `collect` gets each run's outputs,
+   * the rows it holds and the index of its first row.
+   */
+  const each = async (
+    kind: string,
+    y: Float32Array,
+    rows: number,
+    sampleRate: number,
+    extra: Record<string, ort.Tensor>,
+    collect: (out: ort.InferenceSession.ReturnType, count: number, first: number) => void,
+  ): Promise<void> => {
+    const shape = shapeOf(sampleRate);
+    const n = y.length / rows;
+    for (let first = 0; first < rows; first += shape.batch) {
+      const count = Math.min(shape.batch, rows - first);
+      const feeds = { ...extra, y: padded(y, first, count, n, shape) };
+      collect(await onDevice(async () => (await session(kind, sampleRate)).run(feeds)), count, first);
+    }
+  };
+
+  /** Row r's first `keep` frames of an output of [batch, frames, ...] as a view. */
+  const rowOf = (t: ort.Tensor, r: number, keep: number): Float32Array => {
+    const data = t.data as Float32Array;
+    const perRow = data.length / t.dims[0];
+    const perFrame = perRow / t.dims[1];
+    return data.subarray(r * perRow, r * perRow + keep * perFrame);
   };
 
   const analyseRaw = async (y: Float32Array, rows: number, sampleRate: number): Promise<RawAnalysis> => {
-    const out = await run('analysis', sampleRate, { y: batch(y, rows) });
-    return {
-      rows,
-      dn: out.dn.data as Float32Array,
-      rms: out.rms.data as Float32Array,
-      peak: out.hnr.data as Float32Array,
-      e0: out.e0.data as Float32Array,
-    };
+    const n = y.length / rows;
+    const frames = Math.floor(n / yinLayout(sampleRate, YIN).hop) + 1;
+    const h = hnrLayout(sampleRate);
+    const hnrFrames = Math.max(0, Math.floor((n - h.segment) / h.step) + 1);
+    const raw: RawAnalysis = { dn: [], rms: [], peak: [], e0: [] };
+    await each('analysis', y, rows, sampleRate, {}, (out, count) => {
+      for (let r = 0; r < count; r++) {
+        raw.dn.push(rowOf(out.dn, r, frames));
+        raw.rms.push(rowOf(out.rms, r, frames));
+        raw.peak.push(rowOf(out.hnr, r, hnrFrames));
+        raw.e0.push(rowOf(out.e0, r, hnrFrames));
+      }
+    });
+    return raw;
   };
+
+  const shsRaw = async (y: Float32Array, rows: number, sampleRate: number): Promise<RawShs> => {
+    const n = y.length / rows;
+    const frames = Math.floor(n / shsGrid(sampleRate).hop) + 1;
+    const raw: RawShs = { f: [], rel: [], nc: [], levels: [] };
+    const length = new ort.Tensor('int64', BigInt64Array.of(BigInt(n)), []);
+    await each('shs', y, rows, sampleRate, { length }, (out, count) => {
+      for (let r = 0; r < count; r++) {
+        raw.f.push(rowOf(out.f, r, frames));
+        raw.rel.push(rowOf(out.rel, r, frames));
+        raw.nc.push(rowOf(out.nc, r, frames));
+        raw.levels.push(rowOf(out.levels, r, frames));
+      }
+    });
+    return raw;
+  };
+
+  /** The mean over the reference's active frames, of the frames that exist at the true length. */
+  const distance = async (kind: string, x: Float32Array, y: Float32Array, rows: number, sampleRate: number): Promise<Float32Array> => {
+    const shape = shapeOf(sampleRate);
+    const n = y.length / rows;
+    const frames = Math.max(0, Math.floor((n - POWER_FRAME) / POWER_HOP) + 1);
+    const result = new Float32Array(rows);
+    const ref = padded(x, 0, 1, x.length, { maxSamples: shape.maxSamples, batch: 1 });
+    await each(kind, y, rows, sampleRate, { x: ref }, (out, count, first) => {
+      const energy = rowOf(out.energy, 0, frames);
+      for (let r = 0; r < count; r++) result[first + r] = meanOverActive(rowOf(out.diff, r, frames), energy);
+    });
+    return result;
+  };
+
   return {
+    shsRaw,
+    async shs(y, rows, sampleRate) {
+      const raw = await shsRaw(y, rows, sampleRate);
+      const n = y.length / rows;
+      return Array.from({ length: rows }, (_, b) => shsTrackOf(raw, b, y.subarray(b * n, (b + 1) * n), sampleRate));
+    },
     analyseRaw,
     async analyse(y, rows, sampleRate) {
       const raw = await analyseRaw(y, rows, sampleRate);

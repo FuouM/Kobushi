@@ -7,6 +7,8 @@
  * DSP and model-based shifters run side by side on the same clips.
  */
 
+import type { F0Track } from '../src/yin.ts';
+
 export interface PitchShifter {
   /** Short id used in tables, e.g. 'psola' or 'rubberband-r3'. */
   id: string;
@@ -16,7 +18,14 @@ export interface PitchShifter {
   license: string;
   /** Whether the method claims to keep formants (used only for reporting). */
   preservesFormants: boolean;
-  shift(input: Float32Array, sampleRate: number, semitones: number): Float32Array | Promise<Float32Array>;
+  /**
+   * The f0 tracker the shifter runs on its input, when a scoring backend may
+   * run it instead and pass the track as `f0` (the same tracker, so the same
+   * shift): 'shs' is src/shs.ts shsPitch at its defaults.
+   */
+  tracker?: 'shs';
+  /** `f0`: the track of `input` from `tracker`, when the backend computed it. */
+  shift(input: Float32Array, sampleRate: number, semitones: number, f0?: F0Track): Float32Array | Promise<Float32Array>;
 }
 
 export interface Clip {

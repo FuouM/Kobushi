@@ -20,7 +20,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PitchShifter } from './types.ts';
-import { pitchShift, decodeWav, encodeWav, toMono, PITCH_SHIFT_METHODS, type PitchShiftMethod, type PitchShiftOptions } from '../src/index.ts';
+import { pitchShift, decodeWav, encodeWav, toMono, DEFAULT_F0, PITCH_SHIFT_METHODS, type F0Track, type PitchShiftMethod, type PitchShiftOptions } from '../src/index.ts';
 
 const BUILTIN: Record<PitchShiftMethod, { label: string; license: string; formants: boolean }> = {
   psola: { label: 'TD-PSOLA (Moulines & Charpentier 1990)', license: 'MIT (Kobushi)', formants: true },
@@ -35,13 +35,17 @@ const BUILTIN: Record<PitchShiftMethod, { label: string; license: string; forman
   whisp: { label: 'WHiSP: chirp-warped harmonics + pitch-synchronous residual', license: 'MIT (Kobushi)', formants: true },
 };
 
+/** Methods whose default f0 is `trackF0(input)`, the SHS tracker; wsola and pv use none, world runs Harvest. */
+const TRACKS_WITH_SHS: readonly PitchShiftMethod[] = ['psola', 'pv-formant', 'lpc', 'pghi', 'signalsmith', 'hnm', 'whisp'];
+
 export function builtinShifters(): PitchShifter[] {
   return PITCH_SHIFT_METHODS.map((method) => ({
     id: method,
     label: BUILTIN[method].label,
     license: BUILTIN[method].license,
     preservesFormants: BUILTIN[method].formants,
-    shift: (x: Float32Array, sr: number, st: number) => pitchShift(x, sr, st, { method }),
+    tracker: TRACKS_WITH_SHS.includes(method) && DEFAULT_F0 === 'shs' ? 'shs' : undefined,
+    shift: (x: Float32Array, sr: number, st: number, f0?: F0Track) => pitchShift(x, sr, st, f0 ? { method, f0 } : { method }),
   }));
 }
 
