@@ -62,9 +62,8 @@ import { loadUtmosEncoder } from './utmos/gpu.ts';
 import { cpuScoring, measureTask, type Scoring } from './scoring.ts';
 import { loadGpuDsp } from './gpu/dsp.ts';
 import { deviceSeconds } from './gpu/device.ts';
-import { loadHarvestDevice } from './gpu/harvest.ts';
 import { loadGpuWorld } from './gpu/world.ts';
-import { gpuScoring, gpuService, type GpuReply, type GpuRequest } from './gpu/service.ts';
+import { gpuScoring, gpuService, loadDevices, type GpuReply, type GpuRequest } from './gpu/service.ts';
 
 const REPO = fileURLToPath(new URL('../', import.meta.url));
 
@@ -115,9 +114,11 @@ function shiftersFor(external?: string): PitchShifter[] {
 function serveTasks(cfg: WorkerConfig): void {
   const shifters = new Map(shiftersFor(cfg.external).map((s) => [s.id, s]));
   const gpu = cfg.device === 'gpu' ? gpuScoring(parentPort!, cfg.mos) : undefined;
-  // The built-in WORLD at its defaults runs its analysis and synthesis on the device too.
-  const world = shifters.get('world');
-  if (gpu && world) shifters.set('world', { ...world, shift: gpu.worldShift });
+  // The built-in methods with a GPU port run it instead of the library's code.
+  for (const [id, shift] of Object.entries(gpu?.shifts ?? {})) {
+    const builtin = shifters.get(id);
+    if (builtin) shifters.set(id, { ...builtin, shift });
+  }
   const scoringReady: Promise<Scoring> = gpu ? Promise.resolve(gpu.scoring) : cfg.mos ? loadUtmos().then(cpuScoring) : Promise.resolve(cpuScoring());
   parentPort!.on('message', async (m: Task | GpuReply) => {
     if ('gpuReply' in m) return gpu!.onReply(m);
@@ -152,7 +153,7 @@ async function runPool(tasks: Task[], jobs: number, cfg: WorkerConfig, onResult:
   });
   const gpu =
     cfg.device === 'gpu'
-      ? { dsp: await loadGpuDsp(), world: await loadGpuWorld(), devices: { harvest: await loadHarvestDevice() }, encoder: cfg.mos ? await loadUtmosEncoder() : undefined }
+      ? { dsp: await loadGpuDsp(), world: await loadGpuWorld(), devices: await loadDevices(), encoder: cfg.mos ? await loadUtmosEncoder() : undefined }
       : undefined;
   const serve = gpu && gpuService(gpu.dsp, gpu.world, gpu.devices, gpu.encoder, gpuFailed);
 

@@ -257,7 +257,8 @@ function isTransient(mag: Float64Array, prev: Float64Array, maxMag: number, half
   return n > 0 && rising >= threshold * n;
 }
 
-function frameSizes(sampleRate: number, opts: PhaseVocoderOptions): { N: number; Hs: number } {
+/** The vocoder's FFT size N and synthesis hop Hs for a sample rate and options. */
+export function frameSizes(sampleRate: number, opts: PhaseVocoderOptions): { N: number; Hs: number } {
   const N = opts.fftSize ?? nextPowerOfTwo(Math.round(0.046 * sampleRate));
   return { N, Hs: Math.max(1, Math.round(N / (opts.overlap ?? 4))) };
 }

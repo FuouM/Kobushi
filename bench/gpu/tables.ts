@@ -17,7 +17,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hann, resampleByStep } from '../../src/index.ts';
 import { MAX_SECONDS } from '../corpora/prepare.ts';
+import { frameSizes } from '../../src/phaseVocoder.ts';
+import { getKernel, TABLE_RES } from '../../src/resample.ts';
 import { shsGrid, shsSumMatrix } from '../../src/shs.ts';
+import { makeWindow } from '../../src/windows.ts';
 import { getFFTSizeForCheapTrick } from '../../src/world/cheaptrick.ts';
 import { d4cLayout } from '../../src/world/d4c.ts';
 import { getDCRemover } from '../../src/world/synthesis.ts';
@@ -146,6 +149,53 @@ function harvestTables(sampleRate: number, maxSamples: number) {
   };
 }
 
+/** The largest pitch ratio the phase-vocoder graphs are sized for (and 1 / it the smallest): an octave either way. */
+const PV_MAX_RATIO = 2;
+/** The highest f0 the harmonic envelope's peak search reaches (the SHS tracker's ceiling is 1000 Hz). */
+const PV_F0_CAP = 1200;
+
+/**
+ * The phase vocoder's layout (src/phaseVocoder.ts pvShift at its defaults)
+ * sized for PV_MAX_RATIO, and the resampler's kernel table.
+ */
+function pvTables(sampleRate: number, maxSamples: number) {
+  const { N, Hs } = frameSizes(sampleRate, {});
+  const half = N >> 1;
+  const stretched = Math.round(maxSamples * PV_MAX_RATIO);
+  // resampleByStep's defaults.
+  const sinc = { halfWidth: 16, beta: 8.6, rolloff: 0.94 };
+  // Input samples the kernel spans either side at the lowest cutoff.
+  const reach = Math.floor(sinc.halfWidth / (sinc.rolloff / PV_MAX_RATIO));
+  // harmonicEnvelope's search at the f0 cap: +/- w bins around each predicted harmonic.
+  const capBins = (PV_F0_CAP * N) / sampleRate;
+  const w = Math.max(1, Math.round(0.3 * capBins));
+  return {
+    fftSize: N,
+    hop: Hs,
+    /** Frames of the longest stretch: pvStretchMapped's K. */
+    frames: Math.ceil((stretched + 2 * half) / Hs) + 1,
+    /** Samples of the longest stretch. */
+    stretched,
+    maxRatio: PV_MAX_RATIO,
+    window: Array.from(makeWindow('hann', N, true)),
+    kernel: Array.from(getKernel(sinc.halfWidth, sinc.beta).table),
+    kernelRes: TABLE_RES,
+    rolloff: sinc.rolloff,
+    /** The resampler reads `taps` stretched samples from floor(t) + tapLo on. */
+    tapLo: -reach,
+    taps: 2 * reach + 2,
+    /** cepstralEnvelope's order for unvoiced frames. */
+    cepstralOrder: Math.max(1, Math.min(Math.round(sampleRate / 1000), half - 1)),
+    /** The envelope gain's upper clamp, natural log (maxEnvelopeGainDb's default, 40 dB). */
+    maxLogGain: (40 / 20) * Math.LN10,
+    f0Cap: PV_F0_CAP,
+    /** Bins past a harmonic the search for the next one can reach. */
+    harmonicReach: Math.round(capBins + w),
+    /** Window sizes 2^0 .. 2^(levels - 1) cover the widest search (2 w + 1 bins) in two. */
+    harmonicLevels: 32 - Math.clz32(2 * w + 1),
+  };
+}
+
 const args = process.argv.slice(2);
 const opt = (name: string, def: string): string => {
   const i = args.indexOf(name);
@@ -163,6 +213,7 @@ for (const sampleRate of opt('--rates', '44100,48000').split(',').map(Number)) {
     shs: shsTables(sampleRate, maxSamples),
     world: worldTables(sampleRate, maxSamples),
     harvest: harvestTables(sampleRate, maxSamples),
+    pv: pvTables(sampleRate, maxSamples),
   };
   writeFileSync(file, JSON.stringify(tables));
   const r = tables.shs.resample;

@@ -25,18 +25,22 @@
 
 import type { MessagePort, Worker } from 'node:worker_threads';
 import type { F0Track } from '../../src/yin.ts';
-import type { Clip } from '../types.ts';
+import type { Clip, PitchShifter } from '../types.ts';
 import { expectedTrack, type InputAnalysis, type Scoring } from '../scoring.ts';
 import { utmosInput } from '../utmos/index.ts';
 import { loadUtmosHead, type Ssl, type UtmosEncoder } from '../utmos/gpu.ts';
 import { analysisOf, shsTrackOf, type GpuDsp, type RawAnalysis, type RawShs } from './dsp.ts';
-import { harvestOn, type HarvestDevice } from './harvest.ts';
+import { harvestOn, loadHarvestDevice, type HarvestDevice } from './harvest.ts';
+import { loadPvDevice, pvOn, type PvDevice } from './pv.ts';
 import { worldPlan, type GpuWorld, type WorldAnalysis, type WorldPlan } from './world.ts';
 
 /** The device halves of the shifters' GPU ports: what a worker calls on the main thread by name. */
 export interface Devices {
   harvest: HarvestDevice;
+  pv: PvDevice;
 }
+
+export const loadDevices = async (): Promise<Devices> => ({ harvest: await loadHarvestDevice(), pv: await loadPvDevice() });
 
 interface InputRequest {
   kind: 'input';
@@ -183,13 +187,14 @@ export function gpuService(
 
 /**
  * Worker thread: a `Scoring` whose numbers come from the main thread's GPU
- * service, and src/world's shift through its WORLD graphs (`worldShift`:
- * Harvest's CPU stages and the pulse plan here, once per signal for the f0).
+ * service, and `shifts`: the built-in methods (by id) whose GPU port replaces
+ * the library's `shift`, with their CPU stages here (for `world`, Harvest's
+ * and the pulse plan, once per signal for the f0).
  */
 export function gpuScoring(
   port: MessagePort,
   mos: boolean,
-): { scoring: Scoring; worldShift: (x: Float32Array, sampleRate: number, semitones: number) => Promise<Float32Array>; onReply: (reply: GpuReply) => void } {
+): { scoring: Scoring; shifts: Record<string, PitchShifter['shift']>; onReply: (reply: GpuReply) => void } {
   const waiting = new Map<number, { resolve: (v: never) => void; reject: (e: Error) => void }>();
   let next = 0;
   // Executor form: Promise.withResolvers is ES2024, and the project's lib is ES2022.
@@ -262,11 +267,17 @@ export function gpuScoring(
     }
     return ask<Float32Array>({ kind: 'world', sampleRate, signal: s.signal, x, plan: worldPlan(x, sampleRate, await s.f0, Math.pow(2, semitones / 12)) });
   };
+  const pv = pvOn(remote('pv'));
+  const shifts: Record<string, PitchShifter['shift']> = {
+    world: worldShift,
+    pv: (x, sampleRate, semitones) => pv(x, sampleRate, semitones, false),
+    'pv-formant': (x, sampleRate, semitones, f0) => pv(x, sampleRate, semitones, true, f0),
+  };
   const onReply = (reply: GpuReply): void => {
     const w = waiting.get(reply.gpuReply)!;
     waiting.delete(reply.gpuReply);
     if (reply.error === undefined) w.resolve(reply.result as never);
     else w.reject(new Error(reply.error));
   };
-  return { scoring, worldShift, onReply };
+  return { scoring, shifts, onReply };
 }

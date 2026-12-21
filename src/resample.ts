@@ -26,16 +26,18 @@ export interface SincOptions {
   rolloff?: number;
 }
 
-const TABLE_RES = 512; // table points per zero crossing
+/** Kernel table points per zero crossing. */
+export const TABLE_RES = 512;
 
-interface KernelTable {
+export interface KernelTable {
   table: Float32Array;
   halfWidth: number;
 }
 
 const kernelCache = new Map<string, KernelTable>();
 
-function getKernel(halfWidth: number, beta: number): KernelTable {
+/** The Kaiser-windowed sinc, tabulated from its centre at TABLE_RES points per zero crossing (two points past the last). */
+export function getKernel(halfWidth: number, beta: number): KernelTable {
   const key = `${halfWidth}:${beta}`;
   const hit = kernelCache.get(key);
   if (hit) return hit;
