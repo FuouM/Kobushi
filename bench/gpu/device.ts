@@ -51,6 +51,16 @@ export function onDevice<T>(label: string, work: () => Promise<T>): Promise<T> {
   return result;
 }
 
+/**
+ * `session.run(feeds)` on the device once `loading` has resolved: a session
+ * is created outside the queue (its graph compiles on the CPU), so a graph's
+ * first use does not hold up the runs queued behind it.
+ */
+export async function runOnDevice(label: string, loading: Promise<ort.InferenceSession>, feeds: Record<string, ort.Tensor>): Promise<ort.InferenceSession.ReturnType> {
+  const session = await loading;
+  return onDevice(label, () => session.run(feeds));
+}
+
 /** Time the device has spent running work so far, seconds. */
 export const deviceSeconds = (): number => busyMs / 1000;
 

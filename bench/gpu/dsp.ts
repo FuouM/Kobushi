@@ -4,7 +4,8 @@
  *   const gpu = await loadGpuDsp();                       // graphs from bench/gpu/graphs.py
  *   const [a] = await gpu.analyse(y, 1, 48000);           // a.track, a.hnr
  *   const [track] = await gpu.shs(y, 1, 48000);           // src/shs.ts shsPitch
- *   const env = await gpu.envelope(x, ys, rows, 48000);   // one distance per row of ys
+ *   const ref = await gpu.reference(x, 48000);            // the input's side of the distances
+ *   const env = await gpu.envelope(ref, ys, rows);        // one distance per row of ys
  *
  * Each call takes `rows` signals of equal length, row after row in one
  * Float32Array (the outputs of one clip). The graphs have one fixed shape
@@ -31,7 +32,7 @@ import * as ort from 'onnxruntime-node';
 import { smoothF0, yinFromPicks, yinLayout, type F0Track } from '../../src/yin.ts';
 import { periodicity, shsGrid, shsTrack, type ShsCandidate } from '../../src/shs.ts';
 import { POWER_FRAME, POWER_HOP, hnrFromPeaks, hnrLayout, meanOverActive } from '../metrics.ts';
-import { gpuSession, onDevice } from './device.ts';
+import { gpuSession, runOnDevice } from './device.ts';
 
 export const DEFAULT_GRAPH_DIR = fileURLToPath(new URL('../../.scratch/models/gpu-dsp/', import.meta.url));
 /** The options of bench/metrics.ts f0Track. */
@@ -102,6 +103,17 @@ export function shsTrackOf(raw: RawShs, b: number, y: Float32Array, sampleRate: 
   return shsTrack(candidates, levels, hop, sampleRate);
 }
 
+/** The input's side of envelopeDistance and logSpectralDistance (bench/gpu/graphs.py reference_<sr>), as the distance graphs take it. */
+export interface Reference {
+  sampleRate: number;
+  /** The input's length, samples. */
+  length: number;
+  envelope: ort.Tensor;
+  lsd: ort.Tensor;
+  /** Per frame of the graph's shape. */
+  energy: Float32Array;
+}
+
 export interface GpuDsp {
   /** The SHS graph on each row of `y`; `shsTrackOf` turns a row into the track. */
   shsRaw(y: Float32Array, rows: number, sampleRate: number): Promise<RawShs>;
@@ -111,10 +123,12 @@ export interface GpuDsp {
   analyseRaw(y: Float32Array, rows: number, sampleRate: number): Promise<RawAnalysis>;
   /** f0 track and harmonics-to-noise ratio of each row of `y`. */
   analyse(y: Float32Array, rows: number, sampleRate: number): Promise<GpuAnalysis[]>;
-  /** envelopeDistance(x, row) for each row of `y`. */
-  envelope(x: Float32Array, y: Float32Array, rows: number, sampleRate: number): Promise<Float32Array>;
-  /** logSpectralDistance(x, row) for each row of `y`. */
-  lsd(x: Float32Array, y: Float32Array, rows: number, sampleRate: number): Promise<Float32Array>;
+  /** The input `x`'s side of the distances, for `envelope` and `lsd` against it. */
+  reference(x: Float32Array, sampleRate: number): Promise<Reference>;
+  /** envelopeDistance(x, row) for each row of `y`, `ref` x's reference; the rows have x's length. */
+  envelope(ref: Reference, y: Float32Array, rows: number): Promise<Float32Array>;
+  /** logSpectralDistance(x, row) for each row of `y`, `ref` x's reference; the rows have x's length. */
+  lsd(ref: Reference, y: Float32Array, rows: number): Promise<Float32Array>;
   /** Release the sessions and their GPU memory (the graphs of a sample rate hold about 3 GB). */
   close(): Promise<void>;
 }
@@ -173,7 +187,7 @@ export async function loadGpuDsp(dir: string = DEFAULT_GRAPH_DIR): Promise<GpuDs
     for (let first = 0; first < rows; first += shape.batch) {
       const count = Math.min(shape.batch, rows - first);
       const feeds = { ...extra, y: padded(y, first, count, n, shape) };
-      collect(await onDevice(kind, async () => (await session(kind, sampleRate)).run(feeds)), count, first);
+      collect(await runOnDevice(kind, session(kind, sampleRate), feeds), count, first);
     }
   };
 
@@ -219,17 +233,23 @@ export async function loadGpuDsp(dir: string = DEFAULT_GRAPH_DIR): Promise<GpuDs
   };
 
   /** The mean over the reference's active frames, of the frames that exist at the true length. */
-  const distance = async (kind: string, x: Float32Array, y: Float32Array, rows: number, sampleRate: number): Promise<Float32Array> => {
-    const shape = shapeOf(sampleRate);
+  const distance = async (kind: 'envelope' | 'lsd', ref: Reference, y: Float32Array, rows: number): Promise<Float32Array> => {
     const n = y.length / rows;
+    if (n !== ref.length) throw new Error(`${kind}: rows of ${n} samples against a reference of ${ref.length}`);
     const frames = Math.max(0, Math.floor((n - POWER_FRAME) / POWER_HOP) + 1);
+    const energy = ref.energy.subarray(0, frames);
     const result = new Float32Array(rows);
-    const ref = padded(x, 0, 1, x.length, { maxSamples: shape.maxSamples, batch: 1 });
-    await each(kind, y, rows, sampleRate, { x: ref }, (out, count, first) => {
-      const energy = rowOf(out.energy, 0, frames);
+    await each(kind, y, rows, ref.sampleRate, { ref: ref[kind] }, (out, count, first) => {
       for (let r = 0; r < count; r++) result[first + r] = meanOverActive(rowOf(out.diff, r, frames), energy);
     });
     return result;
+  };
+
+  const reference = async (x: Float32Array, sampleRate: number): Promise<Reference> => {
+    const shape = shapeOf(sampleRate);
+    const feeds = { x: padded(x, 0, 1, x.length, { maxSamples: shape.maxSamples, batch: 1 }) };
+    const out = await runOnDevice('reference', session('reference', sampleRate), feeds);
+    return { sampleRate, length: x.length, envelope: out.envelope, lsd: out.lsd, energy: out.energy.data as Float32Array };
   };
 
   return {
@@ -244,8 +264,9 @@ export async function loadGpuDsp(dir: string = DEFAULT_GRAPH_DIR): Promise<GpuDs
       const raw = await analyseRaw(y, rows, sampleRate);
       return Array.from({ length: rows }, (_, b) => analysisOf(raw, b, sampleRate));
     },
-    envelope: (x, y, rows, sampleRate) => distance('envelope', x, y, rows, sampleRate),
-    lsd: (x, y, rows, sampleRate) => distance('lsd', x, y, rows, sampleRate),
+    reference,
+    envelope: (ref, y, rows) => distance('envelope', ref, y, rows),
+    lsd: (ref, y, rows) => distance('lsd', ref, y, rows),
     async close() {
       for (const s of sessions.values()) await (await s).release();
       sessions.clear();

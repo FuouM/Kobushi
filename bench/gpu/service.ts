@@ -6,7 +6,8 @@
  * work on its own thread:
  *
  *   worker                                   main (one run at a time on the device)
- *   input(clip)       ── 'input' ──────────▶ analysis graph, picking, UTMOS; kept per clip key
+ *   input(clip)       ── 'input' ──────────▶ analysis graph, picking, UTMOS; kept per clip key, with
+ *                                            the input's side of the distances (reference graph)
  *   outputs(clip, ys) ── 'outputs' ────────▶ analysis + envelope graphs, UTMOS, as one batch
  *                     ◀── raw tensors ─────
  *     picks periods, smooths, gates (src/yin.ts, bench/metrics.ts) in the worker
@@ -29,7 +30,7 @@ import type { Clip, PitchShifter } from '../types.ts';
 import { expectedTrack, type InputAnalysis, type Scoring } from '../scoring.ts';
 import { utmosInput } from '../utmos/index.ts';
 import { loadUtmosHead, type Ssl, type UtmosEncoder } from '../utmos/gpu.ts';
-import { analysisOf, shsTrackOf, type GpuDsp, type RawAnalysis, type RawShs } from './dsp.ts';
+import { analysisOf, shsTrackOf, type GpuDsp, type RawAnalysis, type RawShs, type Reference } from './dsp.ts';
 import { harmonicOn, loadHarmonicDevice, type HarmonicDevice } from './harmonic.ts';
 import { harvestOn, loadHarvestDevice, type HarvestDevice } from './harvest.ts';
 import { loadPvDevice, pvOn, type PvDevice } from './pv.ts';
@@ -55,10 +56,11 @@ interface InputRequest {
 
 interface OutputsRequest {
   kind: 'outputs';
+  /** The clip's key: its input request came first. */
+  key: string;
   sampleRate: number;
   rows: number;
-  x: Float32Array;
-  /** `rows` outputs of x's length, row after row. */
+  /** `rows` outputs of the input's length, row after row. */
   ys: Float32Array;
   /** The same outputs at 16 kHz, row after row, when UTMOS is on. */
   waves16?: Float32Array;
@@ -73,9 +75,10 @@ interface ShsRequest {
 
 interface LsdRequest {
   kind: 'lsd';
+  /** The clip's key: its input request came first. */
+  key: string;
   sampleRate: number;
   rows: number;
-  x: Float32Array;
   ys: Float32Array;
 }
 
@@ -139,6 +142,12 @@ export function gpuService(
   onFailure: (e: Error) => void,
 ): (worker: Worker, request: GpuRequest) => void {
   const inputs = new Map<string, Promise<InputResult>>();
+  const references = new Map<string, Promise<Reference>>();
+  const referenceOf = (key: string): Promise<Reference> => {
+    const ref = references.get(key);
+    if (!ref) throw new Error(`no input request for ${key} before its outputs`);
+    return ref;
+  };
   /** Each worker's latest WORLD analysis. */
   const analyses = new Map<Worker, { signal: number; analysis: Promise<WorldAnalysis> }>();
   const answer = (worker: Worker, r: GpuRequest): Promise<unknown> => {
@@ -154,17 +163,18 @@ export function gpuService(
       }
       return kept.analysis.then((a) => world.synthesise(a, r.sampleRate, r.plan, r.x.length));
     }
-    if (r.kind === 'lsd') return dsp.lsd(r.x, r.ys, r.rows, r.sampleRate);
+    if (r.kind === 'lsd') return referenceOf(r.key).then((ref) => dsp.lsd(ref, r.ys, r.rows));
     if (r.kind === 'shs') return dsp.shsRaw(r.ys, r.rows, r.sampleRate);
     if (r.kind === 'outputs') {
       return (async () => {
         const raw = await dsp.analyseRaw(r.ys, r.rows, r.sampleRate);
-        const envelope = await dsp.envelope(r.x, r.ys, r.rows, r.sampleRate);
+        const envelope = await dsp.envelope(await referenceOf(r.key), r.ys, r.rows);
         return { raw, envelope, ssl: r.waves16 ? await encoder!.encode(r.waves16, r.rows) : undefined };
       })();
     }
     let input = inputs.get(r.key);
     if (!input) {
+      references.set(r.key, dsp.reference(r.x, r.sampleRate));
       input = (async () => {
         const [a] = await dsp.analyse(r.x, 1, r.sampleRate);
         const t0 = performance.now();
@@ -243,15 +253,15 @@ export function gpuScoring(
       const r = await inputOf(clip, key);
       return { track: expectedTrack(clip, r.track), hnr: r.hnr, mos: r.mos };
     },
-    async outputs(clip, ys) {
-      const { signal: x, sampleRate } = clip;
+    async outputs(clip, key, ys) {
+      const { sampleRate } = clip;
       const waves16 = mos ? concat(ys.map((y) => utmosInput(y, sampleRate))) : undefined;
-      const r = await ask<OutputsResult>({ kind: 'outputs', sampleRate, rows: ys.length, x, ys: concat(ys), waves16 });
+      const r = await ask<OutputsResult>({ kind: 'outputs', key, sampleRate, rows: ys.length, ys: concat(ys), waves16 });
       const mosOf = await scores(r.ssl, ys.length);
       return ys.map((_, b) => ({ ...analysisOf(r.raw, b, sampleRate), envelope: r.envelope[b], mos: mosOf[b] }));
     },
-    async roundTrips(clip, backs) {
-      const r = await ask<Float32Array>({ kind: 'lsd', sampleRate: clip.sampleRate, rows: backs.length, x: clip.signal, ys: concat(backs) });
+    async roundTrips(clip, key, backs) {
+      const r = await ask<Float32Array>({ kind: 'lsd', key, sampleRate: clip.sampleRate, rows: backs.length, ys: concat(backs) });
       return Array.from(r);
     },
   };

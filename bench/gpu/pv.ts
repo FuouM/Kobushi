@@ -29,7 +29,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as ort from 'onnxruntime-node';
 import { semitonesToRatio, type F0Track } from '../../src/index.ts';
-import { gpuSession, onDevice } from './device.ts';
+import { gpuSession, runOnDevice } from './device.ts';
 import { DEFAULT_GRAPH_DIR } from './dsp.ts';
 
 /** The `pv` section of tables_<sr>.json (bench/gpu/tables.ts pvTables), without the tables only the graph reads. */
@@ -132,7 +132,7 @@ export async function loadPvDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<PvD
         t: new ort.Tensor('float32', plan.t, bins),
         gain: new ort.Tensor('float32', plan.gain, bins),
       };
-      const out = await onDevice(plan.graph, async () => (await session(plan.graph, sampleRate)).run(feeds));
+      const out = await runOnDevice(plan.graph, session(plan.graph, sampleRate), feeds);
       // A copy of its own length: a view would take the graph's whole output across a worker boundary.
       return (out.y.data as Float32Array).slice(0, x.length);
     },

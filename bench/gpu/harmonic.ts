@@ -47,7 +47,7 @@ import { envelopeAt as hnmEnvelopeAt, type Frame as HnmFrame } from '../../src/h
 import { f0PerSample, semitonesToRatio, type F0Track } from '../../src/index.ts';
 import { fundamentalTilt } from '../../src/voice-source.ts';
 import { clampSlope, envelopeAt as whispEnvelopeAt, fundamentalPhase, slopeAt, type Frame as WhispFrame } from '../../src/whisp.ts';
-import { gpuSession, onDevice } from './device.ts';
+import { gpuSession, runOnDevice } from './device.ts';
 import { DEFAULT_GRAPH_DIR } from './dsp.ts';
 
 const TWO_PI = 2 * Math.PI;
@@ -166,11 +166,7 @@ export async function loadHarmonicDevice(dir: string = DEFAULT_GRAPH_DIR): Promi
       sessions.set(file, (s = gpuSession(file)));
     }
     const loading = s;
-    return onDevice(name, async () => {
-      const session = await loading;
-      const out = await session.run(feeds);
-      return session.outputNames.map((output) => out[output].data as Float32Array);
-    });
+    return runOnDevice(name, loading, feeds).then(async (out) => (await loading).outputNames.map((output) => out[output].data as Float32Array));
   };
   const fitted = (values: Float32Array, length: number, fill = 0): Float32Array => {
     if (values.length > length) throw new Error(`the harmonic graphs take ${length} values here, got ${values.length}`);

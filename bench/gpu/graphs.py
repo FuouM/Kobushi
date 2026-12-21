@@ -22,12 +22,18 @@ device on the next run.
                        it) and window RMS; hnr [B, Fh], e0 [B, Fh]: the peak
                        normalised autocorrelation and energy per 40 ms frame
                        of bench/metrics.ts harmonicsToNoise
-  envelope_<sr>.onnx   x [1, N], y [B, N] -> diff [B, Fs], energy [1, Fs]:
-                       bench/metrics.ts envelopeDistance per frame (the RMS dB
-                       difference of the liftered spectra, and the reference
-                       frame's energy); the mean over active frames is taken
-                       on the CPU, over the frames of the true length
-  lsd_<sr>.onnx        the same for logSpectralDistance (no lifter, 0-8 kHz)
+  reference_<sr>.onnx  x [1, N] -> envelope [1, Fs, Ke], lsd [1, Fs, Kl],
+                       energy [1, Fs]: the input's side of the two distances,
+                       once per clip: its liftered and plain dB spectra over
+                       the bins each compares (1..Ke, 1..Kl), and its frames'
+                       energy
+  envelope_<sr>.onnx   ref [1, Fs, Ke] (reference's envelope), y [B, N] ->
+                       diff [B, Fs]: bench/metrics.ts envelopeDistance per
+                       frame (the RMS dB difference of the liftered spectra);
+                       the mean over the reference's active frames is taken on
+                       the CPU, over the frames of the true length
+  lsd_<sr>.onnx        the same for logSpectralDistance (ref: reference's
+                       lsd; no lifter, 0-8 kHz)
   shs_<sr>.onnx        y [B, N], length [] -> f, rel, nc [B, F, C], levels
                        [B, F]: src/shs.ts shsPitch up to its candidates. Per
                        frame and point of the log-frequency axis: the
@@ -126,33 +132,32 @@ class Graph:
         """DFT of real x [B, F, n] -> [B, F, size, 2]."""
         return self.dft(self.op("Unsqueeze", [x, self.ints(3)]), size)
 
-    def correlate(self, seg, width: int, length: int, size: int, lags: int, frames: int) -> str:
-        """r[l] = sum_{j < width} seg[j] * seg[j + l] for l < lags, seg [B, frames, length], by DFT of length `size`.
+    def correlate(self, pairs, size: int, lags: int, frames: int) -> str:
+        """2 r[l] = 2 sum_j head[j] * seg[j + l] for l < lags, pairs [B, frames, n, 2] (seg, head) real, frames even,
+        by DFT of length `size` -> [B, frames, lags].
 
-        IDFT(conj(A) * S) with A the DFT of seg's first `width` samples and S that of seg, both from one
-        transform: Z = DFT(seg + i * head) = S + i * A, and conj(Z[-k]) = S[k] - i * A[k] since both are real.
-        Both halves of the frames share one inverse transform too: the products P1, P2 are spectra of real
-        sequences, so IDFT(P1 + i * P2) = r1 + i * r2.
+        One transform of both: Z = DFT(seg + i * head) = S + i * A, and with M[k] = Z[-k] (= conj(S) + i conj(A)
+        since both are real) the product the inverse transform needs is P = conj(A) S = Im(M Z) / 2 + i (|Z|^2 - |M|^2) / 4.
+        The first and second halves of the frames share one inverse transform: their products are spectra of real
+        sequences, so IDFT(2 P1 + 2i P2) = 2 r1 + 2i r2. Few passes over the spectra: DirectML runs each node as a
+        pass over its tensors.
         """
-        head = self.mul(seg, self.const(np.arange(length) < width, np.float32))
-        z = self.dft(self.op("Concat", [self.op("Unsqueeze", [seg, self.ints(3)]), self.op("Unsqueeze", [head, self.ints(3)])], axis=3), size)
-        m = self.op("Gather", [z, self.const((size - np.arange(size)) % size, np.int32)], axis=2)
-        zr, zi, mr, mi = self.take(z, 0, 3), self.take(z, 1, 3), self.take(m, 0, 3), self.take(m, 1, 3)
-        half = self.scalar(0.5)
-        # S = (Z + conj(M)) / 2, A = (Z - conj(M)) / 2i, M[k] = Z[-k].
-        br, bi = self.mul(self.add(zr, mr), half), self.mul(self.sub(zi, mi), half)
-        ar, ai = self.mul(self.add(zi, mi), half), self.mul(self.sub(mr, zr), half)
-        re = self.add(self.mul(ar, br), self.mul(ai, bi))
-        im = self.sub(self.mul(ar, bi), self.mul(ai, br))
-        half = (frames + 1) // 2
-        if frames % 2:
-            pad = self.ints(0, 0, 0, 0, 1, 0)
-            re, im = self.op("Pad", [re, pad]), self.op("Pad", [im, pad])
-        re1, im1, re2, im2 = (self.slice(p, a, a + half, 1) for p, a in ((re, 0), (im, 0), (re, half), (im, half)))
-        z = self.op("Concat", [self.op("Unsqueeze", [self.sub(re1, im2), self.ints(3)]), self.op("Unsqueeze", [self.add(im1, re2), self.ints(3)])], axis=3)
-        r = self.slice(self.dft(z, size, inverse=True), 0, lags, 2)
-        both = self.op("Concat", [self.take(r, 0, 3), self.take(r, 1, 3)], axis=1)
-        return self.slice(both, 0, frames, 1) if frames % 2 else both
+        z = self.dft(pairs, size)
+        power = self.op("ReduceSumSquare", [z], axes=[3], keepdims=0)
+        # M with its real and imaginary parts swapped, from Z's flat (bin, part) axis.
+        k = np.arange(2 * size)
+        flat = self.op("Reshape", [z, self.ints(0, 0, 2 * size)])
+        swapped = self.op("Gather", [flat, self.const(2 * ((size - k // 2) % size) + 1 - k % 2, np.int32)], axis=2)
+        cross = self.op("ReduceSum", [self.op("Reshape", [self.mul(flat, swapped), self.ints(0, 0, size, 2)]), self.ints(3)], keepdims=0)
+        half_less = self.mul(self.sub(power, self.op("Gather", [power, self.const((size - np.arange(size)) % size, np.int32)], axis=2)), self.scalar(0.5))
+        # 2 P = cross + i half_less per frame; 2 P1 + 2i P2 = (cross1 - half_less2) + i (half_less1 + cross2).
+        half = frames // 2
+        first, second = (lambda t: self.slice(t, 0, half, 1)), (lambda t: self.slice(t, half, frames, 1))
+        re = self.sub(first(cross), second(half_less))
+        im = self.add(first(half_less), second(cross))
+        packed = self.op("Concat", [self.op("Unsqueeze", [re, self.ints(3)]), self.op("Unsqueeze", [im, self.ints(3)])], axis=3)
+        r = self.slice(self.dft(packed, size, inverse=True), 0, lags, 2)
+        return self.op("Reshape", [self.op("Transpose", [r], perm=[0, 3, 1, 2]), self.ints(0, frames, lags)])
 
     def frame_correlate(self, y, hop: int, count: int, width: int, lags: int) -> str:
         """r[f][l] = sum_{j < width} y[f * hop + j] * y[f * hop + j + l] for f < count, l < lags, y [B, n] -> [B, count, lags].
@@ -166,11 +171,18 @@ class Graph:
         surplus = rest > hop - rest
         blocks = whole + int(surplus)
         length = hop + lags - 1
-        seg = self.frames(y, length, np.arange(count + blocks - 1) * hop)
-        c = self.correlate(seg, hop, length, next_pow2(length), lags, count + blocks - 1)
+        # The blocks' segments and their first `hop` samples, an even number of them: a spare one is read from
+        # the start and never used.
+        starts = np.arange(count + blocks - 1) * hop
+        if len(starts) % 2:
+            starts = np.append(starts, 0)
+        doubled = self.op("Expand", [self.op("Unsqueeze", [y, self.ints(2)]), self.ints(1, 1, 2)])
+        pairs = self.mul(self.frames(doubled, length, starts), self.const(np.stack([np.ones(length), np.arange(length) < hop], 1), np.float32))
+        c = self.correlate(pairs, next_pow2(length), lags, len(starts))
         r = self.slice(c, 0, count, 1)
         for k in range(1, blocks):
             r = self.add(r, self.slice(c, k, k + count, 1))
+        r = self.mul(r, self.scalar(0.5))
         for j in range(rest, hop) if surplus else range(rest):
             at = (np.arange(count) + whole) * hop + j
             product = self.mul(self.frames(y, 1, at), self.frames(y, lags, at))
@@ -376,9 +388,18 @@ def power_db(g: Graph, seg: str) -> str:
 
 
 def frame_distance(g: Graph, a: str, b: str, k_max: int) -> str:
-    """bench/metrics.ts lsdFromDb, one frame: the RMS dB difference over bins 1..k_max."""
-    diff = g.sub(g.slice(a, 1, k_max + 1, 2), g.slice(b, 1, k_max + 1, 2))
+    """bench/metrics.ts lsdFromDb, one frame: the RMS dB difference over bins 1..k_max (a: those bins only)."""
+    diff = g.sub(a, g.slice(b, 1, k_max + 1, 2))
     return g.op("Sqrt", [g.div(g.op("ReduceSum", [g.mul(diff, diff), g.ints(2)], keepdims=0), g.scalar(float(k_max)))])
+
+
+def compared(g: Graph, db: str, sr: int, lifter) -> str:
+    """The dB spectra a distance compares: liftered for the envelope, as they are for the LSD."""
+    return db if lifter is None else liftered(g, db, sr, lifter)
+
+
+# The two distances: name, lifter (s), highest frequency (Hz).
+DISTANCES = (("envelope", 0.0015, 5000), ("lsd", None, 8000))
 
 
 def liftered(g: Graph, db: str, sr: int, lifter_seconds: float) -> str:
@@ -409,16 +430,20 @@ def build(sr: int, out: str) -> None:
     g.save(os.path.join(out, "analysis_%d.onnx" % sr), [y_info],
            [(picks, "picks", [batch, frames, 5]), (rms, "rms", [batch, frames]), (peak, "hnr", [batch, hnr_frames]), (e0, "e0", [batch, hnr_frames])])
 
-    for name, lifter, max_hz in (("envelope", 0.0015, 5000), ("lsd", None, 8000)):
+    # The input's side of both distances, once per clip: its spectra over the bins compared, and its frames' energy.
+    g = Graph()
+    seg, frames = power_frames(g, "x", n)
+    db = power_db(g, seg)
+    outputs = [(g.slice(compared(g, db, sr, lifter), 1, k_max(sr, max_hz) + 1, 2), name, [1, frames, k_max(sr, max_hz)]) for name, lifter, max_hz in DISTANCES]
+    outputs.append((g.op("ReduceSum", [g.mul(seg, seg), g.ints(2)], keepdims=0), "energy", [1, frames]))
+    g.save(os.path.join(out, "reference_%d.onnx" % sr), [x_info], outputs)
+
+    for name, lifter, max_hz in DISTANCES:
         g = Graph()
-        ref, frames = power_frames(g, "x", n)
-        est, _ = power_frames(g, "y", n)
-        energy = g.op("ReduceSum", [g.mul(ref, ref), g.ints(2)], keepdims=0)
-        a, b = power_db(g, ref), power_db(g, est)
-        if lifter is not None:
-            a, b = liftered(g, a, sr, lifter), liftered(g, b, sr, lifter)
-        g.save(os.path.join(out, "%s_%d.onnx" % (name, sr)), [x_info, y_info],
-               [(frame_distance(g, a, b, k_max(sr, max_hz)), "diff", [batch, frames]), (energy, "energy", [1, frames])])
+        seg, frames = power_frames(g, "y", n)
+        ref_info = h.make_tensor_value_info("ref", T.FLOAT, [1, frames, k_max(sr, max_hz)])
+        g.save(os.path.join(out, "%s_%d.onnx" % (name, sr)), [ref_info, y_info],
+               [(frame_distance(g, "ref", compared(g, power_db(g, seg), sr, lifter), k_max(sr, max_hz)), "diff", [batch, frames])])
 
     g = Graph()
     f, rel, nc, levels, frames, points = shs(g, "y", "length", sr, n, tables["shs"])

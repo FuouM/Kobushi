@@ -47,10 +47,10 @@ export interface Scoring {
   readonly tracking?: Tracking;
   /** `key` names the clip across tasks, so a backend can analyse each input once. */
   input(clip: Clip, key: string): Promise<InputAnalysis>;
-  /** Scores of each output of `clip` (all of the clip's length). */
-  outputs(clip: Clip, ys: Float32Array[]): Promise<OutputScores[]>;
-  /** logSpectralDistance(input, back) for each round-trip result. */
-  roundTrips(clip: Clip, backs: Float32Array[]): Promise<number[]>;
+  /** Scores of each output of `clip` (all of the clip's length); `key` as for `input`, which came first. */
+  outputs(clip: Clip, key: string, ys: Float32Array[]): Promise<OutputScores[]>;
+  /** logSpectralDistance(input, back) for each round-trip result; `key` as for `input`, which came first. */
+  roundTrips(clip: Clip, key: string, backs: Float32Array[]): Promise<number[]>;
 }
 
 /** The input's own track, replaced by the clip's reference f0 where it has one. */
@@ -75,7 +75,7 @@ export function cpuScoring(mos?: (x: Float32Array, sampleRate: number) => number
       }
       return a;
     },
-    async outputs(clip, ys) {
+    async outputs(clip, _key, ys) {
       const sr = clip.sampleRate;
       return ys.map((y) => ({
         track: f0Track(y, sr),
@@ -84,7 +84,7 @@ export function cpuScoring(mos?: (x: Float32Array, sampleRate: number) => number
         mos: mos ? mos(y, sr) : NaN,
       }));
     },
-    async roundTrips(clip, backs) {
+    async roundTrips(clip, _key, backs) {
       return backs.map((b) => logSpectralDistance(clip.signal, b, clip.sampleRate));
     },
   };
@@ -148,8 +148,8 @@ export async function measureTask(
     }
   }
   if (done.length === 0) return { rows: [], errors, shiftSeconds: shiftMs / 1000 };
-  const scores = await scoring.outputs(clip, done.map((d) => d.y));
-  const lsd = opts.roundTrip === false ? [] : await scoring.roundTrips(clip, done.map((d) => d.back!));
+  const scores = await scoring.outputs(clip, key, done.map((d) => d.y));
+  const lsd = opts.roundTrip === false ? [] : await scoring.roundTrips(clip, key, done.map((d) => d.back!));
   const rows = done.map((d, i): Measurement => {
     const f0 = f0Scores(input.track, scores[i].track, Math.pow(2, d.st / 12));
     return {

@@ -42,7 +42,7 @@ import { join } from 'node:path';
 import * as ort from 'onnxruntime-node';
 import { getSuitableFFTSize, kCeilF0, kFloorF0, kLog2, kMySafeGuardMinimum, matlabRound } from '../../src/world/common.ts';
 import { detectOfficialCandidates, fixF0Contour, getWaveformAndSpectrum, overlapCandidates, removeUnreliable, smoothF0Contour } from '../../src/world/harvest.ts';
-import { gpuSession, onDevice } from './device.ts';
+import { gpuSession, runOnDevice } from './device.ts';
 import { DEFAULT_GRAPH_DIR } from './dsp.ts';
 import { WORLD_FRAME_MS } from './world-shape.ts';
 
@@ -150,7 +150,7 @@ export async function loadHarvestDevice(dir: string = DEFAULT_GRAPH_DIR): Promis
       const part = (shape.channels / shape.groups) * shape.frames;
       for (let group = 0; group < shape.groups; group++) {
         const run = { ...feeds, group: new ort.Tensor('int64', BigInt64Array.of(BigInt(group)), []) };
-        raw.set((await onDevice('harvest_bank', async () => (await session('bank', sampleRate)).run(run))).raw.data as Float32Array, group * part);
+        raw.set((await runOnDevice('harvest_bank', session('bank', sampleRate), run)).raw.data as Float32Array, group * part);
       }
       return raw;
     },
@@ -166,7 +166,7 @@ export async function loadHarvestDevice(dir: string = DEFAULT_GRAPH_DIR): Promis
         rows.set(plan.subarray(first * ROW_WIDTH, (first + count) * ROW_WIDTH));
         for (let r = count; r < shape.slots; r++) rows.set(UNUSED_ROW, r * ROW_WIDTH);
         const run = { ...feeds, rows: new ort.Tensor('float32', rows, [shape.slots, ROW_WIDTH]) };
-        const out = (await onDevice('harvest_refine', async () => (await session('refine', sampleRate)).run(run))).out.data as Float32Array;
+        const out = (await runOnDevice('harvest_refine', session('refine', sampleRate), run)).out.data as Float32Array;
         sums.set(out.subarray(0, count * OUT_WIDTH), first * OUT_WIDTH);
       }
       return sums;

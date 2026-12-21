@@ -59,7 +59,8 @@ for (const corpus of corpora) {
 
     t0 = performance.now();
     const [gpuIn] = await gpu.analyse(x, 1, sr);
-    const [analysis, env, lsd] = await Promise.all([gpu.analyse(ys, rows, sr), gpu.envelope(x, ys, rows, sr), gpu.lsd(x, ys, rows, sr)]);
+    const ref = await gpu.reference(x, sr);
+    const [analysis, env, lsd] = await Promise.all([gpu.analyse(ys, rows, sr), gpu.envelope(ref, ys, rows), gpu.lsd(ref, ys, rows)]);
     gpuMs += performance.now() - t0;
 
     const diff = (a: number, b: number): number => (Number.isNaN(a) && Number.isNaN(b) ? 0 : Math.abs(a - b));
