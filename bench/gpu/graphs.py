@@ -203,10 +203,19 @@ class Graph:
         through = self.op("Reshape", [self.add(within, self.op("Unsqueeze", [earlier, self.ints(rank)])), self.ints(*lead, blocks * block)])
         return through if blocks * block == length else self.slice(through, 0, length, rank - 1)
 
-    def window_energy(self, seg, width: int, length: int, lags: int) -> str:
-        """E[l] = sum_{j < width} seg[j + l]^2 for l < lags, seg [B, F, length], from the frame's own running sum."""
-        cum = self.op("Pad", [self.running_sum(self.mul(seg, seg), length, 3, RUN_BLOCK), self.ints(0, 0, 1, 0, 0, 0)])
-        return self.sub(self.slice(cum, width, width + lags, 2), self.slice(cum, 0, lags, 2))
+    def window_energy(self, y, hop: int, count: int, width: int, lags: int) -> str:
+        """E[f][l] = sum_{j < width} y[f * hop + l + j]^2 for f < count, l < lags, y [B, n] -> [B, count, lags].
+
+        Every frame reads the one sliding sum S[t] = sum_{j < width} y[t + j]^2, made a block of `hop` values at
+        a time from the block's own running sum (as precise as a frame's own, which the library takes).
+        y must reach (count - 1) * hop + lags + width - 1 samples; the last block reads up to `hop` zeros past it.
+        """
+        blocks = -(-((count - 1) * hop + lags) // hop)
+        length = hop + width
+        square = self.op("Pad", [self.mul(y, y), self.ints(0, 0, 0, hop)])
+        cum = self.op("Pad", [self.running_sum(self.frames(square, length, np.arange(blocks) * hop), length, 3, RUN_BLOCK), self.ints(0, 0, 1, 0, 0, 0)])
+        sliding = self.op("Reshape", [self.sub(self.slice(cum, width, width + hop, 2), self.slice(cum, 0, hop, 2)), self.ints(0, blocks * hop)])
+        return self.frames(sliding, lags, np.arange(count) * hop)
 
     def save(self, path: str, inputs, outputs) -> None:
         """`outputs`: (tensor, name, shape) triples."""
@@ -238,9 +247,8 @@ def yin(g: Graph, y: str, sr: int, n: int, fmin: float = 40, fmax: float = 1000)
     count = n // hop + 1
     # Frame f is centred on f * hop: it starts segment // 2 samples earlier, zeros outside the signal.
     padded = g.op("Pad", [y, g.ints(0, segment >> 1, 0, segment)])
-    seg = g.frames(padded, segment, np.arange(count) * hop)
     r = g.frame_correlate(padded, hop, count, window, lags)
-    energy = g.window_energy(seg, window, segment, lags)
+    energy = g.window_energy(padded, hop, count, window, lags)
     e0 = g.slice(energy, 0, 1, 2)
     tau = np.arange(lags, dtype=np.float32)
     d = g.mul(g.op("Relu", [g.sub(g.add(e0, energy), g.mul(r, g.scalar(2.0)))]), g.const(tau > 0, np.float32))
@@ -291,9 +299,8 @@ def hnr(g: Graph, y: str, sr: int, n: int):
     lags = hi + 1
     size = width + hi + 1
     count = (n - size) // step + 1
-    seg = g.frames(y, size, np.arange(count) * step)
     r = g.frame_correlate(y, step, count, width, lags)
-    energy = g.window_energy(seg, width, size, lags)
+    energy = g.window_energy(y, step, count, width, lags)
     e0 = g.slice(energy, 0, 1, 2)
     norm = g.div(r, g.op("Sqrt", [g.add(g.mul(e0, energy), g.scalar(1e-30))]))
     peak = g.op("Relu", [g.op("ReduceMax", [g.slice(norm, lo, lags, 2)], axes=[2], keepdims=0)])
@@ -357,9 +364,8 @@ def shs(g: Graph, y: str, length: str, sr: int, n: int, tables: dict):
     max_lag = math.ceil(sr / grid["fmin"]) + 1
     seg_len = corr + max_lag
     padded = g.op("Pad", [y, g.ints(0, corr >> 1, 0, seg_len)])
-    wide = g.frames(padded, seg_len, np.arange(count) * hop)
     xy = g.frame_correlate(padded, hop, count, corr, max_lag + 1)
-    energy = g.window_energy(wide, corr, seg_len, max_lag + 1)
+    energy = g.window_energy(padded, hop, count, corr, max_lag + 1)
     xx = g.slice(energy, 0, 1, 2)
     live = g.op("And", [g.op("Greater", [xx, g.scalar(0.0)]), g.op("Greater", [energy, g.scalar(0.0)])])
     nc = g.op("Where", [live, g.op("Relu", [g.div(xy, g.op("Sqrt", [g.op("Max", [g.mul(xx, energy), g.scalar(1e-37)])]))]), g.scalar(0.0)])
