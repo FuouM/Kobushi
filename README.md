@@ -597,6 +597,60 @@ TypeScript in `bench/utmos/`, within 0.0004 of the PyTorch model) and ΔUTMOS
 output and about 0.5 GB of memory per worker. UTMOS was trained on English
 speech, so on singing read the Δ, not the absolute score.
 
+### On the GPU (default)
+
+`--device gpu` (the default) runs the scoring and most shifters on the GPU
+through ONNX Runtime with DirectML (`onnxruntime-node`, a dev dependency
+whose Windows build includes DirectML); `--device cpu` runs everything in
+the library's TypeScript. There is no automatic switch: without DirectML,
+or without the graphs below, a GPU run stops with an error naming the
+missing piece.
+
+On the GPU, the bench runs:
+
+- the analysis of every output: YIN f0, HNR, envelope and log-spectral
+  distance, SHS tracking for the shift back, and the UTMOS encoder (the
+  UTMOS head runs on each worker's CPU);
+- `world` (Harvest, CheapTrick, D4C and synthesis), `pv`, `pv-formant`,
+  `whisp` and `hnm`.
+
+`pghi`, `signalsmith`, `lpc`, `psola` and `wsola` still run on the CPU.
+Each graph is the float32 transcription of the library's code, and a check
+script per part compares the two on real clips.
+
+The graphs are built locally (`.scratch/models/`, not in the repository), in
+this order, with a Python that has `torch`, `onnx`, `onnxruntime`, `numpy`
+and `onnxconverter-common`:
+
+```sh
+node --experimental-strip-types --no-warnings bench/gpu/tables.ts   # the library's tables, per sample rate
+python -B bench/gpu/graphs.py            # YIN/HNR, envelope, log-spectral distance, SHS
+python -B bench/gpu/world_graphs.py      # WORLD analysis and synthesis
+python -B bench/gpu/harvest_graphs.py    # Harvest
+python -B bench/gpu/pv_graphs.py         # pv, pv-formant
+python -B bench/gpu/harmonic_graphs.py   # whisp, hnm
+python -B bench/utmos/export_onnx.py     # UTMOS encoder + head; needs .scratch/SpeechMOS and bench/utmos/fetch.ts
+```
+
+| Part | Script |
+|---|---|
+| analysis | `bench/gpu/check.ts` |
+| SHS tracking | `bench/gpu/check-shs.ts` |
+| WORLD | `bench/gpu/check-world.ts` |
+| Harvest | `bench/gpu/check-harvest.ts` |
+| pv | `bench/gpu/check-pv.ts` |
+| whisp and hnm | `bench/gpu/check-harmonic.ts` |
+| UTMOS | `bench/utmos/gpu-check.ts` |
+
+Run each script with `node --experimental-strip-types --no-warnings`.
+
+The graphs have fixed shapes: clips up to 6 s, shift ratios from 0.5 to 2.
+A run takes one sample rate at a time and releases that rate's sessions
+before the next one, so they fit a 12 GB card (about 9.5 GB at most). The
+GPU runs one graph at a time, so a run takes about as long as the GPU is
+busy. The end of `run.log` gives the GPU time per graph. The full default
+run with `--mos` takes about 12 min on an RTX 3060 with a Ryzen 7 5700X.
+
 ### Corpora
 
 `npm run bench:fetch -- <corpus|all>` reads each archive's ZIP central
