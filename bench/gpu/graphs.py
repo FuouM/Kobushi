@@ -65,6 +65,10 @@ def next_pow2(n: int) -> int:
     return 1 << (n - 1).bit_length()
 
 
+# The block of Graph.running_sum over frames: about the square root of their length.
+RUN_BLOCK = 48
+
+
 class Graph:
     """A graph under construction: every method adds nodes and returns the output tensor's name."""
 
@@ -122,11 +126,13 @@ class Graph:
         """DFT of real x [B, F, n] -> [B, F, size, 2]."""
         return self.dft(self.op("Unsqueeze", [x, self.ints(3)]), size)
 
-    def correlate(self, seg, width: int, length: int, size: int, lags: int) -> str:
-        """r[l] = sum_{j < width} seg[j] * seg[j + l] for l < lags, seg [B, F, length], by DFT of length `size`.
+    def correlate(self, seg, width: int, length: int, size: int, lags: int, frames: int) -> str:
+        """r[l] = sum_{j < width} seg[j] * seg[j + l] for l < lags, seg [B, frames, length], by DFT of length `size`.
 
         IDFT(conj(A) * S) with A the DFT of seg's first `width` samples and S that of seg, both from one
         transform: Z = DFT(seg + i * head) = S + i * A, and conj(Z[-k]) = S[k] - i * A[k] since both are real.
+        Both halves of the frames share one inverse transform too: the products P1, P2 are spectra of real
+        sequences, so IDFT(P1 + i * P2) = r1 + i * r2.
         """
         head = self.mul(seg, self.const(np.arange(length) < width, np.float32))
         z = self.dft(self.op("Concat", [self.op("Unsqueeze", [seg, self.ints(3)]), self.op("Unsqueeze", [head, self.ints(3)])], axis=3), size)
@@ -138,8 +144,15 @@ class Graph:
         ar, ai = self.mul(self.add(zi, mi), half), self.mul(self.sub(mr, zr), half)
         re = self.add(self.mul(ar, br), self.mul(ai, bi))
         im = self.sub(self.mul(ar, bi), self.mul(ai, br))
-        z = self.op("Concat", [self.op("Unsqueeze", [re, self.ints(3)]), self.op("Unsqueeze", [im, self.ints(3)])], axis=3)
-        return self.slice(self.take(self.dft(z, size, inverse=True), 0, 3), 0, lags, 2)
+        half = (frames + 1) // 2
+        if frames % 2:
+            pad = self.ints(0, 0, 0, 0, 1, 0)
+            re, im = self.op("Pad", [re, pad]), self.op("Pad", [im, pad])
+        re1, im1, re2, im2 = (self.slice(p, a, a + half, 1) for p, a in ((re, 0), (im, 0), (re, half), (im, half)))
+        z = self.op("Concat", [self.op("Unsqueeze", [self.sub(re1, im2), self.ints(3)]), self.op("Unsqueeze", [self.add(im1, re2), self.ints(3)])], axis=3)
+        r = self.slice(self.dft(z, size, inverse=True), 0, lags, 2)
+        both = self.op("Concat", [self.take(r, 0, 3), self.take(r, 1, 3)], axis=1)
+        return self.slice(both, 0, frames, 1) if frames % 2 else both
 
     def frame_correlate(self, y, hop: int, count: int, width: int, lags: int) -> str:
         """r[f][l] = sum_{j < width} y[f * hop + j] * y[f * hop + j + l] for f < count, l < lags, y [B, n] -> [B, count, lags].
@@ -154,7 +167,7 @@ class Graph:
         blocks = whole + int(surplus)
         length = hop + lags - 1
         seg = self.frames(y, length, np.arange(count + blocks - 1) * hop)
-        c = self.correlate(seg, hop, length, next_pow2(length), lags)
+        c = self.correlate(seg, hop, length, next_pow2(length), lags, count + blocks - 1)
         r = self.slice(c, 0, count, 1)
         for k in range(1, blocks):
             r = self.add(r, self.slice(c, k, k + count, 1))
@@ -164,9 +177,23 @@ class Graph:
             r = self.sub(r, product) if surplus else self.add(r, product)
         return r
 
-    def window_energy(self, seg, width: int, lags: int) -> str:
-        """E[l] = sum_{j < width} seg[j + l]^2 for l < lags, from the frame's own running sum."""
-        cum = self.op("Pad", [self.op("CumSum", [self.mul(seg, seg), self.scalar(2, np.int64)]), self.ints(0, 0, 1, 0, 0, 0)])
+    def running_sum(self, x, length: int, rank: int, block: int) -> str:
+        """The running sum along the last axis of x (rank `rank`, that axis `length` long), in two levels:
+        within blocks of `block` and over the blocks' totals, each a product with a triangle of ones.
+        DirectML's CumSum is slower (24 ms against 4 over Harvest's 6 s rows, 2.3 against 1.5 ms over
+        YIN's frames), and the blocks' partial sums round less than one long chain.
+        """
+        blocks = -(-length // block)
+        lead = [0] * (rank - 1)
+        marks = self.op("Reshape", [self.op("Pad", [x, self.ints(*([0] * (2 * rank - 1) + [blocks * block - length]))]), self.ints(*lead, blocks, block)])
+        within = self.op("MatMul", [marks, self.const(np.triu(np.ones((block, block))), np.float32)])
+        earlier = self.op("MatMul", [self.op("ReduceSum", [marks, self.ints(rank)], keepdims=0), self.const(np.triu(np.ones((blocks, blocks)), 1), np.float32)])
+        through = self.op("Reshape", [self.add(within, self.op("Unsqueeze", [earlier, self.ints(rank)])), self.ints(*lead, blocks * block)])
+        return through if blocks * block == length else self.slice(through, 0, length, rank - 1)
+
+    def window_energy(self, seg, width: int, length: int, lags: int) -> str:
+        """E[l] = sum_{j < width} seg[j + l]^2 for l < lags, seg [B, F, length], from the frame's own running sum."""
+        cum = self.op("Pad", [self.running_sum(self.mul(seg, seg), length, 3, RUN_BLOCK), self.ints(0, 0, 1, 0, 0, 0)])
         return self.sub(self.slice(cum, width, width + lags, 2), self.slice(cum, 0, lags, 2))
 
     def save(self, path: str, inputs, outputs) -> None:
@@ -201,11 +228,11 @@ def yin(g: Graph, y: str, sr: int, n: int, fmin: float = 40, fmax: float = 1000)
     padded = g.op("Pad", [y, g.ints(0, segment >> 1, 0, segment)])
     seg = g.frames(padded, segment, np.arange(count) * hop)
     r = g.frame_correlate(padded, hop, count, window, lags)
-    energy = g.window_energy(seg, window, lags)
+    energy = g.window_energy(seg, window, segment, lags)
     e0 = g.slice(energy, 0, 1, 2)
     tau = np.arange(lags, dtype=np.float32)
     d = g.mul(g.op("Relu", [g.sub(g.add(e0, energy), g.mul(r, g.scalar(2.0)))]), g.const(tau > 0, np.float32))
-    running = g.op("CumSum", [d, g.scalar(2, np.int64)])
+    running = g.running_sum(d, lags, 3, RUN_BLOCK)
     ratio = g.div(g.mul(d, g.const(tau, np.float32)), g.op("Max", [running, g.scalar(1e-30)]))
     valid = g.op("And", [g.op("Greater", [running, g.scalar(0.0)]), g.const(tau > 0, np.bool_)])
     dn = g.op("Where", [valid, ratio, g.scalar(1.0)])
@@ -254,7 +281,7 @@ def hnr(g: Graph, y: str, sr: int, n: int):
     count = (n - size) // step + 1
     seg = g.frames(y, size, np.arange(count) * step)
     r = g.frame_correlate(y, step, count, width, lags)
-    energy = g.window_energy(seg, width, lags)
+    energy = g.window_energy(seg, width, size, lags)
     e0 = g.slice(energy, 0, 1, 2)
     norm = g.div(r, g.op("Sqrt", [g.add(g.mul(e0, energy), g.scalar(1e-30))]))
     peak = g.op("Relu", [g.op("ReduceMax", [g.slice(norm, lo, lags, 2)], axes=[2], keepdims=0)])
@@ -320,7 +347,7 @@ def shs(g: Graph, y: str, length: str, sr: int, n: int, tables: dict):
     padded = g.op("Pad", [y, g.ints(0, corr >> 1, 0, seg_len)])
     wide = g.frames(padded, seg_len, np.arange(count) * hop)
     xy = g.frame_correlate(padded, hop, count, corr, max_lag + 1)
-    energy = g.window_energy(wide, corr, max_lag + 1)
+    energy = g.window_energy(wide, corr, seg_len, max_lag + 1)
     xx = g.slice(energy, 0, 1, 2)
     live = g.op("And", [g.op("Greater", [xx, g.scalar(0.0)]), g.op("Greater", [energy, g.scalar(0.0)])])
     nc = g.op("Where", [live, g.op("Relu", [g.div(xy, g.op("Sqrt", [g.op("Max", [g.mul(xx, energy), g.scalar(1e-37)])]))]), g.scalar(0.0)])

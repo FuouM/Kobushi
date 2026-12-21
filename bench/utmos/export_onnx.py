@@ -52,7 +52,7 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 import torch
-from onnx import TensorProto
+from onnx import TensorProto, numpy_helper
 from onnxconverter_common import float16
 from torch import nn
 
@@ -78,12 +78,50 @@ def load_weights(model: nn.Module, model_dir: str) -> None:
         raise SystemExit("weights do not match the model: missing %s, unexpected %s" % (missing, unexpected))
 
 
+class Stats(nn.Module):
+    """The first layer's group norm (a group per channel, over the row's own frames) as a scale and shift
+    of its weights, from the taps' mean and covariance: the layer's outputs themselves (frames x 512
+    channels, the extractor's largest tensor) are never read for it. Its nodes stay in float32 in the
+    half-precision file (STATS_SCOPE).
+
+    taps (B, F, k), inside (B, F, 1), weight (k, C) -> the weights (B, k, C) and bias (B, 1, C) that give
+    the normalised layer.
+    """
+
+    def __init__(self, norm: nn.Module):
+        super().__init__()
+        self.norm = norm
+
+    def forward(self, taps: torch.Tensor, inside: torch.Tensor, weight: torch.Tensor):
+        count = inside.sum(dim=1, keepdim=True)
+        mean = (taps * inside).sum(dim=1, keepdim=True) / count
+        centred = (taps - mean) * inside
+        cov = centred.transpose(1, 2) @ centred / count
+        var = ((cov @ weight) * weight).sum(dim=1, keepdim=True)
+        gain = self.norm.weight / torch.sqrt(var + self.norm.eps)
+        return weight * gain, self.norm.bias - (mean @ weight) * gain
+
+
+# Node names of Stats in the exported graph (TorchScript exporter: the module path).
+STATS_SCOPE = "/features/stats/"
+
+
 class Features(nn.Module):
     """wav2vec2's convolutional feature extractor, time-major, each convolution as a product of matrices.
 
-    A convolution of kernel k and stride s is the sum over its k taps of a strided slice times the tap's
-    weights: the slices side by side, times the weights side by side. DirectML runs these products several
-    times faster than its one-dimensional convolutions (the extractor was half the encoder's time).
+    A convolution of kernel k and stride s is a sum over its k taps of the input s samples apart times the
+    tap's weights; DirectML runs products of matrices several times faster than its one-dimensional
+    convolutions (the extractor was half the encoder's time). The extractor's time is mostly passes over its
+    large tensors, so it makes few:
+      - each layer makes only the frames the last layer's frames read (`needs`): then the input of every
+        layer past the first is exactly its blocks of s frames, a reshape;
+      - the first layer (one input channel): its k strided slices side by side and a column of ones, times
+        its weights with its group norm and bias folded in (Stats);
+      - k = s: the blocks times the weights;
+      - s < k <= 2s: the blocks times [taps s..k-1 and zeros | taps 0..s-1]; frame t is the second half
+        of block t's product plus the first half of block t + 1's, two consecutive rows of the product
+        seen as rows of half the width;
+      - GELU as one node (fuse_gelu).
     -> (B, frames, channels), the same values as feature_extractor(wave).transpose(1, 2).
     """
 
@@ -91,17 +129,23 @@ class Features(nn.Module):
         super().__init__()
         self.kernels = []
         self.strides = []
-        self.norm = None
         for i, block in enumerate(extractor.conv_layers):
             conv = block[0]
             k, s = conv.kernel_size[0], conv.stride[0]
             # (out, in, k) -> (k * in, out), tap-major as the slices are stacked.
             weight = conv.weight.detach().permute(2, 1, 0).reshape(k * conv.in_channels, conv.out_channels)
+            if i > 0 and k != s:
+                if k > 2 * s:
+                    raise ValueError("layer %d: a kernel of %d reaches past the next block of %d" % (i, k, s))
+                width = s * conv.in_channels
+                rest = torch.zeros(width, conv.out_channels)
+                rest[:weight.size(0) - width] = weight[width:]
+                weight = torch.cat([rest, weight[:width]], dim=1)
             self.register_buffer("weight%d" % i, weight)
             self.kernels.append(k)
             self.strides.append(s)
             if i == 0:
-                self.norm = block[2]
+                self.stats = Stats(block[2])
         self.count = len(self.kernels)
 
     def frames(self, samples):
@@ -110,22 +154,43 @@ class Features(nn.Module):
             samples = (samples - k) // s + 1
         return samples
 
+    def needs(self, samples: int) -> list:
+        """The frames each layer makes for the last layer's frames of `samples` samples: layer i + 1 reads
+        exactly s * frames (k = s) or s * (frames + 1) (one block more) of layer i's."""
+        made = []
+        for k, s in zip(self.kernels, self.strides):
+            samples = (samples - k) // s + 1
+            made.append(samples)
+        needs = made[-1:]
+        for k, s in zip(reversed(self.kernels[1:]), reversed(self.strides[1:])):
+            needs.insert(0, s * needs[0] if k == s else s * (needs[0] + 1))
+        if any(n > m for n, m in zip(needs, made)):
+            raise ValueError("the layers would read frames they do not make: %s of %s" % (needs, made))
+        return needs
+
     def forward(self, wave16: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
         """wave16 (B, N), each row's first lengths[b] samples the signal: the frames of those are row b's alone."""
+        rows = wave16.size(0)
+        needs = self.needs(wave16.size(1))
         x = wave16.unsqueeze(2)
         for i in range(self.count):
             k, s = self.kernels[i], self.strides[i]
-            frames = (x.size(1) - k) // s + 1
-            taps = torch.cat([x[:, j:j + s * (frames - 1) + 1:s, :] for j in range(k)], dim=2)
-            x = taps @ getattr(self, "weight%d" % i)
+            weight = getattr(self, "weight%d" % i)
             if i == 0:
-                # GroupNorm with a group per channel: each channel normalised over the row's own frames.
+                # The norm's statistics are over all the row's frames; the product only over the needed ones.
+                frames = (x.size(1) - k) // s + 1
+                taps = torch.cat([x.narrow(1, j, s * (frames - 1) + 1)[:, ::s] for j in range(k)], dim=2)
                 inside = (torch.arange(frames).unsqueeze(0) < ((lengths - k) // s + 1).unsqueeze(1)).to(x.dtype).unsqueeze(2)
-                count = inside.sum(dim=1, keepdim=True)
-                mean = (x * inside).sum(dim=1, keepdim=True) / count
-                var = (((x - mean) * inside) ** 2).sum(dim=1, keepdim=True) / count
-                x = (x - mean) / torch.sqrt(var + self.norm.eps) * self.norm.weight + self.norm.bias
-            x = nn.functional.gelu(x)
+                scaled, bias = self.stats(taps, inside, weight)
+                used = taps.narrow(1, 0, needs[0])
+                u = torch.cat([used, torch.ones_like(used.narrow(2, 0, 1))], dim=2) @ torch.cat([scaled, bias], dim=1)
+            elif k == s:
+                u = x.reshape(rows, needs[i], -1) @ weight
+            else:
+                out = weight.size(1) // 2
+                halves = (x.reshape(rows, needs[i] + 1, -1) @ weight).reshape(rows, 2 * (needs[i] + 1), out)
+                u = halves.narrow(1, 1, 2 * needs[i]).reshape(rows, needs[i], 2, out).sum(dim=2)
+            x = nn.functional.gelu(u)
         return x
 
 
@@ -167,13 +232,71 @@ class Head(nn.Module):
         return score.mean(dim=1).squeeze(1) * 2 + 3
 
 
+def fuse_gelu(model: onnx.ModelProto) -> int:
+    """Each exact GELU the exporter writes as x / sqrt 2 -> Erf -> + 1 -> * x -> * 0.5, as one com.microsoft
+    Gelu (the same function; DirectML runs it in one pass instead of five). Returns how many it replaced."""
+    nodes = list(model.graph.node)
+    made = {o: n for n in nodes for o in n.output}
+    readers = {}
+    for n in nodes:
+        for i in n.input:
+            readers.setdefault(i, []).append(n)
+    values = {i.name: numpy_helper.to_array(i) for i in model.graph.initializer}
+    for n in nodes:
+        if n.op_type == "Constant":
+            values[n.output[0]] = numpy_helper.to_array(n.attribute[0].t)
+
+    def constant(name: str, expected: float) -> bool:
+        return name in values and values[name].size == 1 and abs(float(values[name]) - expected) < 1e-6
+
+    def other(node, name: str) -> str:
+        """The input of a two-input node besides `name`."""
+        rest = [i for i in node.input if i != name]
+        return rest[0] if len(rest) == 1 else ""
+
+    def only_reader(name: str, kind: str):
+        r = readers.get(name, [])
+        return r[0] if len(r) == 1 and r[0].op_type == kind else None
+
+    gone = set()
+    fused = {}
+    for erf in nodes:
+        if erf.op_type != "Erf":
+            continue
+        div = made.get(erf.input[0])
+        add = only_reader(erf.output[0], "Add")
+        mul = add and only_reader(add.output[0], "Mul")
+        half = mul and only_reader(mul.output[0], "Mul")
+        if not (div and div.op_type == "Div" and constant(div.input[1], 2 ** 0.5) and add and mul and half):
+            continue
+        x = div.input[0]
+        if not (constant(other(add, erf.output[0]), 1.0) and other(mul, add.output[0]) == x and constant(other(half, mul.output[0]), 0.5)):
+            continue
+        gone |= {id(div), id(erf), id(add), id(mul), id(half)}
+        fused[id(half)] = onnx.helper.make_node("Gelu", [x], [half.output[0]], name=erf.name.replace("Erf", "Gelu"), domain="com.microsoft")
+    kept = [fused.get(id(n), n) for n in nodes if id(n) not in gone or id(n) in fused]
+    # The constants only the replaced nodes read (DirectML rejects a node nothing reads).
+    read = {i for n in kept for i in n.input} | {o.name for o in model.graph.output}
+    kept = [n for n in kept if n.op_type != "Constant" or n.output[0] in read]
+    del model.graph.node[:]
+    model.graph.node.extend(kept)
+    if fused and not any(o.domain == "com.microsoft" for o in model.opset_import):
+        model.opset_import.append(onnx.helper.make_opsetid("com.microsoft", 1))
+    return len(fused)
+
+
 def half_precision(path: str) -> onnx.ModelProto:
-    """The model at `path` with float16 inside and its float32 inputs and outputs kept."""
-    model = float16.convert_float_to_float16(onnx.load(path), keep_io_types=True)
-    # The converter retypes a Cast's output and leaves its `to` at float32; the casts it adds at the edges stay.
+    """The model at `path` with float16 inside, except the nodes of Stats, and its float32 inputs and outputs kept."""
+    source = onnx.load(path)
+    kept = [node.name for node in source.graph.node if node.name.startswith(STATS_SCOPE)]
+    if not kept:
+        raise SystemExit("no nodes under %s in %s: the exporter's naming changed" % (STATS_SCOPE, path))
+    model = float16.convert_float_to_float16(source, keep_io_types=True, node_block_list=kept)
+    # The converter retypes a Cast's output and leaves its `to` at float32; the casts it adds at the edges stay,
+    # and so do the casts in and around the float32 nodes (the converter names those after the node).
     edges = {v.name for v in list(model.graph.input) + list(model.graph.output)}
     for node in model.graph.node:
-        if node.op_type != "Cast" or (set(node.input) | set(node.output)) & edges:
+        if node.op_type != "Cast" or node.name.startswith(STATS_SCOPE) or (set(node.input) | set(node.output)) & edges:
             continue
         for attr in node.attribute:
             if attr.name == "to" and attr.i == TensorProto.FLOAT:
@@ -236,6 +359,12 @@ def main() -> None:
     head_path = os.path.join(args.model, "utmos22.head.onnx")
     torch.onnx.export(encoder, (batch, counts), enc_path, input_names=["wave16", "lengths"], output_names=["ssl"],
                       opset_version=17, do_constant_folding=True, dynamo=False)
+    exported = onnx.load(enc_path)
+    # The extractor's seven, the positional convolution's and the transformer's twelve.
+    gelus = len(encoder.features.kernels) + 1 + len(encoder.w2v.encoder.layers)
+    if fuse_gelu(exported) != gelus:
+        raise SystemExit("expected to fuse %d GELUs in %s" % (gelus, enc_path))
+    onnx.save(exported, enc_path)
     torch.onnx.export(head, ssl[:1, :100], head_path, input_names=["ssl"], output_names=["score"],
                       dynamic_axes={"ssl": {0: "rows", 1: "frames"}, "score": {0: "rows"}},
                       opset_version=17, do_constant_folding=True, dynamo=False)

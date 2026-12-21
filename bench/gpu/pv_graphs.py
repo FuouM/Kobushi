@@ -72,7 +72,7 @@ import numpy as np
 from onnx import TensorProto as T
 from onnx import helper as h
 
-from graphs import Graph
+from graphs import RUN_BLOCK, Graph
 
 BIG = 3e38
 PEAK_NEIGHBOURS = 2
@@ -108,7 +108,7 @@ def neighbours(g: Graph, mask: str, frames: int, bins: int):
     The c-th marked bin of a frame is written to slot c of a table (the unmarked ones to a spare slot), and a
     bin reads the slots of its running count.
     """
-    count = g.op("CumSum", [mask, g.scalar(2, np.int64)])
+    count = g.running_sum(mask, bins, 3, RUN_BLOCK)
     marked = g.op("Greater", [mask, g.scalar(0.5)])
     slot = g.cast(g.op("Where", [marked, count, g.scalar(float(bins + 1))]), T.INT32)
     index = g.op("Expand", [g.const(np.arange(bins)[None, None, :], np.float32), g.ints(1, frames, bins)])

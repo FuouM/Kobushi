@@ -113,14 +113,9 @@ def bank(g: Graph, y: str, length: str, group: str, t: dict) -> str:
         return g.op("And", [g.slice(side, 0, L - 1, 1), g.op("Not", [g.slice(side, 1, L, 1)])])
 
     edge = g.op("Concat", [leaving(g.op("Greater", [x, g.scalar(0.0)])), leaving(g.op("Less", [x, g.scalar(0.0)]))], axis=0)
-    # through[:, i]: edges up to i + 1. A running sum in two levels, each a product with a triangle of ones
-    # (DirectML's CumSum over an axis this long took 24 ms, this takes 4).
-    blocks = -(-(L - 1) // BLOCK)
-    marks = g.op("Reshape", [g.op("Pad", [g.cast(edge, T.FLOAT), g.ints(0, 0, 0, blocks * BLOCK - (L - 1))]), g.ints(rows, blocks, BLOCK)])
-    within = g.op("MatMul", [marks, g.const(np.triu(np.ones((BLOCK, BLOCK))), np.float32)])
-    earlier = g.op("MatMul", [g.op("ReduceSum", [marks, g.ints(2)], keepdims=0), g.const(np.triu(np.ones((blocks, blocks)), 1), np.float32)])
-    through = g.op("Reshape", [g.add(within, g.op("Unsqueeze", [earlier, g.ints(2)])), g.ints(rows, blocks * BLOCK)])
-    slot = g.cast(g.op("Where", [edge, g.sub(g.slice(through, 0, L - 1, 1), g.scalar(1.0)), g.scalar(float(cap))]), T.INT32)
+    # through[:, i]: edges up to i + 1.
+    through = g.running_sum(g.cast(edge, T.FLOAT), L - 1, 2, BLOCK)
+    slot = g.cast(g.op("Where", [edge, g.sub(through, g.scalar(1.0)), g.scalar(float(cap))]), T.INT32)
     # The engine stops at the signal's end: its edges lie below `length`, the slope's (one sample fewer) below length - 1.
     # Edges after that stay in the lists, past the ones counted here.
     ends = g.cast(g.op("Relu", [g.add(g.cast(length, T.FLOAT), g.const([-2, -3], np.float32))]), T.INT32)
