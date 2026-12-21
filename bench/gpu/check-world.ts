@@ -5,7 +5,8 @@
  *
  * Per clip, with Harvest's f0 for both: CheapTrick's envelope and D4C's
  * aperiodicity (dB differences over the frames; D4C's voicing decisions that
- * differ), then the shift itself at ±7 semitones (the difference signal's
+ * differ; the graph returns D4C's bands, interpolated over the bins here as
+ * d4c() does), then the shift itself at ±7 semitones (the difference signal's
  * level against the library's output). Prints the worst of each per corpus
  * and the time both take. Exits non-zero over the tolerances below.
  */
@@ -14,6 +15,8 @@ import { loadCorpus } from '../corpora/index.ts';
 import { cacheRoot } from '../corpora/remote.ts';
 import { cheapTrick, d4c, worldShift } from '../../src/index.ts';
 import { getFFTSizeForCheapTrick } from '../../src/world/cheaptrick.ts';
+import { interp1, kFrequencyInterval, kMySafeGuardMinimum } from '../../src/world/common.ts';
+import { d4cLayout } from '../../src/world/d4c.ts';
 import { harvestRaw } from '../../src/world/harvest.ts';
 import { loadGpuWorld, worldPlan } from './world.ts';
 import { WORLD_FRAME_MS } from './world-shape.ts';
@@ -48,22 +51,34 @@ for (const corpus of corpora) {
     const ap = d4c(x, sr, positions, f0, fftSize);
     const a = await world.analyse(x, sr, Float32Array.from(f0));
     const gsp = a.sp.data as Float32Array;
-    const gap = a.ap.data as Float32Array;
+    const gbands = a.ap.data as Float32Array;
+    // d4c()'s axes: 0 Hz at -60 dB, the bands, fs / 2 at its safeguard.
+    const { bands } = d4cLayout(sr);
+    const coarseAxis = Float64Array.from({ length: bands + 2 }, (_, k) => (k <= bands ? k * kFrequencyInterval : sr / 2));
+    const axis = Float64Array.from({ length: bins }, (_, k) => (k * sr) / fftSize);
+    const coarse = new Float64Array(bands + 2);
+    coarse[0] = -60;
+    coarse[bands + 1] = -kMySafeGuardMinimum;
+    const gapDb = new Float64Array(bins);
     const envDiff: number[] = [];
     const apDiff: number[] = [];
     for (let i = 0; i < f0.length; i++) {
       let e = 0;
-      let d = 0;
-      for (let k = 0; k < bins; k++) {
-        e = Math.max(e, Math.abs(10 * Math.log10(gsp[i * bins + k] / sp[i][k])));
-        d = Math.max(d, Math.abs(20 * Math.log10(gap[i * bins + k] / ap[i][k])));
-      }
+      for (let k = 0; k < bins; k++) e = Math.max(e, Math.abs(10 * Math.log10(gsp[i * bins + k] / sp[i][k])));
       envDiff.push(e);
       // A frame D4C calls aperiodic has 1 everywhere.
       const cpuVoiced = ap[i][0] < 0.5;
-      const gpuVoiced = gap[i * bins] < 0.5;
-      if (cpuVoiced !== gpuVoiced) worst.flips++;
-      else if (cpuVoiced) apDiff.push(d);
+      const gpuVoiced = gbands[i * (bands + 1) + bands] > 0.5;
+      if (cpuVoiced !== gpuVoiced) {
+        worst.flips++;
+        continue;
+      }
+      if (!cpuVoiced) continue;
+      for (let k = 0; k < bands; k++) coarse[k + 1] = gbands[i * (bands + 1) + k];
+      interp1(coarseAxis, coarse, bands + 2, axis, bins, gapDb);
+      let d = 0;
+      for (let k = 0; k < bins; k++) d = Math.max(d, Math.abs(gapDb[k] - 20 * Math.log10(ap[i][k])));
+      apDiff.push(d);
     }
     worst.frames += f0.length;
     worst.env = Math.max(worst.env, median(envDiff));

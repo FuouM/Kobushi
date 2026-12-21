@@ -22,7 +22,7 @@ import { getFFTSizeForCheapTrick } from '../../src/world/cheaptrick.ts';
 import { d4cLayout } from '../../src/world/d4c.ts';
 import { getDCRemover } from '../../src/world/synthesis.ts';
 import { kCeilF0, kFloorF0, kLog2, matlabRound, Randn } from '../../src/world/common.ts';
-import { WORLD_CLASSES, WORLD_F0_CAP, WORLD_FRAME_MS, WORLD_PULSES } from './world-shape.ts';
+import { WORLD_CLASSES, WORLD_F0_CAP, WORLD_FRAME_MS, WORLD_PULSES, WORLD_PULSES_SMALL } from './world-shape.ts';
 
 /**
  * Rows per GPU run. The analysis graph holds about 0.4 GB of GPU memory per
@@ -90,6 +90,7 @@ function worldTables(sampleRate: number, maxSamples: number) {
   return {
     frames,
     pulses: WORLD_PULSES,
+    pulsesSmall: WORLD_PULSES_SMALL,
     classes: WORLD_CLASSES,
     fftSize,
     positions,
