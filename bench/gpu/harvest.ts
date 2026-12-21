@@ -9,7 +9,7 @@
  * Two halves, so that the bench's workers do the CPU stages and the thread
  * that owns the device does only the runs:
  *
- *   loadHarvestDevice   the two graphs' sessions. `bank` is one run;
+ *   loadHarvestDevice   the two graphs' sessions. `bank` runs once per channel group;
  *                       `refine` takes any number of windows and runs them
  *                       `slots` rows at a time. Arguments and results are
  *                       Float32Arrays and numbers, so a worker can reach
@@ -67,6 +67,8 @@ interface HarvestShape {
   /** 1 ms frames of the bank's output. */
   frames: number;
   channels: number;
+  /** Runs of the bank graph per signal, each over channels / groups of them. */
+  groups: number;
   /** Windows per refinement run. */
   slots: number;
   /** The longest refinement window, samples. */
@@ -95,7 +97,7 @@ function shapeReader(dir: string): (sampleRate: number) => HarvestShape {
       const t = JSON.parse(readFileSync(file, 'utf8')) as { maxSamples: number; harvest?: Omit<HarvestShape, 'maxSamples' | 'channels'> & { boundaries: number[] } };
       if (!t.harvest) throw new Error(`${file} has no Harvest tables: run bench/gpu/tables.ts and bench/gpu/harvest_graphs.py with --rates ${sampleRate}`);
       const h = t.harvest;
-      s = { maxSamples: t.maxSamples, decimation: h.decimation, fs: h.fs, samples: h.samples, frames: h.frames, channels: h.boundaries.length, slots: h.slots, window: h.window, circle: h.circle };
+      s = { maxSamples: t.maxSamples, decimation: h.decimation, fs: h.fs, samples: h.samples, frames: h.frames, channels: h.boundaries.length, groups: h.groups, slots: h.slots, window: h.window, circle: h.circle };
       shapes.set(sampleRate, s);
     }
     return s;
@@ -142,8 +144,15 @@ export async function loadHarvestDevice(dir: string = DEFAULT_GRAPH_DIR): Promis
 
   return {
     async bank(y, length, sampleRate) {
-      const feeds = signal(y, length, shapeOf(sampleRate));
-      return (await onDevice(async () => (await session('bank', sampleRate)).run(feeds))).raw.data as Float32Array;
+      const shape = shapeOf(sampleRate);
+      const feeds = signal(y, length, shape);
+      const raw = new Float32Array(shape.channels * shape.frames);
+      const part = (shape.channels / shape.groups) * shape.frames;
+      for (let group = 0; group < shape.groups; group++) {
+        const run = { ...feeds, group: new ort.Tensor('int64', BigInt64Array.of(BigInt(group)), []) };
+        raw.set((await onDevice('harvest_bank', async () => (await session('bank', sampleRate)).run(run))).raw.data as Float32Array, group * part);
+      }
+      return raw;
     },
     async refine(y, length, plan, sampleRate) {
       const shape = shapeOf(sampleRate);
@@ -157,7 +166,7 @@ export async function loadHarvestDevice(dir: string = DEFAULT_GRAPH_DIR): Promis
         rows.set(plan.subarray(first * ROW_WIDTH, (first + count) * ROW_WIDTH));
         for (let r = count; r < shape.slots; r++) rows.set(UNUSED_ROW, r * ROW_WIDTH);
         const run = { ...feeds, rows: new ort.Tensor('float32', rows, [shape.slots, ROW_WIDTH]) };
-        const out = (await onDevice(async () => (await session('refine', sampleRate)).run(run))).out.data as Float32Array;
+        const out = (await onDevice('harvest_refine', async () => (await session('refine', sampleRate)).run(run))).out.data as Float32Array;
         sums.set(out.subarray(0, count * OUT_WIDTH), first * OUT_WIDTH);
       }
       return sums;

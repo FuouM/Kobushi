@@ -3,18 +3,20 @@
     node --experimental-strip-types --no-warnings bench/gpu/tables.ts   # first: the library's tables
     <python> bench/gpu/pv_graphs.py [--out .scratch/models/gpu-dsp] [--rates 44100,48000]
 
-Writes, per sample rate, the graph bench/gpu/pv.ts runs on DirectML. Shapes
-are fixed, as in graphs.py, and sized for the largest ratio of the tables
-(pv.maxRatio): n samples (the bench's longest clip), K frames of N samples
-and B = N/2 + 1 bins, S stretched samples, T resampler taps.
+Writes, per sample rate, the graphs bench/gpu/pv.ts runs on DirectML. Shapes
+are fixed, as in graphs.py, and each graph is sized for the largest ratio of
+its size in the tables (pv.sizes): n samples (the bench's longest clip), K
+frames of N samples and B = N/2 + 1 bins, S stretched samples, T resampler
+taps. A shift runs on the smallest size that holds its ratio: the cost goes
+with K, and a ratio up to 1 needs half the frames of one up to 2.
 
-  pv_<sr>.onnx   pvShift(x, sr, ratio) with preserveFormants: the stretch
-                 (pvStretchMapped with identity phase locking, the harmonic
-                 envelope in voiced frames and the cepstral one elsewhere)
-                 and resampleByStep. Without preserveFormants it is the same
-                 graph fed an envelope correction of exactly 1 (lo = hi = b,
-                 t = 0, gain = 1): one session per sample rate holds less
-                 GPU memory than two.
+  pv_r<maxRatio>_<sr>.onnx   pvShift(x, sr, ratio) with preserveFormants:
+                 the stretch (pvStretchMapped with identity phase locking,
+                 the harmonic envelope in voiced frames and the cepstral one
+                 elsewhere) and resampleByStep. Without preserveFormants it
+                 is the same graph fed an envelope correction of exactly 1
+                 (lo = hi = b, t = 0, gain = 1): a graph of its own would be
+                 a quarter faster and hold as much GPU memory again.
 
 Inputs. The ratio enters only through what bench/gpu/pv.ts derives from it
 in doubles, so the graph holds no ratio:
@@ -349,16 +351,18 @@ def resample(g: Graph, y: str, p: dict) -> str:
 def build(sr: int, out: str) -> None:
     with open(os.path.join(out, "tables_%d.json" % sr), encoding="ascii") as file:
         tables = json.load(file)
-    n, p = tables["maxSamples"], tables["pv"]
-    frames, bins = p["frames"], p["fftSize"] // 2 + 1
+    n = tables["maxSamples"]
     info = lambda name, kind, shape: h.make_tensor_value_info(name, kind, shape)
-    inputs = [info("x", T.FLOAT, [1, n]), info("pos", T.INT32, [frames]), info("ha", T.FLOAT, [frames]), info("length", T.FLOAT, []),
-              info("base", T.INT32, [n]), info("frac", T.FLOAT, [n]), info("fc", T.FLOAT, []),
-              info("voiced", T.FLOAT, [frames]), info("left", T.INT32, [frames]), info("right", T.INT32, [frames]), info("last", T.FLOAT, [frames]),
-              info("lo", T.INT32, [bins]), info("hi", T.INT32, [bins]), info("t", T.FLOAT, [bins]), info("gain", T.FLOAT, [bins])]
-    g = Graph()
-    y = resample(g, stretch(g, n, p), p)
-    g.save(os.path.join(out, "pv_%d.onnx" % sr), inputs, [(y, "y", [n])])
+    for size in tables["pv"]["sizes"]:
+        p = dict(tables["pv"], **size)
+        frames, bins = p["frames"], p["fftSize"] // 2 + 1
+        inputs = [info("x", T.FLOAT, [1, n]), info("pos", T.INT32, [frames]), info("ha", T.FLOAT, [frames]), info("length", T.FLOAT, []),
+                  info("base", T.INT32, [n]), info("frac", T.FLOAT, [n]), info("fc", T.FLOAT, []),
+                  info("voiced", T.FLOAT, [frames]), info("left", T.INT32, [frames]), info("right", T.INT32, [frames]), info("last", T.FLOAT, [frames]),
+                  info("lo", T.INT32, [bins]), info("hi", T.INT32, [bins]), info("t", T.FLOAT, [bins]), info("gain", T.FLOAT, [bins])]
+        g = Graph()
+        y = resample(g, stretch(g, n, p), p)
+        g.save(os.path.join(out, "pv_r%d_%d.onnx" % (p["maxRatio"], sr)), inputs, [(y, "y", [n])])
 
 
 def main() -> None:

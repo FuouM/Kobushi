@@ -7,7 +7,7 @@ Writes, per sample rate, the graphs bench/gpu/harmonic.ts runs on DirectML.
 Shapes are fixed, as in graphs.py: N samples (the bench's longest clip), T
 samples per hop. A frame's DFT size follows its f0, so the analysis graphs
 come in classes: one graph per DFT size, each of as many frames (rows) as
-make 2^20 points, and bench/gpu/harmonic.ts runs a class as often as a
+make 2^18 points, and bench/gpu/harmonic.ts runs a class as often as a
 signal has frames of it.
 
   whisp_coarse_<sr>.onnx       x [1, N], rows [F, 4] -> eps [F]: whisp.ts

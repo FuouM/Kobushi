@@ -28,7 +28,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as ort from 'onnxruntime-node';
-import { semitonesToRatio, trackF0, type F0Track } from '../../src/index.ts';
+import { semitonesToRatio, type F0Track } from '../../src/index.ts';
 import { gpuSession, onDevice } from './device.ts';
 import { DEFAULT_GRAPH_DIR } from './dsp.ts';
 
@@ -36,8 +36,8 @@ import { DEFAULT_GRAPH_DIR } from './dsp.ts';
 export interface PvShape {
   fftSize: number;
   hop: number;
-  frames: number;
-  maxRatio: number;
+  /** The graphs' sizes, smallest first: a shift runs on the first whose maxRatio holds its ratio. */
+  sizes: { maxRatio: number; frames: number }[];
   rolloff: number;
   harmonicReach: number;
   harmonicLevels: number;
@@ -70,6 +70,8 @@ export function pvShapes(dir: string = DEFAULT_GRAPH_DIR): (sampleRate: number) 
  * so a plan crosses a worker boundary by structured clone.
  */
 export interface PvPlan {
+  /** The graph's name without the sample rate: `pv_r<maxRatio>`. */
+  graph: string;
   pos: Int32Array;
   ha: Float32Array;
   length: number;
@@ -87,21 +89,21 @@ export interface PvPlan {
 }
 
 export interface PvDevice {
-  /** One run of the sample rate's graph on `x` (padded to the graph's length here) with a plan: the shifted signal, `x.length` samples. */
+  /** One run of the plan's graph on `x` (padded to the graph's length here): the shifted signal, `x.length` samples. */
   run(x: Float32Array, sampleRate: number, plan: PvPlan): Promise<Float32Array>;
-  /** Release the sessions and their GPU memory (about 1.2 GB per sample rate). */
+  /** Release the sessions and their GPU memory. */
   close(): Promise<void>;
 }
 
 export async function loadPvDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<PvDevice> {
   const shapeOf = pvShapes(dir);
-  const sessions = new Map<number, Promise<ort.InferenceSession>>();
-  const session = (sampleRate: number): Promise<ort.InferenceSession> => {
-    let s = sessions.get(sampleRate);
+  const sessions = new Map<string, Promise<ort.InferenceSession>>();
+  const session = (graph: string, sampleRate: number): Promise<ort.InferenceSession> => {
+    const file = join(dir, `${graph}_${sampleRate}.onnx`);
+    let s = sessions.get(file);
     if (!s) {
-      const file = join(dir, `pv_${sampleRate}.onnx`);
       if (!existsSync(file)) throw new Error(`no GPU graph ${file}: run bench/gpu/pv_graphs.py --rates ${sampleRate}`);
-      sessions.set(sampleRate, (s = gpuSession(file)));
+      sessions.set(file, (s = gpuSession(file)));
     }
     return s;
   };
@@ -111,7 +113,7 @@ export async function loadPvDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<PvD
       if (x.length > maxSamples) throw new Error(`the phase-vocoder graph takes up to ${maxSamples} samples, got ${x.length}`);
       const padded = new Float32Array(maxSamples);
       padded.set(x);
-      const frames = [pv.frames];
+      const frames = [plan.pos.length];
       const bins = [pv.fftSize / 2 + 1];
       const feeds = {
         x: new ort.Tensor('float32', padded, [1, maxSamples]),
@@ -130,7 +132,7 @@ export async function loadPvDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<PvD
         t: new ort.Tensor('float32', plan.t, bins),
         gain: new ort.Tensor('float32', plan.gain, bins),
       };
-      const out = await onDevice(async () => (await session(sampleRate)).run(feeds));
+      const out = await onDevice(plan.graph, async () => (await session(plan.graph, sampleRate)).run(feeds));
       // A copy of its own length: a view would take the graph's whole output across a worker boundary.
       return (out.y.data as Float32Array).slice(0, x.length);
     },
@@ -146,7 +148,11 @@ export async function loadPvDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<PvD
  * for `length` samples.
  */
 export function pvPlan(length: number, sampleRate: number, ratio: number, track: F0Track | undefined, maxSamples: number, p: PvShape): PvPlan {
-  const { fftSize: N, hop: Hs, frames } = p;
+  const { fftSize: N, hop: Hs } = p;
+  const size = p.sizes.find((s) => ratio <= s.maxRatio);
+  const largest = p.sizes[p.sizes.length - 1].maxRatio;
+  if (!size || ratio < 1 / largest) throw new Error(`the phase-vocoder graphs take ratios ${1 / largest}..${largest}, got ${ratio}`);
+  const { frames } = size;
   const half = N >> 1;
   const bins = half + 1;
   const stretched = Math.round(length * ratio);
@@ -213,13 +219,13 @@ export function pvPlan(length: number, sampleRate: number, ratio: number, track:
       gain[b] = loudness;
     }
   }
-  return { pos, ha, length: stretched, base, frac, fc: Math.min(1, 1 / ratio) * p.rolloff, voiced, left, right, last, lo, hi, t, gain };
+  return { graph: `pv_r${size.maxRatio}`, pos, ha, length: stretched, base, frac, fc: Math.min(1, 1 / ratio) * p.rolloff, voiced, left, right, last, lo, hi, t, gain };
 }
 
 /**
  * pitchShift(x, sampleRate, semitones, { method: formant ? 'pv-formant' : 'pv', f0: track }) with the
  * graph run by `device`: one device run per shift. `track` is the f0 the envelope is estimated with
- * (formant only); without one the library's default tracker runs on `x` here, as in pvShift.
+ * (formant only, where it is required: the bench's tracking hands it over).
  */
 export function pvOn(
   device: Pick<PvDevice, 'run'>,
@@ -232,10 +238,7 @@ export function pvOn(
     if (ratio === 1) return new Float32Array(x);
     const { maxSamples, pv } = shapeOf(sampleRate);
     if (x.length > maxSamples) throw new Error(`the phase-vocoder graph takes up to ${maxSamples} samples, got ${x.length}`);
-    if (!(ratio <= pv.maxRatio && ratio >= 1 / pv.maxRatio)) {
-      throw new Error(`the phase-vocoder graph takes ratios ${1 / pv.maxRatio}..${pv.maxRatio}, got ${ratio} (${semitones} semitones)`);
-    }
-    const envelopeTrack = formant ? (track ?? trackF0(x, sampleRate)) : undefined;
-    return device.run(x, sampleRate, pvPlan(x.length, sampleRate, ratio, envelopeTrack, maxSamples, pv));
+    if (formant && !track) throw new Error('pv-formant on the GPU takes its f0 track from the bench; none was passed');
+    return device.run(x, sampleRate, pvPlan(x.length, sampleRate, ratio, formant ? track : undefined, maxSamples, pv));
   };
 }

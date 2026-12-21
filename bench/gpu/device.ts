@@ -31,15 +31,20 @@ export function gpuSession(file: string): Promise<ort.InferenceSession> {
 
 let queue: Promise<unknown> = Promise.resolve();
 let busyMs = 0;
+/** Device time per label, ms, and its runs. */
+const busyByLabel = new Map<string, { ms: number; runs: number }>();
 
-/** Run `work` once everything queued before it has finished. */
-export function onDevice<T>(work: () => Promise<T>): Promise<T> {
+/** Run `work` once everything queued before it has finished; its time counts under `label` (the graph's name). */
+export function onDevice<T>(label: string, work: () => Promise<T>): Promise<T> {
   const result = queue.then(async () => {
     const t0 = performance.now();
     try {
       return await work();
     } finally {
-      busyMs += performance.now() - t0;
+      const ms = performance.now() - t0;
+      busyMs += ms;
+      const b = busyByLabel.get(label) ?? { ms: 0, runs: 0 };
+      busyByLabel.set(label, { ms: b.ms + ms, runs: b.runs + 1 });
     }
   });
   queue = result.catch(() => undefined);
@@ -48,3 +53,7 @@ export function onDevice<T>(work: () => Promise<T>): Promise<T> {
 
 /** Time the device has spent running work so far, seconds. */
 export const deviceSeconds = (): number => busyMs / 1000;
+
+/** Device time so far per label, seconds, and its runs; largest first. */
+export const deviceSecondsByLabel = (): { label: string; seconds: number; runs: number }[] =>
+  [...busyByLabel].map(([label, { ms, runs }]) => ({ label, seconds: ms / 1000, runs })).sort((a, b) => b.seconds - a.seconds);

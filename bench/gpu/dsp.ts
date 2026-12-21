@@ -173,7 +173,7 @@ export async function loadGpuDsp(dir: string = DEFAULT_GRAPH_DIR): Promise<GpuDs
     for (let first = 0; first < rows; first += shape.batch) {
       const count = Math.min(shape.batch, rows - first);
       const feeds = { ...extra, y: padded(y, first, count, n, shape) };
-      collect(await onDevice(async () => (await session(kind, sampleRate)).run(feeds)), count, first);
+      collect(await onDevice(kind, async () => (await session(kind, sampleRate)).run(feeds)), count, first);
     }
   };
 

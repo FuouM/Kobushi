@@ -61,7 +61,7 @@ import { loadUtmos } from './utmos/index.ts';
 import { loadUtmosEncoder } from './utmos/gpu.ts';
 import { cpuScoring, measureTask, type Scoring } from './scoring.ts';
 import { loadGpuDsp } from './gpu/dsp.ts';
-import { deviceSeconds } from './gpu/device.ts';
+import { deviceSeconds, deviceSecondsByLabel } from './gpu/device.ts';
 import { loadGpuWorld } from './gpu/world.ts';
 import { gpuScoring, gpuService, loadDevices, type GpuReply, type GpuRequest } from './gpu/service.ts';
 
@@ -353,6 +353,10 @@ async function main(): Promise<void> {
     `worker time ${minutes(sum((r) => r.seconds))}, ${minutes(sum((r) => r.shiftSeconds))} of it in the shifters` +
       (cfg.device === 'gpu' ? `; the device ran for ${minutes(deviceSeconds())}` : ''),
   );
+  if (cfg.device === 'gpu') {
+    const graphs = deviceSecondsByLabel().map(({ label, seconds, runs }) => `${label} ${minutes(seconds)} (${runs} runs, ${((1000 * seconds) / runs).toFixed(1)} ms each)`);
+    log(`device time by graph: ${graphs.join(', ')}`);
+  }
   log(`wall time ${(wallSeconds / 60).toFixed(1)} min; wrote ${join(outDir, 'report.md')}, results.json, results.csv`);
 }
 

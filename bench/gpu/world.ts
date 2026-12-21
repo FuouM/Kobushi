@@ -158,7 +158,7 @@ export async function loadGpuWorld(dir: string = DEFAULT_GRAPH_DIR): Promise<Gpu
       length: new ort.Tensor('int64', BigInt64Array.of(BigInt(x.length)), []),
       f0: new ort.Tensor('float32', track, [frames]),
     };
-    const { sp, ap } = await onDevice(async () => (await session('analysis', sampleRate)).run(feeds));
+    const { sp, ap } = await onDevice('world_analysis', async () => (await session('analysis', sampleRate)).run(feeds));
     return { sp, ap };
   };
 
@@ -169,7 +169,7 @@ export async function loadGpuWorld(dir: string = DEFAULT_GRAPH_DIR): Promise<Gpu
       const size = rows.length / PULSE_WIDTH;
       const feeds = { ...analysis, noise, pulses: new ort.Tensor('float32', rows, [size, PULSE_WIDTH]) };
       const kind = size === WORLD_PULSES ? 'synth' : 'synth_small';
-      const out = (await onDevice(async () => (await session(kind, sampleRate)).run(feeds))).y.data as Float32Array;
+      const out = (await onDevice(`world_${kind}`, async () => (await session(kind, sampleRate)).run(feeds))).y.data as Float32Array;
       if (y) for (let i = 0; i < length; i++) y[i] += out[i];
       else y = out.subarray(0, length);
     }

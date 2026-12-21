@@ -114,6 +114,8 @@ function worldTables(sampleRate: number, maxSamples: number) {
 
 /** Candidate evaluations per run of the Harvest refinement graph (bench/gpu/harvest.ts makes as many runs as a signal needs). */
 const HARVEST_SLOTS = 8192;
+/** Runs of the Harvest bank graph per signal, each over as many of the channels: the graph's GPU memory goes with its channel count. */
+const HARVEST_GROUPS = 4;
 
 /**
  * Harvest's layout (src/world/harvest.ts harvestGeneralBody with harvestRaw's
@@ -143,47 +145,57 @@ function harvestTables(sampleRate: number, maxSamples: number) {
     /** Frame positions in decimated samples. */
     positions: Array.from({ length: frames }, (_, i) => (i / 1000) * fs),
     slots: HARVEST_SLOTS,
+    groups: HARVEST_GROUPS,
     window,
     /** refinedF0's largest DFT size: its twiddles for every size come from one table of this many points. */
     circle: Math.trunc(Math.pow(2, 2 + Math.trunc(Math.log(window) / kLog2))),
   };
 }
 
-/** The largest pitch ratio the phase-vocoder graphs are sized for (and 1 / it the smallest): an octave either way. */
-const PV_MAX_RATIO = 2;
+/**
+ * The largest pitch ratio of each size of the phase-vocoder graphs: a shift
+ * runs on the smallest that holds its ratio (1 / the last is the smallest
+ * ratio of all). A graph's cost goes with its frames, and a ratio up to 1
+ * stretches no further than the signal.
+ */
+const PV_MAX_RATIOS = [1, 2];
 /** The highest f0 the harmonic envelope's peak search reaches (the SHS tracker's ceiling is 1000 Hz). */
 const PV_F0_CAP = 1200;
 
 /**
  * The phase vocoder's layout (src/phaseVocoder.ts pvShift at its defaults)
- * sized for PV_MAX_RATIO, and the resampler's kernel table.
+ * for each size of PV_MAX_RATIOS, and the resampler's kernel table.
  */
 function pvTables(sampleRate: number, maxSamples: number) {
   const { N, Hs } = frameSizes(sampleRate, {});
   const half = N >> 1;
-  const stretched = Math.round(maxSamples * PV_MAX_RATIO);
   // resampleByStep's defaults.
   const sinc = { halfWidth: 16, beta: 8.6, rolloff: 0.94 };
-  // Input samples the kernel spans either side at the lowest cutoff.
-  const reach = Math.floor(sinc.halfWidth / (sinc.rolloff / PV_MAX_RATIO));
   // harmonicEnvelope's search at the f0 cap: +/- w bins around each predicted harmonic.
   const capBins = (PV_F0_CAP * N) / sampleRate;
   const w = Math.max(1, Math.round(0.3 * capBins));
   return {
     fftSize: N,
     hop: Hs,
-    /** Frames of the longest stretch: pvStretchMapped's K. */
-    frames: Math.ceil((stretched + 2 * half) / Hs) + 1,
-    /** Samples of the longest stretch. */
-    stretched,
-    maxRatio: PV_MAX_RATIO,
+    sizes: PV_MAX_RATIOS.map((maxRatio) => {
+      const stretched = Math.round(maxSamples * maxRatio);
+      // Input samples the kernel spans either side at the size's lowest cutoff, rolloff / maxRatio.
+      const reach = Math.floor(sinc.halfWidth / (sinc.rolloff / maxRatio));
+      return {
+        maxRatio,
+        /** Frames of the longest stretch: pvStretchMapped's K. */
+        frames: Math.ceil((stretched + 2 * half) / Hs) + 1,
+        /** Samples of the longest stretch. */
+        stretched,
+        /** The resampler reads `taps` stretched samples from floor(t) + tapLo on. */
+        tapLo: -reach,
+        taps: 2 * reach + 2,
+      };
+    }),
     window: Array.from(makeWindow('hann', N, true)),
     kernel: Array.from(getKernel(sinc.halfWidth, sinc.beta).table),
     kernelRes: TABLE_RES,
     rolloff: sinc.rolloff,
-    /** The resampler reads `taps` stretched samples from floor(t) + tapLo on. */
-    tapLo: -reach,
-    taps: 2 * reach + 2,
     /** cepstralEnvelope's order for unvoiced frames. */
     cepstralOrder: Math.max(1, Math.min(Math.round(sampleRate / 1000), half - 1)),
     /** The envelope gain's upper clamp, natural log (maxEnvelopeGainDb's default, 40 dB). */
@@ -199,7 +211,7 @@ function pvTables(sampleRate: number, maxSamples: number) {
 /** Samples either side of the signal the harmonic graphs can read (zeros): past the widest whisp frame at its steepest chirp. */
 const HARMONIC_PAD = 8192;
 /** Points (DFT size times frames) per run of a harmonic analysis graph. */
-const HARMONIC_POINTS = 1 << 20;
+const HARMONIC_POINTS = 1 << 18;
 /** The oscillator bank: blocks per run, harmonics per block. */
 const BANK_BLOCKS = 4096;
 const BANK_HARMONICS = 16;

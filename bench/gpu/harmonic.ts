@@ -165,7 +165,7 @@ export async function loadHarmonicDevice(dir: string = DEFAULT_GRAPH_DIR): Promi
       sessions.set(file, (s = gpuSession(file)));
     }
     const loading = s;
-    return onDevice(async () => {
+    return onDevice(name, async () => {
       const session = await loading;
       const out = await session.run(feeds);
       return session.outputNames.map((output) => out[output].data as Float32Array);

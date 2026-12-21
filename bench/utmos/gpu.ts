@@ -15,8 +15,10 @@
  * without it throws at session creation ("backend not found") rather than
  * scoring on the CPU under a GPU label, and one run at a time with the other
  * GPU sessions. ONNX Runtime still places the graph's shape arithmetic on
- * the CPU, as it does for any provider. A batch is `rows` signals of one
- * length, so nothing is padded and each row scores as it would alone.
+ * the CPU, as it does for any provider. The graph has a fixed shape (its
+ * rows, 6 s at 16 kHz); `rows` signals of one length go in as many runs as
+ * they fill, zeros after each signal and its length beside it, and each row
+ * scores as it would alone (export_onnx.py's check 1).
  *
  * The head (BLSTM, projection) is a recurrence, 13 ms per second of audio on
  * one core; DirectML's recurrent kernels are slow to set up and fail on long
@@ -31,7 +33,11 @@
 import { join } from 'node:path';
 import * as ort from 'onnxruntime-node';
 import { DEFAULT_MODEL_DIR } from './index.ts';
+import { frameCount } from './model.ts';
 import { gpuSession, onDevice } from '../gpu/device.ts';
+
+/** Values per frame of the encoder's activations. */
+const WIDTH = 768;
 
 /** The encoder's activations of `rows` signals: rows × frames × width values. */
 export interface Ssl {
@@ -49,10 +55,26 @@ export interface UtmosEncoder {
 
 export async function loadUtmosEncoder(modelDir: string = DEFAULT_MODEL_DIR): Promise<UtmosEncoder> {
   const encoder = await gpuSession(join(modelDir, 'utmos22.encoder.fp16.onnx'));
+  // The graph's fixed shape (export_onnx.py --rows, --samples).
+  const [batch, capacity] = (encoder.inputMetadata[0] as ort.InferenceSession.TensorValueMetadata).shape as number[];
   return {
     async encode(waves16, rows) {
-      const { ssl } = await onDevice(() => encoder.run({ wave16: new ort.Tensor('float32', waves16, [rows, waves16.length / rows]) }));
-      return { data: ssl.data as Float32Array, rows, frames: ssl.dims[1] };
+      const length = waves16.length / rows;
+      if (length > capacity) throw new Error(`the UTMOS encoder takes up to ${capacity} samples at 16 kHz, got ${length}`);
+      const frames = frameCount(length);
+      const data = new Float32Array(rows * frames * WIDTH);
+      for (let first = 0; first < rows; first += batch) {
+        const count = Math.min(batch, rows - first);
+        // Rows of zeros past the signal; the lengths tell the graph where each ends.
+        const wave16 = new Float32Array(batch * capacity);
+        for (let r = 0; r < count; r++) wave16.set(waves16.subarray((first + r) * length, (first + r + 1) * length), r * capacity);
+        const lengths = new ort.Tensor('int64', new BigInt64Array(batch).fill(BigInt(length)), [batch]);
+        const { ssl } = await onDevice('utmos_encoder', () => encoder.run({ wave16: new ort.Tensor('float32', wave16, [batch, capacity]), lengths }));
+        const out = ssl.data as Float32Array;
+        const stride = ssl.dims[1] * WIDTH;
+        for (let r = 0; r < count; r++) data.set(out.subarray(r * stride, r * stride + frames * WIDTH), (first + r) * frames * WIDTH);
+      }
+      return { data, rows, frames };
     },
     close: () => encoder.release(),
   };

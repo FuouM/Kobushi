@@ -8,9 +8,12 @@ DirectML. Shapes are fixed, as in graphs.py: L samples of the decimated
 signal (the bench's longest clip), F frames of 1 ms, 152 channels, M
 candidate evaluations per refinement run.
 
-  harvest_bank_<sr>.onnx     y [1, L], length [] -> raw [channels, F]:
-                             getFilteredSignal, fourZeroCrossings and
-                             f0CandidateContour for every channel. y is the
+  harvest_bank_<sr>.onnx     y [1, L], length [], group [] -> raw
+                             [channels / groups, F]: getFilteredSignal,
+                             fourZeroCrossings and f0CandidateContour for
+                             the channels of one group (the tables' `groups`
+                             runs per signal: the graph's GPU memory goes
+                             with its channel count). y is the
                              library's decimated signal with its mean
                              removed (getWaveformAndSpectrum, on the CPU:
                              the decimator is a recursive filter), zeros
@@ -82,11 +85,14 @@ def band_pass_taps(boundaries, halves, fs: float) -> np.ndarray:
     return taps
 
 
-def bank(g: Graph, y: str, length: str, t: dict) -> str:
-    """Stages 1-2 of harvestGeneralBody after the decimation -> raw [channels, frames]."""
+def bank(g: Graph, y: str, length: str, group: str, t: dict) -> str:
+    """Stages 1-2 of harvestGeneralBody after the decimation, for channel group `group` -> raw [channels / groups, frames]."""
     fs, L, frames = t["fs"], t["samples"], t["frames"]
     boundaries = np.asarray(t["boundaries"])
-    channels = len(boundaries)
+    channels = len(boundaries) // t["groups"]
+    if channels * t["groups"] != len(boundaries):
+        raise ValueError("%d channels do not split into %d groups" % (len(boundaries), t["groups"]))
+    chosen = g.op("Add", [g.mul(group, g.scalar(channels, np.int64)), g.const(np.arange(channels), np.int64)])
     rows = KINDS * channels
     reach = max(t["halves"])
     # A crossing needs a positive sample and then one at or below zero: at most one every two samples.
@@ -95,7 +101,8 @@ def bank(g: Graph, y: str, length: str, t: dict) -> str:
 
     # filtered[n] = sum_i taps[i] * y[n + 1 + i] (the library reads its convolution from half + 1 on).
     padded = g.op("Pad", [g.op("Unsqueeze", [y, g.ints(0)]), g.ints(0, 0, reach - 1, 0, 0, reach + 1)])
-    s = g.op("Squeeze", [g.op("Conv", [padded, g.const(band_pass_taps(boundaries, t["halves"], fs), np.float32)]), g.ints(0)])
+    taps = g.op("Gather", [g.const(band_pass_taps(boundaries, t["halves"], fs), np.float32), chosen], axis=0)
+    s = g.op("Squeeze", [g.op("Conv", [padded, taps]), g.ints(0)])
     # fourZeroCrossings: s and its slope (peaks and dips), each falling through zero and rising through it.
     # The rows are [s falling, slope falling, s rising, slope rising], `channels` of each.
     slope = g.op("Pad", [g.sub(g.slice(s, 1, L, 1), g.slice(s, 0, L - 1, 1)), g.ints(0, 0, 0, 1)])
@@ -161,8 +168,8 @@ def bank(g: Graph, y: str, length: str, t: dict) -> str:
     # and only where every kind has more than two intervals.
     mean = g.mul(g.op("ReduceSum", [g.op("Reshape", [contour, g.ints(KINDS, channels, frames)]), g.ints(0)], keepdims=0), g.scalar(0.25))
     fewest = g.op("ReduceMin", [g.op("Reshape", [total, g.ints(KINDS, channels, 1)])], axes=[0], keepdims=0)
-    upper = g.const(np.minimum(boundaries * 1.1, t["f0Ceil"])[:, None], np.float32)
-    lower = g.const(np.maximum(boundaries * 0.9, t["f0Floor"])[:, None], np.float32)
+    upper = g.op("Gather", [g.const(np.minimum(boundaries * 1.1, t["f0Ceil"])[:, None], np.float32), chosen], axis=0)
+    lower = g.op("Gather", [g.const(np.maximum(boundaries * 0.9, t["f0Floor"])[:, None], np.float32), chosen], axis=0)
     keep = g.op("And", [g.op("And", [g.op("LessOrEqual", [mean, upper]), g.op("GreaterOrEqual", [mean, lower])]),
                         g.op("Greater", [fewest, g.scalar(3.0)])])
     return g.op("Where", [keep, mean, g.scalar(0.0)])
@@ -217,10 +224,10 @@ def build(sr: int, out: str) -> None:
     info = lambda name, kind, shape: h.make_tensor_value_info(name, kind, shape)
 
     g = Graph()
-    raw = bank(g, "y", "length", t)
+    raw = bank(g, "y", "length", "group", t)
     g.save(os.path.join(out, "harvest_bank_%d.onnx" % sr),
-           [info("y", T.FLOAT, [1, L]), info("length", T.INT64, [])],
-           [(raw, "raw", [len(t["boundaries"]), t["frames"]])])
+           [info("y", T.FLOAT, [1, L]), info("length", T.INT64, []), info("group", T.INT64, [])],
+           [(raw, "raw", [len(t["boundaries"]) // t["groups"], t["frames"]])])
 
     g = Graph()
     refined = refine(g, "y", "length", "rows", t)
