@@ -30,6 +30,7 @@ import { expectedTrack, type InputAnalysis, type Scoring } from '../scoring.ts';
 import { utmosInput } from '../utmos/index.ts';
 import { loadUtmosHead, type Ssl, type UtmosEncoder } from '../utmos/gpu.ts';
 import { analysisOf, shsTrackOf, type GpuDsp, type RawAnalysis, type RawShs } from './dsp.ts';
+import { harmonicOn, loadHarmonicDevice, type HarmonicDevice } from './harmonic.ts';
 import { harvestOn, loadHarvestDevice, type HarvestDevice } from './harvest.ts';
 import { loadPvDevice, pvOn, type PvDevice } from './pv.ts';
 import { worldPlan, type GpuWorld, type WorldAnalysis, type WorldPlan } from './world.ts';
@@ -38,9 +39,10 @@ import { worldPlan, type GpuWorld, type WorldAnalysis, type WorldPlan } from './
 export interface Devices {
   harvest: HarvestDevice;
   pv: PvDevice;
+  harmonic: HarmonicDevice;
 }
 
-export const loadDevices = async (): Promise<Devices> => ({ harvest: await loadHarvestDevice(), pv: await loadPvDevice() });
+export const loadDevices = async (): Promise<Devices> => ({ harvest: await loadHarvestDevice(), pv: await loadPvDevice(), harmonic: await loadHarmonicDevice() });
 
 interface InputRequest {
   kind: 'input';
@@ -268,10 +270,18 @@ export function gpuScoring(
     return ask<Float32Array>({ kind: 'world', sampleRate, signal: s.signal, x, plan: worldPlan(x, sampleRate, await s.f0, Math.pow(2, semitones / 12)) });
   };
   const pv = pvOn(remote('pv'));
+  const harmonic = harmonicOn(remote('harmonic'));
+  /** whisp and hnm track with SHS (PitchShifter.tracker): the bench's tracking hands every shift its input's track. */
+  const tracked = (id: string, f0: F0Track | undefined): F0Track => {
+    if (!f0) throw new Error(`${id} on the GPU takes its f0 track from the bench's tracking; none was passed`);
+    return f0;
+  };
   const shifts: Record<string, PitchShifter['shift']> = {
     world: worldShift,
     pv: (x, sampleRate, semitones) => pv(x, sampleRate, semitones, false),
     'pv-formant': (x, sampleRate, semitones, f0) => pv(x, sampleRate, semitones, true, f0),
+    whisp: (x, sampleRate, semitones, f0) => harmonic.whisp(x, sampleRate, semitones, tracked('whisp', f0)),
+    hnm: (x, sampleRate, semitones, f0) => harmonic.hnm(x, sampleRate, semitones, tracked('hnm', f0)),
   };
   const onReply = (reply: GpuReply): void => {
     const w = waiting.get(reply.gpuReply)!;

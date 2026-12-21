@@ -137,7 +137,8 @@ const TWO_PI = 2 * Math.PI;
 /** Cepstral grid for the minimum-phase envelope. */
 const MP_SIZE = 1024;
 
-interface Frame {
+/** One analysed frame (exported for bench/gpu/harmonic.ts). */
+export interface Frame {
   voiced: boolean;
   /** Refined f0, Hz. */
   f0: number;
@@ -149,7 +150,7 @@ interface Frame {
   gain: Float64Array;
 }
 
-interface Analysis {
+export interface Analysis {
   amp: Float64Array;
   phase: Float64Array;
   gain: Float64Array;
@@ -182,7 +183,8 @@ function chirpTime(u: number, f0: number, alpha: number): number {
   return (2 * u) / (f0 + Math.sqrt(Math.max(disc, 1e-6 * f0 * f0)));
 }
 
-function analyseFrame(
+/** One frame's harmonics in the chirp-warped grid (exported for bench/gpu/check-harmonic.ts). */
+export function analyseFrame(
   x: Float32Array,
   sr: number,
   centre: number,
@@ -257,7 +259,7 @@ function analyseFrame(
 }
 
 /** f0 slope (Hz/s) around `centre` from a per-sample f0 (0 = unvoiced). */
-function slopeAt(f0s: Float32Array, centre: number, span: number, sr: number): number {
+export function slopeAt(f0s: Float32Array, centre: number, span: number, sr: number): number {
   const n = f0s.length;
   const a = Math.max(0, Math.round(centre - span / 2));
   const b = Math.min(n - 1, Math.round(centre + span / 2));
@@ -271,7 +273,7 @@ function slopeAt(f0s: Float32Array, centre: number, span: number, sr: number): n
 }
 
 /** Keep the chirp's f0 above half (and below 1.5×) its centre value across the window. */
-function clampSlope(alpha: number, f0: number, P: number): number {
+export function clampSlope(alpha: number, f0: number, P: number): number {
   const halfWin = P / (2 * f0);
   const lim = (0.3 * f0) / halfWin;
   return Math.max(-lim, Math.min(lim, alpha));
@@ -329,7 +331,7 @@ function analyse(x: Float32Array, sr: number, f0Track: F0Track, opts: Required<O
  * voiced frame on one side only, a straight line from that frame. `active`
  * marks samples within (or next to) a voiced frame.
  */
-function fundamentalPhase(frames: Frame[], hop: number, n: number, sr: number): { phi: Float64Array; active: Uint8Array } {
+export function fundamentalPhase(frames: Frame[], hop: number, n: number, sr: number): { phi: Float64Array; active: Uint8Array } {
   const phi = new Float64Array(n);
   const active = new Uint8Array(n);
   let anchor = 0; // unwrapped phase at the left frame of the current voiced segment
@@ -446,7 +448,7 @@ function synthesise(sf: SynthFrame[], phi: Float64Array, active: Uint8Array, hop
 }
 
 /** Log-amplitude harmonic envelope (linear in frequency) and its voicing gain at `hz`. */
-function envelopeAt(fr: Frame, hz: number): { logA: number; g: number } {
+export function envelopeAt(fr: Frame, hz: number): { logA: number; g: number } {
   const K = fr.amp.length;
   const pos = hz / fr.f0 - 1; // harmonic index (0-based, fractional)
   if (pos <= 0) return { logA: Math.log(fr.amp[0] + 1e-12), g: fr.gain[0] };

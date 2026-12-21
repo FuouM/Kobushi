@@ -196,6 +196,61 @@ function pvTables(sampleRate: number, maxSamples: number) {
   };
 }
 
+/** Samples either side of the signal the harmonic graphs can read (zeros): past the widest whisp frame at its steepest chirp. */
+const HARMONIC_PAD = 8192;
+/** Points (DFT size times frames) per run of a harmonic analysis graph. */
+const HARMONIC_POINTS = 1 << 20;
+/** The oscillator bank: blocks per run, harmonics per block. */
+const BANK_BLOCKS = 4096;
+const BANK_HARMONICS = 16;
+/** hnm's residual re-timing: grains per signal, and grains that can cover one sample. */
+const RETIME_MARKS = 16384;
+const RETIME_SLOTS = 16;
+
+/**
+ * The layout of the whisp and hnm graphs (src/whisp.ts, src/hnm.ts at their
+ * defaults): frames are grouped in classes by their DFT size, each class a
+ * graph of `rows` frames per run.
+ */
+function harmonicTables(sampleRate: number, maxSamples: number) {
+  // Both methods' hopSeconds default.
+  const hop = Math.max(1, Math.round(0.005 * sampleRate));
+  // whisp.ts analyseFrame: resampleAt(..., { halfWidth: 8 }) with resampleAt's other defaults; `periods` = 8.
+  const sinc = { halfWidth: 8, beta: 8.6, rolloff: 0.94 };
+  const periods = 8;
+  // clampSlope keeps the chirp's f0 above sqrt(1 - 0.6) of its centre value, so a step is at most 1 / that.
+  const reach = sinc.halfWidth / (sinc.rolloff * Math.sqrt(0.4));
+  // hnm.ts analyse: `periods` = 4, the DFT is nextPowerOfTwo(2 len), the band of a harmonic is under 16 bins wide.
+  const hnmSizes = [1024, 2048, 4096, 8192];
+  return {
+    hop,
+    /** Stretches of `hop` samples between frame centres. */
+    segments: Math.ceil(maxSamples / hop),
+    pad: HARMONIC_PAD,
+    whisp: {
+      periods,
+      /** whisp.ts analyse's frame count at the longest signal. */
+      frames: Math.floor((maxSamples - 1) / hop) + 2,
+      /** Samples per period of the f0 refinement pass (frames above sampleRate / 64 Hz use half of it). */
+      coarse: 128,
+      /** Samples per period S of the final pass; a frame is periods * S points. The first class also takes S / 2. */
+      classes: [128, 256, 512, 1024].map((size) => ({ size, rows: HARMONIC_POINTS / (periods * size) })),
+      kernel: Array.from(getKernel(sinc.halfWidth, sinc.beta).table),
+      kernelRes: TABLE_RES,
+      rolloff: sinc.rolloff,
+      /** Input samples one output sample reads at the lowest cutoff, rounded up to groups of 7. */
+      taps: 7 * Math.ceil((Math.floor(2 * reach) + 1) / 7),
+    },
+    hnm: {
+      /** DFT size N; the first class also takes the smaller sizes. `harmonics`: the most a frame of the class can have. */
+      classes: hnmSizes.map((size) => ({ size, rows: HARMONIC_POINTS / size, harmonics: Math.floor((0.45 * (size / 2 - 0.5)) / 4 - 0.5) })),
+      bandBins: 16,
+    },
+    bank: { blocks: BANK_BLOCKS, harmonics: BANK_HARMONICS },
+    retime: { marks: RETIME_MARKS, slots: RETIME_SLOTS },
+  };
+}
+
 const args = process.argv.slice(2);
 const opt = (name: string, def: string): string => {
   const i = args.indexOf(name);
@@ -214,6 +269,7 @@ for (const sampleRate of opt('--rates', '44100,48000').split(',').map(Number)) {
     world: worldTables(sampleRate, maxSamples),
     harvest: harvestTables(sampleRate, maxSamples),
     pv: pvTables(sampleRate, maxSamples),
+    harmonic: harmonicTables(sampleRate, maxSamples),
   };
   writeFileSync(file, JSON.stringify(tables));
   const r = tables.shs.resample;

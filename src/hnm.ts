@@ -82,14 +82,15 @@ export interface HnmOptions {
   residual?: 'pitch-sync' | 'keep';
 }
 
-interface AnalysisConfig {
+export interface AnalysisConfig {
   periods: number;
   voicingRatio: number;
   maxVoicedFrequency: number;
   voicingMisses: number;
 }
 
-interface Frame {
+/** One analysed frame (exported for bench/gpu/harmonic.ts). */
+export interface Frame {
   f0: number;
   /** Harmonic amplitudes / phases, k = 1..K (index k − 1); K = 0 when unvoiced. */
   amp: Float64Array;
@@ -98,7 +99,8 @@ interface Frame {
 
 const TWO_PI = 2 * Math.PI;
 
-function analyse(x: Float32Array, sr: number, centre: number, f0: number, opts: AnalysisConfig): Frame {
+/** One voiced frame's harmonics up to its maximum voiced frequency (exported for bench/gpu/check-harmonic.ts). */
+export function analyse(x: Float32Array, sr: number, centre: number, f0: number, opts: AnalysisConfig): Frame {
   const len = Math.max(16, Math.round((opts.periods * sr) / f0)) | 1;
   const half = len >> 1;
   const w = hann(len, false);
@@ -169,7 +171,7 @@ function analyse(x: Float32Array, sr: number, centre: number, f0: number, opts: 
 }
 
 /** Log-amplitude of the frame's harmonic envelope at frequency f (−∞ above the last harmonic). */
-function envelopeAt(fr: Frame, f: number): number {
+export function envelopeAt(fr: Frame, f: number): number {
   const K = fr.amp.length;
   if (K === 0) return -Infinity;
   const pos = f / fr.f0;
