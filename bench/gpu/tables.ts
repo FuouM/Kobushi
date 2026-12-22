@@ -24,6 +24,7 @@ import { GRAIN_PHASES, GRAIN_TAPS, sincTable } from '../../src/psola.ts';
 import { getKernel, TABLE_RES } from '../../src/resample.ts';
 import { wsolaLayout } from '../../src/wsola.ts';
 import { shsGrid, shsSumMatrix } from '../../src/shs.ts';
+import { signalsmithLayout } from '../../src/signalsmith.ts';
 import { makeWindow } from '../../src/windows.ts';
 import { getFFTSizeForCheapTrick } from '../../src/world/cheaptrick.ts';
 import { d4cLayout } from '../../src/world/d4c.ts';
@@ -227,6 +228,18 @@ function psolaTables() {
   return { ...PSOLA_LAYOUT, taps: GRAIN_TAPS, phases: GRAIN_PHASES, interpolator: Array.from(sincTable()) };
 }
 
+/**
+ * Signalsmith Stretch's layout (src/signalsmith.ts at the bench's options)
+ * for the longest clip: the blocks from the library's first, -ceil(B / H),
+ * to its last, ceil((n + B) / H).
+ */
+function signalsmithTables(sampleRate: number, maxSamples: number) {
+  const { block, interval, fftSize, window, peak, longStep, slew } = signalsmithLayout(sampleRate);
+  const firstBlock = -Math.ceil(block / interval);
+  const lastBlock = Math.ceil((maxSamples + block) / interval);
+  return { blockSize: block, interval, fftSize, window: Array.from(window), peak, longStep, slew, firstBlock, blocks: lastBlock - firstBlock + 1 };
+}
+
 /** Frames per run of the WSOLA coarse-search graph. */
 const WSOLA_CHUNK = 32;
 
@@ -352,6 +365,7 @@ for (const sampleRate of opt('--rates', '44100,48000').split(',').map(Number)) {
     pv: pvLayout,
     wsola: wsolaTables(sampleRate, maxSamples, pvLayout.sizes),
     psola: psolaTables(),
+    signalsmith: signalsmithTables(sampleRate, maxSamples),
     /** LPC's layout (src/lpc.ts lpcShift at its defaults) for the longest clip: the inverse filter's coefficient blocks. */
     lpc: lpcLayout(maxSamples, sampleRate),
     harmonic: harmonicTables(sampleRate, maxSamples),

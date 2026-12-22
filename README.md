@@ -707,11 +707,15 @@ On the GPU, the bench runs:
   from mark to mark, on the CPU; the overlap-add on the GPU) and `lpc`
   (the inverse filter and the residual's overlap-add on the GPU; the
   all-pole models, which float32 moves by up to −25 dB at sharp formants,
-  and the synthesis filter, a recursion from sample to sample, on the CPU).
+  and the synthesis filter, a recursion from sample to sample, on the CPU)
+  and `signalsmith` (the spectra, peaks, band map, formant envelope and the
+  prediction's inputs, and the synthesis, on the GPU; the phase prediction,
+  a chain from band to band and from block to block, on the CPU).
 
-`signalsmith` still runs on the CPU.
 Each graph is the float32 transcription of the library's code, and a check
-script per part compares the two on real clips.
+script per part compares the two on real clips. Signalsmith's own output
+moves by as much as −12 dB when its input moves by float32's resolution,
+so its check compares spectra against that spread instead of waveforms.
 
 The graphs are built locally (`.scratch/models/`, not in the repository), in
 this order, with a Python that has `torch`, `onnx`, `onnxruntime`, `numpy`
@@ -727,6 +731,7 @@ python -B bench/gpu/pghi_graphs.py       # pghi
 python -B bench/gpu/wsola_graphs.py      # wsola
 python -B bench/gpu/psola_graphs.py      # psola, lpc's residual
 python -B bench/gpu/lpc_graphs.py        # lpc
+python -B bench/gpu/signalsmith_graphs.py   # signalsmith
 python -B bench/gpu/harmonic_graphs.py   # whisp, hnm
 python -B bench/utmos/export_onnx.py     # UTMOS encoder + head; needs .scratch/SpeechMOS and bench/utmos/fetch.ts
 ```
@@ -742,6 +747,7 @@ python -B bench/utmos/export_onnx.py     # UTMOS encoder + head; needs .scratch/
 | wsola | `bench/gpu/check-wsola.ts` |
 | psola | `bench/gpu/check-psola.ts` |
 | lpc | `bench/gpu/check-lpc.ts` |
+| signalsmith | `bench/gpu/check-signalsmith.ts` |
 | UTMOS | `bench/utmos/gpu-check.ts` |
 
 Run each script with `node --experimental-strip-types --no-warnings`.
