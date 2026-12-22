@@ -33,6 +33,7 @@
 import { f0PerSample, type F0Track } from './yin.ts';
 import { trackF0 } from './f0.ts';
 import { taper, type WindowShape } from './windows.ts';
+import { withArena, type Arena, type Block32 } from './wasm/signal.ts';
 
 export interface PsolaOptions {
   /** Precomputed f0 track (frame-based). If omitted, the default tracker (`trackF0`) runs on the input. */
@@ -200,6 +201,11 @@ export function findPitchMarks(
  * 1.7 % → 0.9 %, the input's own 0.85 %).
  */
 function alignMarks(x: Float32Array, marks: PitchMarks, search: number): void {
+  withArena((m) => alignMarksIn(m, m.f32(x), marks, search));
+}
+
+function alignMarksIn(m: Arena, loaded: Block32, marks: PitchMarks, search: number): void {
+  const x = loaded.data;
   const P = marks.positions;
   const V = marks.voiced;
   const L = x.length;
@@ -212,17 +218,15 @@ function alignMarks(x: Float32Array, marks: PitchMarks, search: number): void {
     const lo = Math.max(a + 1, half, P[k] - maxLag);
     const hi = Math.min(L - 1 - half, P[k] + maxLag);
     if (a - half < 0 || lo > hi) continue;
-    let ea = 0;
-    for (let j = -half; j <= half; j++) ea += x[a + j] * x[a + j];
+    const len = 2 * half + 1;
+    const ea = m.dot32(loaded, a - half, loaded, a - half, len);
     // Energy of the candidate period, slid by one sample per lag.
-    let eb = 0;
-    for (let j = -half; j <= half; j++) eb += x[lo + j] * x[lo + j];
+    let eb = m.dot32(loaded, lo - half, loaded, lo - half, len);
     let best = P[k];
     let bestR = -Infinity;
     for (let b = lo; b <= hi; b++) {
       if (b > lo) eb += x[b + half] * x[b + half] - x[b - half - 1] * x[b - half - 1];
-      let c = 0;
-      for (let j = -half; j <= half; j++) c += x[a + j] * x[b + j];
+      const c = m.dot32(loaded, a - half, loaded, b - half, len);
       const r = c / Math.sqrt(ea * Math.max(0, eb) + 1e-20);
       if (r > bestR) {
         bestR = r;

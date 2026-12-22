@@ -12,7 +12,7 @@ import { kernelModuleBytes } from './kernels.ts';
 
 // The lib target is plain ES2022, which has no WebAssembly typings; declare
 // the few members used here (module-scoped, so it can't clash with lib.dom).
-interface WasmMemory {
+export interface WasmMemory {
   readonly buffer: ArrayBuffer;
   grow(pages: number): number;
 }
@@ -41,16 +41,22 @@ let u32: Uint32Array = new Uint32Array(0);
 /** End of the permanent area (tables); scratch space starts here. */
 let top = 64;
 
+/** A module (importing only `env.memory`) on a new memory of `pages` pages; throws where SIMD is missing. */
+export function instantiate<T>(bytes: Uint8Array<ArrayBuffer>, pages: number): { exports: T; memory: WasmMemory } {
+  if (typeof WebAssembly !== 'object') throw new Error('WebAssembly is not available');
+  if (!WebAssembly.validate(bytes)) throw new Error('WebAssembly SIMD is not supported');
+  const memory = new WebAssembly.Memory({ initial: pages });
+  const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env: { memory } });
+  return { exports: inst.exports as T, memory };
+}
+
 function load(): Kernels | null {
   if (loaded !== undefined) return loaded;
   loaded = null;
   try {
-    if (typeof WebAssembly !== 'object') throw new Error('WebAssembly is not available');
-    const bytes = kernelModuleBytes();
-    if (!WebAssembly.validate(bytes)) throw new Error('WebAssembly SIMD is not supported');
-    memory = new WebAssembly.Memory({ initial: 16 });
-    const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env: { memory } });
-    loaded = inst.exports as unknown as Kernels;
+    const inst = instantiate<Kernels>(kernelModuleBytes(), 16);
+    memory = inst.memory;
+    loaded = inst.exports;
     views();
   } catch (e) {
     loadError = e;

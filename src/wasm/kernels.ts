@@ -11,7 +11,9 @@
  *   axpy(y, x, a, n)                 y[i] += a·x[i]
  *   matmul(out, a, b, M, K, N)       out[M×N] += a[M×K]·b[K×N], skipping a = 0
  *
- * Pointers are byte offsets into the imported memory.
+ * Pointers are byte offsets into the imported memory. The signal kernels
+ * (correlation, sinc interpolation, harmonic oscillator bank) are a second
+ * module with its own memory; signal.ts holds their JavaScript counterparts.
  */
 
 import { Body, encodeModule, F64, I32, V128 } from './emit.ts';
@@ -248,4 +250,185 @@ function matmulKernel(): Body {
 /** The kernel module's bytes (a few KB, built once). */
 export function kernelModuleBytes(): Uint8Array<ArrayBuffer> {
   return encodeModule({ fft: fftSplitKernel(), axpy: axpyKernel(), matmul: matmulKernel() });
+}
+
+/**
+ * Sum of products of two vectors, four lanes: Σ a[i]·b[i], tail in lane 0,
+ * result (l0 + l2) + (l1 + l3). f32 inputs are widened to f64 first.
+ */
+function dotKernel(wide: boolean): Body {
+  // params: a, b, n → f64
+  const b = new Body([I32, I32, I32], [F64]);
+  const [A, B, N] = [0, 1, 2];
+  const [i, end] = [b.local(I32), b.local(I32)];
+  const [s0, s1] = [b.local(V128), b.local(V128)];
+  const tail = b.local(F64);
+  const w = wide ? 8 : 4;
+  const ld = (off: number) => (wide ? b.v128Load(off) : b.f32x2LoadPromote(off));
+  b.get(N).i32(-4).and().set(end);
+  loopRange(b, i, () => b.i32(0), () => b.get(end), () => b.i32(4), () => {
+    b.get(s0).get(A); ld(0); b.get(B); ld(0); b.vMul().vAdd().set(s0);
+    b.get(s1).get(A); ld(2 * w); b.get(B); ld(2 * w); b.vMul().vAdd().set(s1);
+    b.get(A).i32(4 * w).add().set(A);
+    b.get(B).i32(4 * w).add().set(B);
+  });
+  b.get(s0).f64Lane(0).set(tail);
+  loopRange(b, i, () => b.get(end), () => b.get(N), () => b.i32(1), () => {
+    const one = (p: number) => (wide ? b.get(p).f64Load() : b.get(p).f32LoadPromote());
+    b.get(tail); one(A); one(B); b.f64Mul().f64Add().set(tail);
+    b.get(A).i32(w).add().set(A);
+    b.get(B).i32(w).add().set(B);
+  });
+  b.get(tail).get(s1).f64Lane(0).f64Add();
+  b.get(s0).f64Lane(1).get(s1).f64Lane(1).f64Add().f64Add();
+  return b;
+}
+
+/**
+ * Windowed-sinc interpolation of x (f32, length L) at positions tau[0..n)
+ * with the kernel tabulated at `res` points per zero crossing. Cutoff `fc`,
+ * or, when fc is 0, min(1, 1/(tau[i+1] − tau[i]))·rolloff.
+ */
+function sincKernel(): Body {
+  // params: out (f32), x (f32), L, table (f32), tau (f64), n, halfWidth, fc, rolloff, res
+  const b = new Body([I32, I32, I32, I32, I32, I32, F64, F64, F64, F64]);
+  const [OUT, X, L, TABLE, TAU, N, HW, FC, ROLL, RES] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+  const [i, k, hi, end, px, p0, p1] = Array.from({ length: 7 }, () => b.local(I32));
+  const [t, fc, reach, tail] = Array.from({ length: 4 }, () => b.local(F64));
+  const [s0, s1, tv, sv, v, vi, a0, a1, lo] = Array.from({ length: 9 }, () => b.local(V128));
+  /** Weights of taps k + off, k + off + 1, times the samples, added to `acc`. */
+  const pair = (off: number, acc: number, single: boolean) => {
+    b.get(tv).get(k).i32(off).add().f64ConvertI32S().splat().v128Const(0, 1).vAdd().vSub().vAbs().get(sv).vMul().set(v);
+    b.get(v).vTruncU().set(vi);
+    b.get(TABLE).get(vi).i32Lane(0).i32(2).shl().add().set(p0);
+    b.get(p0).f32x2LoadPromote().set(a0);
+    if (single) {
+      // One tap: lane 0 only.
+      b.get(tail).get(px).f32LoadPromote();
+      b.get(a0).f64Lane(0);
+      b.get(v).get(vi).vConvertU().vSub().f64Lane(0);
+      b.get(a0).f64Lane(1).get(a0).f64Lane(0).f64Sub().f64Mul().f64Add().f64Mul().f64Add().set(tail);
+      return;
+    }
+    b.get(TABLE).get(vi).i32Lane(1).i32(2).shl().add().set(p1);
+    b.get(p1).f32x2LoadPromote().set(a1);
+    b.get(a0).get(a1).zipLo().set(lo);
+    b.get(acc).get(px).f32x2LoadPromote(4 * off);
+    b.get(lo).get(v).get(vi).vConvertU().vSub();
+    b.get(a0).get(a1).zipHi().get(lo).vSub().vMul().vAdd().vMul().vAdd().set(acc);
+  };
+  loopRange(b, i, () => b.i32(0), () => b.get(N), () => b.i32(1), () => {
+    b.get(TAU).f64Load().set(t);
+    b.get(FC).set(fc);
+    b.get(FC).f64(0).f64Eq().if(() => {
+      b.f64(1).f64(1).get(TAU).f64Load(8).get(t).f64Sub().f64Div().f64Min().get(ROLL).f64Mul().set(fc);
+    });
+    b.get(HW).get(fc).f64Div().set(reach);
+    b.get(t).get(reach).f64Sub().f64Ceil().i32TruncSatF64S().set(k);
+    b.get(k).i32(0).ltS().if(() => b.i32(0).set(k));
+    b.get(t).get(reach).f64Add().f64Floor().i32TruncSatF64S().i32(1).add().set(hi);
+    b.get(hi).get(L).gtS().if(() => b.get(L).set(hi));
+    b.f64(0).set(tail);
+    b.get(k).get(hi).ltS().if(() => {
+      b.get(t).splat().set(tv);
+      b.get(fc).get(RES).f64Mul().splat().set(sv);
+      b.v128Const(0, 0).set(s0);
+      b.v128Const(0, 0).set(s1);
+      b.get(X).get(k).i32(2).shl().add().set(px);
+      b.get(k).get(hi).get(k).sub().i32(-4).and().add().set(end);
+      loopRange(b, k, () => b.get(k), () => b.get(end), () => b.i32(4), () => {
+        pair(0, s0, false);
+        pair(2, s1, false);
+        b.get(px).i32(16).add().set(px);
+      });
+      b.get(s0).f64Lane(0).set(tail);
+      loopRange(b, k, () => b.get(k), () => b.get(hi), () => b.i32(1), () => {
+        pair(0, s0, true);
+        b.get(px).i32(4).add().set(px);
+      });
+      b.get(tail).get(s1).f64Lane(0).f64Add();
+      b.get(s0).f64Lane(1).get(s1).f64Lane(1).f64Add().f64Add().set(tail);
+    });
+    b.get(OUT).get(tail).get(fc).f64Mul().f32DemoteF64().f32Store();
+    b.get(OUT).i32(4).add().set(OUT);
+    b.get(TAU).i32(8).add().set(TAU);
+  });
+  return b;
+}
+
+/**
+ * Harmonic oscillator bank over one frame of n samples. `state` holds six
+ * f64 rows of `stride` values, one value per harmonic k = 1..K (K a multiple
+ * of 4): amplitude, amplitude step, e^{iψ} (re, im) and its rotation per
+ * sample (re, im). out[s] = Σ_k (a_k + s·da_k)·cos(k·φ_s + ψ_k(s)), with
+ * cos φ_s, sin φ_s given in c1, s1. e^{ikφ} runs in steps of four harmonics.
+ */
+function bankKernel(): Body {
+  // params: out (f64), c1, s1 (f64), n, state, stride, K
+  const b = new Body([I32, I32, I32, I32, I32, I32, I32]);
+  const [OUT, C1, S1, N, STATE, STRIDE, K] = [0, 1, 2, 3, 4, 5, 6];
+  const [s, k, row] = [b.local(I32), b.local(I32), b.local(I32)];
+  const ptr = Array.from({ length: 6 }, () => b.local(I32));
+  const [c, d, c2, d2, c3, d3] = Array.from({ length: 6 }, () => b.local(F64));
+  const [t, z4r, z4i, acc0, acc1, er, ei, rr, ri, tmp] = Array.from({ length: 10 }, () => b.local(V128));
+  const ph = [
+    [b.local(V128), b.local(V128)],
+    [b.local(V128), b.local(V128)],
+  ];
+  // (x + iy)·(c + id) into (p, q), scalar.
+  const cmul = (p: number, q: number, x: number, y: number) => {
+    b.get(x).get(c).f64Mul().get(y).get(d).f64Mul().f64Sub();
+    b.get(x).get(d).f64Mul().get(y).get(c).f64Mul().f64Add();
+    b.set(q).set(p);
+  };
+  b.get(STRIDE).i32(3).shl().set(row);
+  loopRange(b, s, () => b.i32(0), () => b.get(N), () => b.i32(1), () => {
+    b.get(C1).f64Load().set(c);
+    b.get(S1).f64Load().set(d);
+    cmul(c2, d2, c, d);
+    cmul(c3, d3, c2, d2);
+    b.get(c).splat().get(c2).splat().zipLo().set(ph[0][0]);
+    b.get(d).splat().get(d2).splat().zipLo().set(ph[0][1]);
+    // z⁴ = z³·z, reusing (c2, d2).
+    cmul(c2, d2, c3, d3);
+    b.get(c3).splat().get(c2).splat().zipLo().set(ph[1][0]);
+    b.get(d3).splat().get(d2).splat().zipLo().set(ph[1][1]);
+    b.get(c2).splat().set(z4r);
+    b.get(d2).splat().set(z4i);
+    b.get(s).f64ConvertI32S().splat().set(t);
+    b.v128Const(0, 0).set(acc0);
+    b.v128Const(0, 0).set(acc1);
+    b.get(STATE).set(ptr[0]);
+    for (let r = 1; r < 6; r++) b.get(ptr[r - 1]).get(row).add().set(ptr[r]);
+    loopRange(b, k, () => b.i32(0), () => b.get(K), () => b.i32(4), () => {
+      for (const h of [0, 1] as const) {
+        const [kr, ki] = ph[h];
+        const off = 16 * h;
+        const acc = h ? acc1 : acc0;
+        b.get(ptr[2]).v128Load(off).set(er);
+        b.get(ptr[3]).v128Load(off).set(ei);
+        b.get(ptr[4]).v128Load(off).set(rr);
+        b.get(ptr[5]).v128Load(off).set(ri);
+        b.get(acc);
+        b.get(ptr[0]).v128Load(off).get(ptr[1]).v128Load(off).get(t).vMul().vAdd();
+        b.get(kr).get(er).vMul().get(ki).get(ei).vMul().vSub().vMul().vAdd().set(acc);
+        b.get(ptr[2]).get(er).get(rr).vMul().get(ei).get(ri).vMul().vSub().v128Store(off);
+        b.get(ptr[3]).get(er).get(ri).vMul().get(ei).get(rr).vMul().vAdd().v128Store(off);
+        b.get(kr).get(z4r).vMul().get(ki).get(z4i).vMul().vSub().set(tmp);
+        b.get(kr).get(z4i).vMul().get(ki).get(z4r).vMul().vAdd().set(ki);
+        b.get(tmp).set(kr);
+      }
+      for (let r = 0; r < 6; r++) b.get(ptr[r]).i32(32).add().set(ptr[r]);
+    });
+    b.get(OUT);
+    b.get(acc0).get(acc1).vAdd().set(tmp);
+    b.get(tmp).f64Lane(0).get(tmp).f64Lane(1).f64Add().f64Store();
+    for (const p of [OUT, C1, S1]) b.get(p).i32(8).add().set(p);
+  });
+  return b;
+}
+
+/** The signal module's bytes. */
+export function signalModuleBytes(): Uint8Array<ArrayBuffer> {
+  return encodeModule({ dot32: dotKernel(false), dot64: dotKernel(true), sinc: sincKernel(), bank: bankKernel() });
 }

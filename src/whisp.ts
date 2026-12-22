@@ -82,9 +82,11 @@
  *     ch. 13 (cepstrum, minimum phase), 2010.
  */
 
-import { getFFT, nextPowerOfTwo, princArg } from './fft.ts';
-import { resampleAt } from './resample.ts';
+import { getFFT, hann, nextPowerOfTwo, princArg } from './fft.ts';
+import { harmonicSum, type HarmonicFrame } from './oscillators.ts';
+import { SincReader } from './resample.ts';
 import { retimeResidual } from './retime.ts';
+import { withArena } from './wasm/signal.ts';
 import { f0PerSample, type F0Track } from './yin.ts';
 
 export interface WhispOptions {
@@ -183,7 +185,24 @@ function chirpTime(u: number, f0: number, alpha: number): number {
   return (2 * u) / (f0 + Math.sqrt(Math.max(disc, 1e-6 * f0 * f0)));
 }
 
-/** One frame's harmonics in the chirp-warped grid (exported for bench/gpu/check-harmonic.ts). */
+/** Sinc half-width of the warped reads, zero crossings. */
+const READ = { halfWidth: 8 };
+/** Lowest f0 analysed, Hz. */
+const MIN_F0 = 40;
+
+const windows = new Map<number, Float64Array>();
+/** Periodic Hann window, cached (a few power-of-two sizes). */
+function warpedWindow(M: number): Float64Array {
+  let w = windows.get(M);
+  if (!w) windows.set(M, (w = hann(M)));
+  return w;
+}
+
+/**
+ * One frame's harmonics in the chirp-warped grid (exported for
+ * bench/gpu/check-harmonic.ts). `reader`: x already loaded, with room for a
+ * window of P periods; without it x is loaded for this call.
+ */
 export function analyseFrame(
   x: Float32Array,
   sr: number,
@@ -193,24 +212,28 @@ export function analyseFrame(
   P: number,
   maxHz: number,
   coarse = false,
+  reader?: SincReader,
 ): Analysis {
   // Samples per warped period: enough for every harmonic below Nyquist; the
   // coarse pass (f0 refinement, harmonics ≤ 16 only) uses at most 128 and
   // cubic interpolation.
   const S = coarse ? Math.min(128, nextPowerOfTwo(Math.ceil(sr / f0))) : nextPowerOfTwo(Math.ceil(sr / f0));
   const M = P * S;
-  let seg: Float32Array;
-  if (coarse) {
-    seg = new Float32Array(M);
-    for (let j = 0; j < M; j++) seg[j] = cubicAt(x, centre + sr * chirpTime((j - M / 2) / S, f0, alpha));
-  } else {
-    const tau = new Float64Array(M + 1);
-    for (let j = 0; j <= M; j++) tau[j] = centre + sr * chirpTime((j - M / 2) / S, f0, alpha);
-    seg = resampleAt(x, tau, M, { halfWidth: 8 });
+  if (!coarse && !reader) {
+    return withArena((a) => analyseFrame(x, sr, centre, f0, alpha, P, maxHz, false, new SincReader(a, x, M, READ)));
   }
   const re = new Float64Array(M);
   const im = new Float64Array(M);
-  for (let j = 0; j < M; j++) re[j] = seg[j] * (0.5 - 0.5 * Math.cos((TWO_PI * j) / M));
+  const win = warpedWindow(M);
+  if (coarse) {
+    for (let j = 0; j < M; j++) re[j] = win[j] * Math.fround(cubicAt(x, centre + sr * chirpTime((j - M / 2) / S, f0, alpha)));
+  } else {
+    const tau = reader!.tau.data;
+    for (let j = 0; j <= M; j++) tau[j] = centre + sr * chirpTime((j - M / 2) / S, f0, alpha);
+    reader!.read(M);
+    const seg = reader!.out.data;
+    for (let j = 0; j < M; j++) re[j] = win[j] * seg[j];
+  }
   getFFT(M).forward(re, im);
   const pw = (b: number) => re[b] * re[b] + im[b] * im[b];
   const K = Math.max(0, Math.min(coarse ? 16 : Math.floor(maxHz / f0), Math.floor(S / 2) - 1));
@@ -291,7 +314,7 @@ function analyse(x: Float32Array, sr: number, f0Track: F0Track, opts: Required<O
   for (let l = 0; l < nf; l++) {
     const c = l * hop;
     const f = c < n ? f0s[c] : 0;
-    f0r[l] = f >= 40 && f <= 2000 ? f : 0;
+    f0r[l] = f >= MIN_F0 && f <= 2000 ? f : 0;
   }
   // Pass 1: refine f0 from the harmonics' bin offsets.
   if (opts.refineF0) {
@@ -304,24 +327,27 @@ function analyse(x: Float32Array, sr: number, f0Track: F0Track, opts: Required<O
     }
   }
   // Pass 2: chirp rate from the refined track, final analysis.
-  for (let l = 0; l < nf; l++) {
-    const f = f0r[l];
-    if (!f) {
-      frames.push({ voiced: false, f0: 0, alpha: 0, amp: EMPTY, phase: EMPTY, gain: EMPTY });
-      continue;
+  withArena((arena) => {
+    const reader = new SincReader(arena, x, P * nextPowerOfTwo(Math.ceil(sr / (0.96 * MIN_F0))), READ);
+    for (let l = 0; l < nf; l++) {
+      const f = f0r[l];
+      if (!f) {
+        frames.push({ voiced: false, f0: 0, alpha: 0, amp: EMPTY, phase: EMPTY, gain: EMPTY });
+        continue;
+      }
+      let alpha = 0;
+      if (opts.warp) {
+        const fp = l > 0 ? f0r[l - 1] : 0;
+        const fn = l + 1 < nf ? f0r[l + 1] : 0;
+        const dt = hop / sr;
+        alpha = fp && fn ? (fn - fp) / (2 * dt) : fp ? (f - fp) / dt : fn ? (fn - f) / dt : 0;
+        alpha = clampSlope(alpha, f, P);
+      }
+      const a = analyseFrame(x, sr, l * hop, f, alpha, P, opts.maxHarmonicHz, false, reader);
+      const d = Pd < P ? analyseFrame(x, sr, l * hop, f, alpha, Pd, opts.maxHarmonicHz, false, reader) : a;
+      frames.push({ voiced: true, f0: f, alpha, amp: d.amp, phase: d.phase, gain: a.gain });
     }
-    let alpha = 0;
-    if (opts.warp) {
-      const fp = l > 0 ? f0r[l - 1] : 0;
-      const fn = l + 1 < nf ? f0r[l + 1] : 0;
-      const dt = hop / sr;
-      alpha = fp && fn ? (fn - fp) / (2 * dt) : fp ? (f - fp) / dt : fn ? (fn - f) / dt : 0;
-      alpha = clampSlope(alpha, f, P);
-    }
-    const a = analyseFrame(x, sr, l * hop, f, alpha, P, opts.maxHarmonicHz);
-    const d = Pd < P ? analyseFrame(x, sr, l * hop, f, alpha, Pd, opts.maxHarmonicHz) : a;
-    frames.push({ voiced: true, f0: f, alpha, amp: d.amp, phase: d.phase, gain: a.gain });
-  }
+  });
   return { frames, hop };
 }
 
@@ -382,69 +408,10 @@ export function fundamentalPhase(frames: Frame[], hop: number, n: number, sr: nu
   return { phi, active };
 }
 
-/** Per-frame harmonic parameters for synthesis (amplitude and phase relative to the fundamental). */
-interface SynthFrame {
-  amp: Float64Array;
-  rel: Float64Array;
-}
-
-/**
- * Additive synthesis on per-sample fundamental phase `phi`: harmonic k is
- * a_k(n)·cos(k·phi(n) + ψ_k(n)), a and ψ linear between frame centres.
- */
-function synthesise(sf: SynthFrame[], phi: Float64Array, active: Uint8Array, hop: number, n: number): Float64Array {
-  const out = new Float64Array(n);
-  for (let l = 0; l * hop < n; l++) {
-    const A = sf[l];
-    const B = sf[l + 1] ?? { amp: EMPTY, rel: EMPTY };
-    const K = Math.max(A.amp.length, B.amp.length);
-    if (K === 0) continue;
-    const s0 = l * hop;
-    const s1 = Math.min(n, s0 + hop);
-    const a0 = new Float64Array(K);
-    const da = new Float64Array(K);
-    const er = new Float64Array(K);
-    const ei = new Float64Array(K);
-    const rr = new Float64Array(K);
-    const ri = new Float64Array(K);
-    for (let k = 0; k < K; k++) {
-      const hasA = k < A.amp.length;
-      const hasB = k < B.amp.length;
-      const aA = hasA ? A.amp[k] : 0;
-      const aB = hasB ? B.amp[k] : 0;
-      const pA = hasA ? A.rel[k] : B.rel[k];
-      const pB = hasB ? B.rel[k] : pA;
-      const dp = princArg(pB - pA) / hop;
-      a0[k] = aA;
-      da[k] = (aB - aA) / hop;
-      er[k] = Math.cos(pA);
-      ei[k] = Math.sin(pA);
-      rr[k] = Math.cos(dp);
-      ri[k] = Math.sin(dp);
-    }
-    for (let s = s0; s < s1; s++) {
-      const t = s - s0;
-      const on = active[s] === 1;
-      const zr = on ? Math.cos(phi[s]) : 1;
-      const zi = on ? Math.sin(phi[s]) : 0;
-      // e^{ik·phi} by recursion; each harmonic's e^{iψ_k} rotates one step per sample.
-      let kr = 1;
-      let ki = 0;
-      let acc = 0;
-      for (let k = 0; k < K; k++) {
-        const nr = kr * zr - ki * zi;
-        ki = kr * zi + ki * zr;
-        kr = nr;
-        const e0 = er[k];
-        const e1 = ei[k];
-        acc += (a0[k] + da[k] * t) * (kr * e0 - ki * e1);
-        er[k] = e0 * rr[k] - e1 * ri[k];
-        ei[k] = e0 * ri[k] + e1 * rr[k];
-      }
-      if (on) out[s] = acc;
-    }
-  }
-  return out;
+/** Additive synthesis on the per-sample fundamental phase `phi` (every segment with harmonics has one). */
+function synthesise(sf: HarmonicFrame[], phi: Float64Array, hop: number, n: number): Float64Array {
+  const K = sf.reduce((m, f) => Math.max(m, f.amp.length), 0);
+  return harmonicSum(n, hop, K, (l) => sf[l], (l, t) => phi[l * hop + t]);
 }
 
 /** Log-amplitude harmonic envelope (linear in frequency) and its voicing gain at `hz`. */
@@ -510,7 +477,7 @@ function withDefaults(opts: WhispOptions, sr: number): Resolved {
 /** The harmonic part at the original pitch, from the analysed frames. */
 function resynthesise(frames: Frame[], hop: number, n: number, sr: number) {
   const { phi, active } = fundamentalPhase(frames, hop, n, sr);
-  const sf: SynthFrame[] = frames.map((fr) => {
+  const sf: HarmonicFrame[] = frames.map((fr) => {
     if (!fr.voiced) return { amp: EMPTY, rel: EMPTY };
     const K = fr.amp.length;
     const amp = new Float64Array(K);
@@ -521,7 +488,7 @@ function resynthesise(frames: Frame[], hop: number, n: number, sr: number) {
     }
     return { amp, rel };
   });
-  return { phi, active, harmonic: synthesise(sf, phi, active, hop, n) };
+  return { phi, active, harmonic: synthesise(sf, phi, hop, n) };
 }
 
 /** Analysis, fundamental phase and the harmonic part at the original pitch. */
@@ -581,7 +548,7 @@ export function whispShift(input: Float32Array, sampleRate: number, ratio: numbe
   // (measured phase of the source harmonic) + (vocal-tract correction D) so the
   // correction, an estimate, can be smoothed over time without touching the
   // measured part (at ratio 1, D = 0 and the input is rebuilt exactly).
-  const sfNew: SynthFrame[] = [];
+  const sfNew: HarmonicFrame[] = [];
   const corr: Float64Array[] = [];
   for (let l = 0; l < frames.length; l++) {
     const fr = frames[l];
@@ -634,7 +601,7 @@ export function whispShift(input: Float32Array, sampleRate: number, ratio: numbe
       rel[k] = princArg(rel[k] + (den > 0 ? num / den : 0));
     }
   }
-  const hNew = synthesise(sfNew, phiS, active, hop, n);
+  const hNew = synthesise(sfNew, phiS, hop, n);
 
   // Residual: re-timed with the new periods where voiced, untouched elsewhere.
   let resOut: Float64Array = res;
