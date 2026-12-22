@@ -42,6 +42,7 @@
 import { getFFT, hann, nextPowerOfTwo } from './fft.ts';
 import { harmonicSum, type HarmonicFrame } from './oscillators.ts';
 import { retimeResidual } from './retime.ts';
+import { fundamentalTilt } from './voice-source.ts';
 import type { F0Track } from './yin.ts';
 
 export interface HnmOptions {
@@ -74,6 +75,12 @@ export interface HnmOptions {
   phase?: 'measured' | 'zero';
   /** Scale the harmonic amplitudes by √ratio so the loudness matches the input. Default true. */
   loudnessCompensation?: boolean;
+  /**
+   * Set the fundamental's level on upward shifts the way singers' voices
+   * change with pitch (voice-source.ts) instead of from the envelope alone,
+   * which leaves it too strong. Default true.
+   */
+  sourceTilt?: boolean;
   /**
    * Noise part in voiced stretches. 'pitch-sync' (default): re-timed with the
    * new periods (retime.ts), so the pulse bursts above the maximum voiced
@@ -204,6 +211,7 @@ export function hnmShift(x: Float32Array, sampleRate: number, ratio: number | Fl
   const noiseGain = opts.noiseGain ?? 1;
   const zeroPhase = opts.phase === 'zero';
   const loudness = opts.loudnessCompensation ?? true;
+  const sourceTilt = opts.sourceTilt ?? true;
   const hop = Math.max(1, Math.round(cfg.hopSeconds * sampleRate));
   const nFrames = Math.ceil(L / hop) + 1;
   const empty = new Float64Array(0);
@@ -268,7 +276,8 @@ export function hnmShift(x: Float32Array, sampleRate: number, ratio: number | Fl
     const gain = loudness ? Math.sqrt(f1 / fr.f0) : 1;
     for (let k = 1; k <= amp.length; k++) {
       const e = envelopeAt(fr, formantShift === 1 ? k * f1 : (k * f1) / formantShift);
-      amp[k - 1] = Number.isFinite(e) ? Math.exp(e) * gain : 0;
+      const tilt = k === 1 && sourceTilt ? fundamentalTilt(envelopeAt(fr, fr.f0), envelopeAt(fr, f1), f1 / fr.f0) : 0;
+      amp[k - 1] = Number.isFinite(e) ? Math.exp(e + tilt) * gain : 0;
       const src = Math.min(fr.amp.length, Math.max(1, Math.round((k * f1) / fr.f0)));
       offset[k - 1] = zeroPhase ? 0 : offsets[i][src - 1];
     }

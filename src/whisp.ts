@@ -87,6 +87,7 @@ import { harmonicSum, type HarmonicFrame } from './oscillators.ts';
 import { SincReader } from './resample.ts';
 import { retimeResidual } from './retime.ts';
 import { withArena } from './wasm/signal.ts';
+import { fundamentalTilt } from './voice-source.ts';
 import { f0PerSample, type F0Track } from './yin.ts';
 
 export interface WhispOptions {
@@ -128,6 +129,12 @@ export interface WhispOptions {
   maxHarmonicHz?: number;
   /** Multiply the harmonic part by √ratio. Default true. */
   loudnessCompensation?: boolean;
+  /**
+   * Set the fundamental's level on upward shifts the way singers' voices
+   * change with pitch (voice-source.ts) instead of from the envelope alone,
+   * which leaves it too strong. Default true.
+   */
+  sourceTilt?: boolean;
   /**
    * Formant shift as a frequency ratio: the new harmonics read the envelope at
    * f/formantShift (1.2 ≈ formants up 3 st). Default 1.
@@ -476,6 +483,7 @@ function withDefaults(opts: WhispOptions, sr: number): Resolved {
     detailPeriods: opts.detailPeriods ?? 8,
     maxHarmonicHz: Math.min(opts.maxHarmonicHz ?? 0.45 * sr, 0.49 * sr),
     loudnessCompensation: opts.loudnessCompensation ?? true,
+    sourceTilt: opts.sourceTilt ?? true,
     formantShift: opts.formantShift ?? 1,
   };
 }
@@ -577,7 +585,8 @@ export function whispShift(input: Float32Array, sampleRate: number, ratio: numbe
     for (let k = 1; k <= Kn; k++) {
       const hz = k * f0n;
       const e = envelopeAt(fr, o.formantShift === 1 ? hz : hz / o.formantShift);
-      amp[k - 1] = Math.exp(e.logA) * e.g * loud;
+      const tilt = k === 1 && o.sourceTilt ? fundamentalTilt(envelopeAt(fr, fr.f0).logA, envelopeAt(fr, hz).logA, r) : 0;
+      amp[k - 1] = Math.exp(e.logA + tilt) * e.g * loud;
       const near = Math.max(1, Math.min(K, Math.round(hz / fr.f0)));
       // 'source' / 'source-filter': harmonic k keeps the relative phase of
       // analysed harmonic k (the source phase follows the harmonic number);

@@ -617,6 +617,13 @@ const HNM_OPTIONS: OptionSpec[] = [
     default: true,
     description: 'Scale harmonic amplitudes by √ratio so the output is as loud as the input.',
   },
+  {
+    key: 'sourceTilt',
+    label: 'Voice-like fundamental',
+    kind: 'boolean',
+    default: true,
+    description: "Weaken the fundamental on upward shifts as singers' voices do; off: take it from the spectral envelope alone.",
+  },
   formantSpec,
 ];
 
@@ -690,6 +697,13 @@ const WHISP_OPTIONS: OptionSpec[] = [
     kind: 'boolean',
     default: true,
     description: 'Scale harmonic amplitudes by √ratio so the output is as loud as the input.',
+  },
+  {
+    key: 'sourceTilt',
+    label: 'Voice-like fundamental',
+    kind: 'boolean',
+    default: true,
+    description: "Weaken the fundamental on upward shifts as singers' voices do; off: take it from the spectral envelope alone.",
   },
   formantSpec,
 ];

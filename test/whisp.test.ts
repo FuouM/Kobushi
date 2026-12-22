@@ -96,6 +96,7 @@ describe('whisp', () => {
     { refineF0: false },
     { periods: 4 },
     { loudnessCompensation: false },
+    { sourceTilt: false },
   ];
   for (const v of variants) {
     test(`option ${JSON.stringify(v)} keeps length and hits the target pitch`, () => {
