@@ -59,7 +59,7 @@
  * implementation is offline.
  */
 
-import { getFFT, nextPowerOfTwo, princArg } from './fft.ts';
+import { getFFT, princArg } from './fft.ts';
 import { resampleByStep, resampleAt, timeMap, invertTimeMap, type SincOptions } from './resample.ts';
 import type { F0Track } from './yin.ts';
 import { trackF0 } from './f0.ts';
@@ -67,7 +67,7 @@ import { PghiIntegrator } from './pghi.ts';
 import { makeWindow, type WindowShape } from './windows.ts';
 
 export interface PhaseVocoderOptions {
-  /** FFT size (power of two). Default nextPow2(0.046 · sampleRate) → 2048 at 44.1 kHz. */
+  /** FFT size (power of two). Default: the one nearest 0.046 · sampleRate → 2048 at 44.1 and 48 kHz. */
   fftSize?: number;
   /** Overlap factor: synthesis hop = fftSize / overlap. Default 4. */
   overlap?: number;
@@ -262,7 +262,7 @@ function isTransient(mag: Float64Array, prev: Float64Array, maxMag: number, half
 
 /** The vocoder's FFT size N and synthesis hop Hs for a sample rate and options. */
 export function frameSizes(sampleRate: number, opts: PhaseVocoderOptions): { N: number; Hs: number } {
-  const N = opts.fftSize ?? nextPowerOfTwo(Math.round(0.046 * sampleRate));
+  const N = opts.fftSize ?? 2 ** Math.round(Math.log2(0.046 * sampleRate));
   return { N, Hs: Math.max(1, Math.round(N / (opts.overlap ?? 4))) };
 }
 

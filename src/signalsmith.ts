@@ -70,7 +70,7 @@ export interface SignalsmithOptions {
   formantBaseHz?: number;
 }
 
-const NOISE_FLOOR = 1e-15;
+export const SIGNALSMITH_NOISE_FLOOR = 1e-15;
 
 function bessel0(x: number): number {
   const significanceLimit = 1e-4;
@@ -125,8 +125,7 @@ type Bands = Float64Array | Float32Array;
  * noise floor). The re-prediction adds the output of band b − 1 times
  * `down` (pred · conj(the input read one bin lower)), of band b − longStep
  * times `downLong`, and of bands b + 1 and b + longStep times the conjugates
- * of `up` and `upLong` (their pred · conj(the input read one bin, longStep
- * bins, below their mapped bins)).
+ * of those bands' own `down` and `downLong`.
  */
 export interface SignalsmithBlock {
   predRe: Bands;
@@ -139,10 +138,6 @@ export interface SignalsmithBlock {
   downIm: Bands;
   downLongRe: Bands;
   downLongIm: Bands;
-  upRe: Bands;
-  upIm: Bands;
-  upLongRe: Bands;
-  upLongIm: Bands;
 }
 
 /**
@@ -187,25 +182,25 @@ export function signalsmithPredict(outRe: Float64Array, outIm: Float64Array, adv
       }
     }
     if (b < bands - 1) {
-      let tr = blk.upRe[b];
-      let ti = blk.upIm[b];
+      let tr = blk.downRe[b + 1];
+      let ti = blk.downIm[b + 1];
       // upBin.output · conj(twist)
       phr += outRe[b + 1] * tr + outIm[b + 1] * ti;
       phi += outIm[b + 1] * tr - outRe[b + 1] * ti;
       if (b < bands - longStep) {
         const u = b + longStep;
-        tr = blk.upLongRe[b];
-        ti = blk.upLongIm[b];
+        tr = blk.downLongRe[u];
+        ti = blk.downLongIm[u];
         phr += outRe[u] * tr + outIm[u] * ti;
         phi += outIm[u] * tr - outRe[u] * ti;
       }
     }
     // makeOutput
     let pn = phr * phr + phi * phi;
-    if (pn <= NOISE_FLOOR) {
+    if (pn <= SIGNALSMITH_NOISE_FLOOR) {
       phr = blk.predRe[b];
       phi = blk.predIm[b];
-      pn = phr * phr + phi * phi + NOISE_FLOOR;
+      pn = phr * phr + phi * phi + SIGNALSMITH_NOISE_FLOOR;
     }
     const g = Math.sqrt(blk.predEnergy[b] / pn);
     outRe[b] = phr * g;
@@ -271,10 +266,6 @@ export function signalsmithShift(
     downIm: band(),
     downLongRe: band(),
     downLongIm: band(),
-    upRe: band(),
-    upIm: band(),
-    upLongRe: band(),
-    upLongIm: band(),
   };
   const energy = new Float64Array(bands);
   const smoothed = new Float64Array(bands);
@@ -540,7 +531,7 @@ export function signalsmithShift(
       const e0 = at(inputEnergy, lo);
       const predE = (e0 + (at(inputEnergy, lo + 1) - e0) * t) * Math.max(0, mapGrad[b]);
       blk.predEnergy[b] = predE;
-      blk.norm[b] = Math.max(prevE, predE) + NOISE_FLOOR;
+      blk.norm[b] = Math.max(prevE, predE) + SIGNALSMITH_NOISE_FLOOR;
       fracC(inRe, inIm, pos);
       const ar = fr;
       const ai = fi;
@@ -556,17 +547,6 @@ export function signalsmithShift(
       fracC(inRe, inIm, pos - longStep);
       blk.downLongRe[b] = ar * fr + ai * fi;
       blk.downLongIm[b] = ai * fr - ar * fi;
-    }
-    for (let b = 0; b + 1 < bands; b++) {
-      fracC(inRe, inIm, mapBin[b + 1] - 1);
-      blk.upRe[b] = blk.predRe[b + 1] * fr + blk.predIm[b + 1] * fi;
-      blk.upIm[b] = blk.predIm[b + 1] * fr - blk.predRe[b + 1] * fi;
-    }
-    for (let b = 0; b + longStep < bands; b++) {
-      const u = b + longStep;
-      fracC(inRe, inIm, mapBin[u] - longStep);
-      blk.upLongRe[b] = blk.predRe[u] * fr + blk.predIm[u] * fi;
-      blk.upLongIm[b] = blk.predIm[u] * fr - blk.predRe[u] * fi;
     }
     signalsmithPredict(outRe, outIm, advanceCos, advanceSin, blk, longStep);
     prevRe.set(inRe);

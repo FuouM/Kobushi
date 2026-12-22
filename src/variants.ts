@@ -241,7 +241,7 @@ const PV_COMMON: OptionSpec[] = [
     powerOfTwo: true,
     integer: true,
     unit: 'samples',
-    description: 'Frame length, a power of two. Default ≈ 46 ms (2048 at 44.1 kHz). Larger: cleaner pitch, more smearing in time. Should span at least three periods of the lowest pitch.',
+    description: 'Frame length, a power of two. Default ≈ 46 ms (2048 at 44.1 and 48 kHz). Larger: cleaner pitch, more smearing in time. Should span at least three periods of the lowest pitch.',
   },
   {
     key: 'overlap',
@@ -368,7 +368,8 @@ const LPC_OPTIONS: OptionSpec[] = [
     max: 80,
     step: 1,
     integer: true,
-    description: 'Predictor order. Default sampleRate/1000 + 4 (48 at 44.1 kHz).',
+    default: 16,
+    description: 'Predictor order. More keeps the envelope closer but follows single harmonics of high voices.',
   },
   {
     key: 'frameSeconds',
@@ -659,6 +660,19 @@ const WHISP_OPTIONS: OptionSpec[] = [
     description: 'Analysis window in pitch periods on the warped time axis, 4 or 8 (8: cleaner harmonics; 4: more time detail).',
   },
   {
+    key: 'detailPeriods',
+    label: 'Detail window',
+    kind: 'number',
+    min: 2,
+    max: 8,
+    step: 1,
+    powerOfTwo: true,
+    default: 8,
+    unit: 'periods',
+    integer: true,
+    description: "Window, in pitch periods, for the harmonics' amplitudes and phases only: 2, 4 or 8, never longer than the analysis window. Shorter follows fast changes of level and timbre.",
+  },
+  {
     key: 'phase',
     label: 'Harmonic phases',
     kind: 'choice',
@@ -896,6 +910,7 @@ export const METHOD_PRESETS: Record<PitchShiftMethod, readonly Preset[]> = {
     { name: 'pitch-sync-residual', label: 'Moving breath', description: 'Breath and noise re-timed with the new periods.', options: { whisp: { residual: 'pitch-sync' } } },
     { name: 'pulsing-breath', label: 'Pulsing breath', description: 'Breath stays in place but pulses at the new pitch.', options: { whisp: { residual: 'remodulate' } } },
     { name: 'short-window', label: '4-period window', description: 'Shorter analysis window: more time detail, less clean harmonics.', options: { whisp: { periods: 4 } } },
+    { name: 'short-detail', label: '4-period detail', description: 'Amplitudes and phases from a 4-period window, voicing from 8: faster level and timbre changes.', options: { whisp: { detailPeriods: 4 } } },
     { name: 'hnm-phase', label: 'Nearest-harmonic phase', description: "hnm's phase rule, for comparison.", options: { whisp: { phase: 'nearest' } } },
   ],
 };

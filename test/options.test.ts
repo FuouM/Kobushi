@@ -83,7 +83,7 @@ describe('every option keeps the length', () => {
       for (const spec of METHOD_OPTIONS[method]) {
         const values: unknown[] =
           spec.kind === 'number'
-            ? spec.powerOfTwo
+            ? spec.powerOfTwo && spec.max > 512
               ? [512, 8192]
               : [spec.min, spec.max]
             : spec.kind === 'choice'

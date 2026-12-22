@@ -88,6 +88,50 @@ describe('whisp', () => {
     assert.equal(empty.harmonic.length + empty.residual.length + empty.voiced.length, 0);
   });
 
+  test('detailPeriods: values other than 2, 4 or 8 throw', () => {
+    const x = SIGNALS[0].signal.subarray(0, Math.round(0.2 * SR));
+    for (const detailPeriods of [NaN, Infinity, -4, 0, 1, 3, 6, 16]) {
+      assert.throws(() => pitchShift(x, SR, 3, { method: 'whisp', whisp: { detailPeriods } }), RangeError, String(detailPeriods));
+    }
+  });
+
+  test('detailPeriods: absent equals 8, and is capped at periods', () => {
+    const x = breathyVoice();
+    const f0Track = trackF0(x, SR, 'yin');
+    for (const periods of [4, 8]) {
+      const y = whispShift(x, SR, 1.5, { periods, f0Track });
+      assert.equal(maxAbsDiff(whispShift(x, SR, 1.5, { periods, detailPeriods: 8, f0Track }), y), 0, `periods ${periods}`);
+    }
+  });
+
+  test('detailPeriods: a steady harmonic tone keeps the target f0 and the default level', () => {
+    const f0 = 220;
+    const x = new Float32Array(SR);
+    for (let i = 0; i < x.length; i++) {
+      for (let k = 1; k <= 12; k++) x[i] += (0.2 / k) * Math.sin((2 * Math.PI * k * f0 * i) / SR);
+    }
+    const f0Track = trackF0(x, SR, 'yin');
+    // Away from the ends, where the windows run past the signal.
+    const from = Math.round(0.2 * SR);
+    const to = Math.round(0.8 * SR);
+    const rms = (y: Float32Array) => Math.sqrt(y.reduce((s, v) => s + v * v, 0) / y.length);
+    for (const st of [-7, 7]) {
+      const ratio = 2 ** (st / 12);
+      const base = rms(whispShift(x, SR, ratio, { f0Track }).subarray(from, to));
+      for (const detailPeriods of [2, 4]) {
+        const y = whispShift(x, SR, ratio, { detailPeriods, f0Track }).subarray(from, to);
+        const name = `detailPeriods ${detailPeriods}, ${st} st`;
+        // 0.5 % is under 9 cents: a steady tone leaves no pitch ambiguity.
+        const f = measureF0(y);
+        assert.ok(Math.abs(f / (f0 * ratio) - 1) < 0.005, `${name}: ${f.toFixed(1)} Hz`);
+        // Stationary harmonics read the same amplitude through any window that
+        // resolves them, so the level must match the 8-period one.
+        const db = 20 * Math.log10(rms(y) / base);
+        assert.ok(Math.abs(db) < 0.2, `${name}: ${db.toFixed(2)} dB`);
+      }
+    }
+  });
+
   const variants: WhispOptions[] = [
     { phase: 'nearest' },
     { phase: 'source-filter' },
@@ -96,6 +140,7 @@ describe('whisp', () => {
     { residual: 'remodulate' },
     { refineF0: false },
     { periods: 4 },
+    { detailPeriods: 4 },
     { loudnessCompensation: false },
     { sourceTilt: false },
   ];

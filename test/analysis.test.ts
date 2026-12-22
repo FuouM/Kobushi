@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { encodeWav, decodeWav, lpcShift } from '../src/index.ts';
+import { encodeWav, decodeWav, lpcShift, synthVoice, yin } from '../src/index.ts';
+import { f0Scores } from '../bench/metrics.ts';
 import { SR, F1_TRUE, SIGNALS, measureF0, estimateF1, maxAbsDiff, saveAudio } from './support.ts';
 
 for (const s of SIGNALS) {
@@ -31,4 +32,13 @@ test('LPC analysis/synthesis is the identity at ratio 1', () => {
   const x = SIGNALS[0].signal;
   const err = maxAbsDiff(lpcShift(x, SR, 1, { residualShifter: 'pv' }), x);
   assert.ok(err < 1e-4, `max err ${err}`);
+});
+
+test('LPC keeps a high voice periodic when shifted down', () => {
+  // With sampleRate/1000 + 4 poles the filter takes the 600 Hz harmonics themselves and the shift is lost.
+  const x = synthVoice({ sampleRate: SR, f0: 600, vibratoDepth: 0.02, vibratoRate: 5.5 }).signal;
+  const range = { fmin: 100, fmax: 900 };
+  const y = lpcShift(x, SR, 2 ** (-7 / 12));
+  const { grossPitchErrorPct } = f0Scores(yin(x, SR, range), yin(y, SR, range), 2 ** (-7 / 12));
+  assert.ok(grossPitchErrorPct < 5, `gross pitch error ${grossPitchErrorPct} %`);
 });

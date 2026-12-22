@@ -37,7 +37,13 @@ import { trackF0 } from './f0.ts';
 import { withArena } from './wasm/signal.ts';
 
 export interface LpcOptions {
-  /** Predictor order. Default round(sampleRate/1000) + 4. */
+  /**
+   * Predictor order. Default 16 at every sample rate: with more poles (the
+   * textbook sampleRate/1000 + 4) single harmonics of high voices get their
+   * own pole, the residual loses its periodicity and the output breaks up
+   * into gross pitch errors. A higher rate adds no harmonics where that
+   * happens, so the order does not grow with it.
+   */
   order?: number;
   /** Analysis window length, seconds. Default 0.025. */
   frameSeconds?: number;
@@ -82,8 +88,10 @@ export interface LpcOptions {
   /**
    * Formant shift as a frequency ratio (1.2 ≈ formants up 3 st). Per frame,
    * the all-pole model's power spectrum is read at f/formantShift and a new
-   * all-pole model of the same order is fitted to it (its autocorrelation →
-   * Levinson–Durbin); that model is the synthesis filter, and the residual
+   * all-pole model of order max(order, round(sampleRate/1000) + 4) is fitted
+   * to it (its autocorrelation → Levinson–Durbin; a low order would merge the
+   * moved formants, and the smooth model has no harmonics to lock onto); that
+   * model is the synthesis filter, and the residual
    * is rescaled so each frame keeps its energy. Default 1 (the input's filter).
    */
   formantShift?: number;
@@ -158,12 +166,12 @@ export function lpcFrame(frame: Float64Array, order: number, noiseFloor = 1e-6, 
 }
 
 /**
- * Fit an order-p all-pole model to the power spectrum of `model` (error/|A|²)
+ * Fit an order-q all-pole model to the power spectrum of `model` (order p, error/|A|²)
  * read at f/factor (held above the top). Returns the new reflection
  * coefficients and error, and both models' zero-lag autocorrelations (r0, r0w)
  * computed the same way, for the gain.
  */
-function warpAllPole(model: LevinsonResult, p: number, factor: number, nfft: number): { k: Float64Array; error: number; r0: number; r0w: number } {
+function warpAllPole(model: LevinsonResult, p: number, q: number, factor: number, nfft: number): { k: Float64Array; error: number; r0: number; r0w: number } {
   const half = nfft >> 1;
   const fft = getFFT(nfft);
   const re = new Float64Array(nfft);
@@ -178,7 +186,7 @@ function warpAllPole(model: LevinsonResult, p: number, factor: number, nfft: num
     for (let b = 0; b <= half; b++) re[b] = spec(b);
     for (let b = 1; b < half; b++) re[nfft - b] = re[b];
     fft.inverse(re, im);
-    return re.slice(0, p + 1);
+    return re.slice(0, q + 1);
   };
   const r0 = autocorr((b) => P[b])[0];
   const rw = autocorr((b) => {
@@ -189,7 +197,7 @@ function warpAllPole(model: LevinsonResult, p: number, factor: number, nfft: num
     return P[i0] + t * (P[i0 + 1] - P[i0]);
   });
   rw[0] *= 1 + 1e-9;
-  const fit = levinson(rw, p);
+  const fit = levinson(rw, q);
   return { k: fit.k, error: fit.error, r0, r0w: rw[0] };
 }
 
@@ -306,7 +314,7 @@ export function lpcLayout(length: number, sampleRate: number, opts: LpcOptions =
   const hop = Math.max(1, Math.round((opts.hopSeconds ?? 0.005) * sampleRate));
   const subBlock = Math.max(1, opts.subBlock ?? 32);
   return {
-    order: opts.order ?? Math.round(sampleRate / 1000) + 4,
+    order: opts.order ?? 16,
     frame,
     hop,
     subBlock,
@@ -436,10 +444,11 @@ export function lpcShift(
   const ks = frames.map((res) => res.k);
   const ksSyn: Float64Array[] = [];
   const frameGain: number[] = [];
+  const synLayout = formantShift === 1 ? layout : { ...layout, order: Math.max(p, Math.round(sampleRate / 1000) + 4) };
   if (formantShift !== 1) {
-    const nfftWarp = Math.max(512, 1 << Math.ceil(Math.log2(8 * p)));
+    const nfftWarp = Math.max(512, 1 << Math.ceil(Math.log2(8 * synLayout.order)));
     for (const res of frames) {
-      const w = warpAllPole(res, p, formantShift, nfftWarp);
+      const w = warpAllPole(res, p, synLayout.order, formantShift, nfftWarp);
       ksSyn.push(w.k);
       const g2 = res.error > 0 && w.r0w > 0 ? (w.r0 * w.error) / (res.error * w.r0w) : 1;
       frameGain.push(Math.sqrt(Math.max(0, g2)));
@@ -448,7 +457,7 @@ export function lpcShift(
   // 3. Interpolated direct-form coefficients per sub-block.
   const coeffs = lpcBlockCoefficients(ks, layout, gamma);
   // Synthesis filter: the input's, or the warped models' with formantShift.
-  const coeffsSyn = formantShift === 1 ? coeffs : lpcBlockCoefficients(ksSyn, layout, gamma);
+  const coeffsSyn = formantShift === 1 ? coeffs : lpcBlockCoefficients(ksSyn, synLayout, gamma);
   let synGain: Float64Array | null = null;
   if (formantShift !== 1) {
     const g = frameGain;
@@ -483,5 +492,5 @@ export function lpcShift(
   }
 
   // 6. Synthesis filter 1/A(z), then de-emphasis 1/(1 − a z⁻¹).
-  return lpcSynthesise(eShift, coeffsSyn, layout, synGain);
+  return lpcSynthesise(eShift, coeffsSyn, synLayout, synGain);
 }
