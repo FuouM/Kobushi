@@ -164,13 +164,13 @@ function harvestTables(sampleRate: number, maxSamples: number) {
  * ratio of all). A graph's cost goes with its frames, and a ratio up to 1
  * stretches no further than the signal.
  */
-const PV_MAX_RATIOS = [1, 2];
+const PV_MAX_SEMITONES = [0, 4, 7, 12];
 /** The highest f0 the harmonic envelope's peak search reaches (the SHS tracker's ceiling is 1000 Hz). */
 const PV_F0_CAP = 1200;
 
 /**
  * The phase vocoder's layout (src/phaseVocoder.ts pvShift at its defaults)
- * for each size of PV_MAX_RATIOS, and the resampler's kernel table.
+ * for each size of PV_MAX_SEMITONES, and the resampler's kernel table.
  */
 function pvTables(sampleRate: number, maxSamples: number) {
   const { N, Hs } = frameSizes(sampleRate, {});
@@ -183,11 +183,15 @@ function pvTables(sampleRate: number, maxSamples: number) {
   return {
     fftSize: N,
     hop: Hs,
-    sizes: PV_MAX_RATIOS.map((maxRatio) => {
+    // A graph's work grows with the stretch it holds, so the bench's upward shifts each get the smallest that fits.
+    sizes: PV_MAX_SEMITONES.map((semitones) => {
+      const maxRatio = Math.pow(2, semitones / 12);
       const stretched = Math.round(maxSamples * maxRatio);
       // Input samples the kernel spans either side at the size's lowest cutoff, rolloff / maxRatio.
       const reach = Math.floor(sinc.halfWidth / (sinc.rolloff / maxRatio));
       return {
+        /** The graphs' names end in it: `pv_<name>_<sr>.onnx`. */
+        name: `s${semitones}`,
         maxRatio,
         /** Frames of the longest stretch: pvStretchMapped's K. */
         frames: Math.ceil((stretched + 2 * half) / Hs) + 1,
@@ -240,32 +244,22 @@ function signalsmithTables(sampleRate: number, maxSamples: number) {
   return { blockSize: block, interval, fftSize, window: Array.from(window), peak, longStep, slew, firstBlock, blocks: lastBlock - firstBlock + 1 };
 }
 
-/** Frames per run of the WSOLA coarse-search graph. */
-const WSOLA_CHUNK = 32;
-
 /**
- * WSOLA's layout (src/wsola.ts wsolaShift at its defaults): the coarse
- * search's candidates and template rows, and per size of PV_MAX_RATIOS the
- * frames of the longest stretch and the resampler (the phase vocoder's).
+ * WSOLA's layout (src/wsola.ts wsolaShift at its defaults): per size of
+ * PV_MAX_SEMITONES the frames of the longest stretch and the resampler (the
+ * phase vocoder's).
  */
-function wsolaTables(sampleRate: number, maxSamples: number, pvSizes: { maxRatio: number; tapLo: number; taps: number }[]) {
+function wsolaTables(sampleRate: number, maxSamples: number, pvSizes: { name: string; maxRatio: number; tapLo: number; taps: number }[]) {
   const { N, Hs, delta } = wsolaLayout(sampleRate);
-  const overlap = N - Hs;
   return {
     frameSize: N,
     hop: Hs,
     delta,
-    /** Samples per coarse comparison (every 2nd of the overlap). */
-    coarseLength: (overlap + 1) >> 1,
-    /** Candidates per frame (every 4th lag of 2 delta + 1) and previous positions per frame (2 delta + 1). */
-    candidates: Math.floor((2 * delta) / 4) + 1,
-    domain: 2 * delta + 1,
-    chunk: WSOLA_CHUNK,
     /** The padded input (wsolaPadded) of the longest clip. */
     padded: maxSamples + 2 * N + 2 * delta,
-    sizes: pvSizes.map(({ maxRatio, tapLo, taps }) => {
+    sizes: pvSizes.map(({ name, maxRatio, tapLo, taps }) => {
       const stretched = Math.round(maxSamples * maxRatio);
-      return { maxRatio, stretched, frames: Math.ceil((stretched + N / 2) / Hs) + 1, tapLo, taps };
+      return { name, maxRatio, stretched, frames: Math.ceil((stretched + N / 2) / Hs) + 1, tapLo, taps };
     }),
     window: Array.from(makeWindow('hann', N, true)),
   };

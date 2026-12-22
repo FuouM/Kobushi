@@ -42,7 +42,7 @@ import { join } from 'node:path';
 import * as ort from 'onnxruntime-node';
 import { getSuitableFFTSize, kCeilF0, kFloorF0, kLog2, kMySafeGuardMinimum, matlabRound } from '../../src/world/common.ts';
 import { detectOfficialCandidates, fixF0Contour, getWaveformAndSpectrum, overlapCandidates, removeUnreliable, smoothF0Contour } from '../../src/world/harvest.ts';
-import { gpuSession, runOnDevice } from './device.ts';
+import { gpuSession, runOnDevice, type GpuSession } from './device.ts';
 import { DEFAULT_GRAPH_DIR } from './dsp.ts';
 import { WORLD_FRAME_MS } from './world-shape.ts';
 
@@ -126,8 +126,8 @@ function refineRow(position: number, f0: number, shape: HarvestShape, row: Float
 /** The device half: the graphs' sessions, every run through `onDevice`. */
 export async function loadHarvestDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<HarvestDevice> {
   const shapeOf = shapeReader(dir);
-  const sessions = new Map<string, Promise<ort.InferenceSession>>();
-  const session = (kind: string, sampleRate: number): Promise<ort.InferenceSession> => {
+  const sessions = new Map<string, Promise<GpuSession>>();
+  const session = (kind: string, sampleRate: number): Promise<GpuSession> => {
     const file = join(dir, `harvest_${kind}_${sampleRate}.onnx`);
     let s = sessions.get(file);
     if (!s) {

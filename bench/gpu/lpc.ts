@@ -21,7 +21,7 @@ import * as ort from 'onnxruntime-node';
 import { semitonesToRatio, type F0Track } from '../../src/index.ts';
 import { lpcBlockCoefficients, lpcFrames, lpcLayout, lpcResidualMarks, lpcSynthesise, preEmphasise, type LpcLayout } from '../../src/lpc.ts';
 import { psolaGrains, type PitchMarks } from '../../src/psola.ts';
-import { gpuSession, runOnDevice } from './device.ts';
+import { gpuSession, runOnDevice, type GpuSession } from './device.ts';
 import { DEFAULT_GRAPH_DIR } from './dsp.ts';
 import { psolaPlan, psolaShapes, type PsolaDevice } from './psola.ts';
 
@@ -54,7 +54,7 @@ function lpcShapes(dir: string): (sampleRate: number) => { maxSamples: number; l
 
 export async function loadLpcDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<LpcDevice> {
   const shapeOf = lpcShapes(dir);
-  const sessions = new Map<number, Promise<ort.InferenceSession>>();
+  const sessions = new Map<number, Promise<GpuSession>>();
   return {
     async inverseFilter(xp, sampleRate, a) {
       const { maxSamples, lpc } = shapeOf(sampleRate);

@@ -107,47 +107,52 @@ function wsolaStretchMapped(
   const w = makeWindow(shape, N, true);
   // Hann frames at hop N/2 sum to 1; anything else is divided by the window sum.
   const normalise = shape !== 'hann' || Hs !== N / 2;
-  const similarity = opts.similarity ?? 'ncc';
-  const fullSearch = opts.search === 'full';
-
   const xpad = wsolaPadded(x, N, delta);
   const Lp = xpad.length;
-
-  return withArena((m) => {
-    const src = new Matcher(m, xpad, similarity, fullSearch);
-    const ypad = new Float32Array(Lo + 2 * N);
-    const wsum = normalise ? new Float32Array(ypad.length) : null;
-    const K = Math.ceil((Lo + pad) / Hs) + 1;
-    const ovl = N - Hs; // compare over the overlapping part of the frame
-    let prev = 0;
-    for (let k = 0; k < K; k++) {
-      let pos: number;
-      if (k === 0) {
-        pos = 0;
-      } else {
-        const nominal = Math.round(nominalAt(k));
-        const tmplStart = prev + Hs; // natural continuation of the last segment
-        const lo = Math.max(0, nominal - delta);
-        const hi = Math.min(Lp - N, nominal + delta);
-        if (tmplStart + ovl > Lp || hi < lo) {
-          pos = Math.max(0, Math.min(Lp - N, nominal));
-        } else {
-          pos = src.best(tmplStart, ovl, lo, hi);
-        }
-      }
-      const outStart = k * Hs;
-      for (let j = 0; j < N; j++) {
-        const o = outStart + j;
-        if (o >= ypad.length) break;
-        const s = pos + j;
-        if (s < Lp) ypad[o] += w[j] * xpad[s];
-        if (wsum) wsum[o] += w[j];
-      }
-      prev = pos;
+  const ypad = new Float32Array(Lo + 2 * N);
+  const wsum = normalise ? new Float32Array(ypad.length) : null;
+  const positions = wsolaPositions(xpad, Math.ceil((Lo + pad) / Hs) + 1, nominalAt, { N, Hs, delta }, opts);
+  for (let k = 0; k < positions.length; k++) {
+    const outStart = k * Hs;
+    for (let j = 0; j < N; j++) {
+      const o = outStart + j;
+      if (o >= ypad.length) break;
+      const s = positions[k] + j;
+      if (s < Lp) ypad[o] += w[j] * xpad[s];
+      if (wsum) wsum[o] += w[j];
     }
-    if (wsum) for (let i = 0; i < ypad.length; i++) ypad[i] /= Math.max(wsum[i], 1e-3);
-    return ypad.slice(pad, pad + Lo);
+  }
+  if (wsum) for (let i = 0; i < ypad.length; i++) ypad[i] /= Math.max(wsum[i], 1e-3);
+  return ypad.slice(pad, pad + Lo);
+}
+
+/**
+ * Where each of `frames` synthesis frames takes its segment in `xpad`
+ * (wsolaPadded): frame 0 at 0, then each the best match within ±delta of
+ * round(nominalAt(k)) for the natural continuation of the previous one (a
+ * chain; bench/gpu/wsola.ts walks it on the CPU around its GPU synthesis).
+ */
+export function wsolaPositions(
+  xpad: Float32Array,
+  frames: number,
+  nominalAt: (k: number) => number,
+  { N, Hs, delta }: { N: number; Hs: number; delta: number },
+  opts: Pick<WsolaOptions, 'similarity' | 'search'> = {},
+): Int32Array {
+  const Lp = xpad.length;
+  const positions = new Int32Array(frames);
+  const ovl = N - Hs; // compare over the overlapping part of the frame
+  withArena((m) => {
+    const src = new Matcher(m, xpad, opts.similarity ?? 'ncc', opts.search === 'full');
+    for (let k = 1; k < frames; k++) {
+      const nominal = Math.round(nominalAt(k));
+      const tmplStart = positions[k - 1] + Hs; // natural continuation of the last segment
+      const lo = Math.max(0, nominal - delta);
+      const hi = Math.min(Lp - N, nominal + delta);
+      positions[k] = tmplStart + ovl > Lp || hi < lo ? Math.max(0, Math.min(Lp - N, nominal)) : src.best(tmplStart, ovl, lo, hi);
+    }
   });
+  return positions;
 }
 
 /** The input with N/2 zeros in front (frame 0 centred on sample 0) and room for the last frame's search behind. */
@@ -163,7 +168,7 @@ export function wsolaPadded(x: Float32Array, N: number, delta: number): Float32A
  * on every 4th lag using every 2nd sample, then a full-resolution pass around
  * the winner; or every lag at full resolution with `full`.
  */
-export class Matcher {
+class Matcher {
   private readonly m: Arena;
   private readonly similarity: 'ncc' | 'xcorr' | 'amdf';
   private readonly full: boolean;
@@ -211,7 +216,7 @@ export class Matcher {
   }
 
   /** The coarse pass: the best of lo, lo + 4, … (all of lo's parity: every 2nd value of one half), on every 2nd sample. */
-  coarse(tmpl: number, len: number, lo: number, hi: number): number {
+  private coarse(tmpl: number, len: number, lo: number, hi: number): number {
     const count = Math.floor((hi - lo) / 4) + 1;
     let best = lo;
     let bestS = -Infinity;
@@ -225,7 +230,7 @@ export class Matcher {
   }
 
   /** The full-resolution pass over the lags within 4 of the coarse pass's `winner`. */
-  fine(tmpl: number, len: number, lo: number, hi: number, winner: number): number {
+  private fine(tmpl: number, len: number, lo: number, hi: number, winner: number): number {
     return this.finest(tmpl, len, Math.max(lo, winner - 4), Math.min(hi, winner + 4));
   }
 

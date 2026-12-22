@@ -701,9 +701,9 @@ On the GPU, the bench runs:
   distance, SHS tracking for the shift back, and the UTMOS encoder (the
   UTMOS head runs on each worker's CPU);
 - `world` (Harvest, CheapTrick, D4C and synthesis), `pv`, `pv-formant`,
-  `pghi`, `whisp`, `hnm`, `wsola` (whose chain of segment choices is
-  walked on the CPU, each step a lookup in the GPU's coarse search and a
-  9-lag refinement), `psola` (pitch marks and grain layout, a chain
+  `pghi`, `whisp`, `hnm`, `wsola` (the chain of segment choices, each the
+  best match for the previous one, on the CPU; the overlap-add and
+  resampler on the GPU), `psola` (pitch marks and grain layout, a chain
   from mark to mark, on the CPU; the overlap-add on the GPU) and `lpc`
   (the inverse filter and the residual's overlap-add on the GPU; the
   all-pole models, which float32 moves by up to −25 dB at sharp formants,

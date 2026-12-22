@@ -34,7 +34,7 @@ import { join } from 'node:path';
 import * as ort from 'onnxruntime-node';
 import { DEFAULT_MODEL_DIR } from './index.ts';
 import { frameCount } from './model.ts';
-import { gpuSession, onDevice } from '../gpu/device.ts';
+import { gpuSession } from '../gpu/device.ts';
 
 /** Values per frame of the encoder's activations. */
 const WIDTH = 768;
@@ -69,7 +69,7 @@ export async function loadUtmosEncoder(modelDir: string = DEFAULT_MODEL_DIR): Pr
         const wave16 = new Float32Array(batch * capacity);
         for (let r = 0; r < count; r++) wave16.set(waves16.subarray((first + r) * length, (first + r + 1) * length), r * capacity);
         const lengths = new ort.Tensor('int64', new BigInt64Array(batch).fill(BigInt(length)), [batch]);
-        const { ssl } = await onDevice('utmos_encoder', () => encoder.run({ wave16: new ort.Tensor('float32', wave16, [batch, capacity]), lengths }));
+        const { ssl } = await encoder.run({ wave16: new ort.Tensor('float32', wave16, [batch, capacity]), lengths }, 'utmos_encoder');
         const out = ssl.data as Float32Array;
         const stride = ssl.dims[1] * WIDTH;
         for (let r = 0; r < count; r++) data.set(out.subarray(r * stride, r * stride + frames * WIDTH), (first + r) * frames * WIDTH);

@@ -3,7 +3,7 @@
     node --experimental-strip-types --no-warnings bench/gpu/tables.ts   # first: the library's tables and random phases
     <python> bench/gpu/pghi_graphs.py [--out .scratch/models/gpu-dsp] [--rates 44100,48000]
 
-Writes, per sample rate and size of pv_graphs.py, pghi_r<maxRatio>_<sr>.onnx:
+Writes, per sample rate and size of pv_graphs.py, pghi_<size>_<sr>.onnx:
 pvShift(x, sr, ratio, { preserveFormants: true, phase: 'pghi' }). The inputs,
 the output and everything but the phases are pv_graphs.py's (analysis,
 envelope correction, overlap-add, resampler); bench/gpu/pv.ts plans both.
@@ -185,7 +185,7 @@ def build(sr: int, out: str) -> None:
         mag, u = analysis(g, n, p)
         smag = corrected(g, mag, p)
         y = resample(g, synthesis(g, smag, phases(g, smag, u, p, random), p), p)
-        g.save(os.path.join(out, "pghi_r%d_%d.onnx" % (p["maxRatio"], sr)), inputs, [(y, "y", [n])])
+        g.save(os.path.join(out, "pghi_%s_%d.onnx" % (p["name"], sr)), inputs, [(y, "y", [n])])
 
 
 def main() -> None:

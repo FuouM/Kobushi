@@ -394,29 +394,32 @@ def power_db(g: Graph, seg: str) -> str:
 
 
 def frame_distance(g: Graph, a: str, b: str, k_max: int) -> str:
-    """bench/metrics.ts lsdFromDb, one frame: the RMS dB difference over bins 1..k_max (a: those bins only)."""
-    diff = g.sub(a, g.slice(b, 1, k_max + 1, 2))
+    """bench/metrics.ts lsdFromDb, one frame: the RMS dB difference over bins 1..k_max (a and b: those bins only)."""
+    diff = g.sub(a, b)
     return g.op("Sqrt", [g.div(g.op("ReduceSum", [g.mul(diff, diff), g.ints(2)], keepdims=0), g.scalar(float(k_max)))])
 
 
-def compared(g: Graph, db: str, sr: int, lifter) -> str:
-    """The dB spectra a distance compares: liftered for the envelope, as they are for the LSD."""
-    return db if lifter is None else liftered(g, db, sr, lifter)
+def compared(g: Graph, db: str, sr: int, lifter, max_hz: float) -> str:
+    """The dB spectra a distance compares over bins 1..k_max: liftered for the envelope, as they are for the LSD."""
+    k = k_max(sr, max_hz)
+    return g.slice(db, 1, k + 1, 2) if lifter is None else g.op("MatMul", [db, g.const(lifter_matrix(sr, lifter)[:, 1:k + 1], np.float32)])
 
 
 # The two distances: name, lifter (s), highest frequency (Hz).
 DISTANCES = (("envelope", 0.0015, 5000), ("lsd", None, 8000))
 
 
-def liftered(g: Graph, db: str, sr: int, lifter_seconds: float) -> str:
-    """bench/metrics.ts liftered: the dB spectrum's cepstrum, cut at the lifter, back to a spectrum."""
+def lifter_matrix(sr: int, lifter_seconds: float) -> np.ndarray:
+    """bench/metrics.ts liftered as a matrix (it is linear): the dB spectrum [.., SIZE / 2 + 1] times this is the spectrum
+    of its cepstrum cut at the lifter. Made in doubles from the library's steps: the spectrum mirrored to a real even
+    sequence, its DFT's real part (the cepstrum, times SIZE), cut, and the real part of that one's DFT over SIZE."""
     n0 = max(4, math.floor(lifter_seconds * sr))
     keep = np.ones(SIZE)
     keep[n0:SIZE - n0 + 1] = 0
-    # The dB spectrum mirrored to a real even sequence: its DFT is real, and a forward DFT / size inverts it.
-    full = g.op("Concat", [db, g.slice(db, SIZE // 2 - 1, 0, 2, step=-1)], axis=2)
-    cep = g.mul(g.take(g.rdft(full, SIZE), 0, 3), g.const(keep, np.float32))
-    return g.div(g.slice(g.take(g.rdft(cep, SIZE), 0, 3), 0, SIZE // 2 + 1, 2), g.scalar(float(SIZE)))
+    db = np.eye(SIZE // 2 + 1)
+    full = np.concatenate([db, db[:, SIZE // 2 - 1:0:-1]], axis=1)
+    cep = np.fft.fft(full, axis=1).real * keep
+    return np.fft.fft(cep, axis=1).real[:, :SIZE // 2 + 1] / SIZE
 
 
 def k_max(sr: int, max_hz: float) -> int:
@@ -440,7 +443,7 @@ def build(sr: int, out: str) -> None:
     g = Graph()
     seg, frames = power_frames(g, "x", n)
     db = power_db(g, seg)
-    outputs = [(g.slice(compared(g, db, sr, lifter), 1, k_max(sr, max_hz) + 1, 2), name, [1, frames, k_max(sr, max_hz)]) for name, lifter, max_hz in DISTANCES]
+    outputs = [(compared(g, db, sr, lifter, max_hz), name, [1, frames, k_max(sr, max_hz)]) for name, lifter, max_hz in DISTANCES]
     outputs.append((g.op("ReduceSum", [g.mul(seg, seg), g.ints(2)], keepdims=0), "energy", [1, frames]))
     g.save(os.path.join(out, "reference_%d.onnx" % sr), [x_info], outputs)
 
@@ -449,7 +452,7 @@ def build(sr: int, out: str) -> None:
         seg, frames = power_frames(g, "y", n)
         ref_info = h.make_tensor_value_info("ref", T.FLOAT, [1, frames, k_max(sr, max_hz)])
         g.save(os.path.join(out, "%s_%d.onnx" % (name, sr)), [ref_info, y_info],
-               [(frame_distance(g, "ref", compared(g, power_db(g, seg), sr, lifter), k_max(sr, max_hz)), "diff", [batch, frames])])
+               [(frame_distance(g, "ref", compared(g, power_db(g, seg), sr, lifter, max_hz), k_max(sr, max_hz)), "diff", [batch, frames])])
 
     g = Graph()
     f, rel, nc, levels, frames, points = shs(g, "y", "length", sr, n, tables["shs"])

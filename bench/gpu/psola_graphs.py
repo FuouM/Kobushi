@@ -5,10 +5,10 @@
 
 psola_<sr>.onnx renders the grains bench/gpu/psola.ts lays out on the CPU
 (psolaGrains: the pitch marks and their alignment are a chain from mark to
-mark). Grains go to classes in turn, and the grains of a class do not
-overlap, so each output sample takes at most one grain per class: the last
-one started at or before it (a running maximum of the grains' numbers
-scattered at their first samples). Per class C, grain slot G:
+mark). Each grain goes to the class whose last grain ended earliest, and
+the grains of a class do not overlap, so each output sample takes at most
+one grain per class: the last one started at or before it (the running
+count of the class's grain starts). Per class C, grain slot G:
 
   x [n], length []          the signal (zeros after it) and its samples
   vstart, vend [Cv, Gv]     int32, a voiced grain's first and last output
@@ -40,15 +40,18 @@ from graphs import Graph
 
 
 def owners(g: Graph, start: str, classes: int, grains: int, n: int) -> str:
-    """The number (from 1) of the last grain of each class that starts at or before each sample, 0 before the first -> [C, n]."""
-    number = g.const(np.tile(np.arange(1, grains + 1, dtype=np.float32), (classes, 1)), np.float32)
-    marks = g.op("ScatterElements", [g.op("Expand", [g.scalar(0.0), g.ints(classes, n + 1)]), start, number], axis=1)
-    run = g.slice(marks, 0, n, 1)
-    span = 1
-    while span < n:
-        run = g.op("Max", [run, g.op("Pad", [g.slice(run, 0, n - span, 1), g.ints(0, span, 0, 0)])])
-        span *= 2
-    return run
+    """The number (from 1) of the last grain of each class that starts at or before each sample, 0 before the first -> [C, n].
+
+    A class's grains start in order at distinct samples (they do not overlap), so that is the count of its starts at
+    or before the sample (slots without a grain start at n, past the end): a running sum (a doubling running maximum
+    over every sample takes twice as long)."""
+    ones = g.op("Expand", [g.scalar(1.0), g.ints(classes, grains)])
+    marks = g.op("ScatterElements", [g.op("Expand", [g.scalar(0.0), g.ints(classes, n + 1)]), start, ones], axis=1)
+    return g.running_sum(g.slice(marks, 0, n, 1), n, 2, BLOCK)
+
+
+#: Samples per block of the owners' running sum.
+BLOCK = 256
 
 
 def grain_of(g: Graph, owner: str):
@@ -75,17 +78,16 @@ def render(g: Graph, p: dict, n: int) -> str:
     at = g.add(d, read("vshift"))
     valid = g.op("And", [g.op("And", [has, inside]), g.op("LessOrEqual", [d, read("vend")])])
     valid = g.op("And", [valid, g.op("And", [g.op("GreaterOrEqual", [at, g.scalar(0, np.int32)]), g.op("Less", [g.cast(at, T.FLOAT), "length"])])])
-    # x[at - taps/2 + 1 + q] times row `phase` of the interpolator, zeros outside the signal.
+    # x[at - taps/2 + 1 + q] times row `phase` of the interpolator, zeros outside the signal: every start's taps
+    # through every row at once (a [n + 1, rows] table, one MatMul), then each sample's entry.
     front = taps // 2 - 1
+    rows = phases + 1
     padded = g.op("Pad", [g.op("Reshape", ["x", g.ints(n)]), g.ints(front, taps)])
+    windows = g.op("Gather", [padded, g.add(g.const(np.arange(n + 1)[:, None], np.int32), g.const(np.arange(taps)[None, :], np.int32))], axis=0)
+    table = np.asarray(p["interpolator"], dtype=np.float64).reshape(rows, taps)
+    poly = g.op("Reshape", [g.op("MatMul", [windows, g.const(table.T, np.float32)]), g.ints((n + 1) * rows)])
     start = g.op("Min", [g.op("Max", [at, g.scalar(0, np.int32)]), g.scalar(n, np.int32)])
-    row = g.mul(read("vphase"), g.scalar(taps, np.int32))
-    table = g.const(np.asarray(p["interpolator"], dtype=np.float64), np.float32)
-    value = None
-    for q in range(taps):
-        term = g.mul(g.op("Gather", [table, g.add(row, g.scalar(q, np.int32))], axis=0),
-                     g.op("Gather", [padded, g.add(start, g.scalar(q, np.int32))], axis=0))
-        value = term if value is None else g.add(value, term)
+    value = g.op("Gather", [poly, g.add(g.mul(start, g.scalar(rows, np.int32)), read("vphase"))], axis=0)
     w = g.op("Where", [valid, g.mul(read("vgain"), hann(g, j, read("vleft"), read("vright"))), g.scalar(0.0)])
     y = g.op("ReduceSum", [g.mul(w, value), g.ints(0)], keepdims=0)
     cover = g.op("ReduceSum", [w, g.ints(0)], keepdims=0)

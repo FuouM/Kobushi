@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import * as ort from 'onnxruntime-node';
 import { semitonesToRatio, type F0Track } from '../../src/index.ts';
 import { GRAIN_PHASES, psolaGrains, type PsolaGrain, type PsolaGrains } from '../../src/psola.ts';
-import { gpuSession, runOnDevice } from './device.ts';
+import { gpuSession, runOnDevice, type GpuSession } from './device.ts';
 import { DEFAULT_GRAPH_DIR } from './dsp.ts';
 
 /** The `psola` section of tables_<sr>.json (bench/gpu/tables.ts psolaTables), without the interpolator. */
@@ -69,7 +69,7 @@ export function psolaShapes(dir: string = DEFAULT_GRAPH_DIR): (sampleRate: numbe
 
 export async function loadPsolaDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<PsolaDevice> {
   const shapeOf = psolaShapes(dir);
-  const sessions = new Map<number, Promise<ort.InferenceSession>>();
+  const sessions = new Map<number, Promise<GpuSession>>();
   return {
     async render(x, sampleRate, plan) {
       const { maxSamples, psola: p } = shapeOf(sampleRate);
@@ -104,9 +104,10 @@ export async function loadPsolaDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<
 }
 
 /**
- * Grains in classes, in turn: grain g goes to class g mod `classes`, slot
- * g / classes, and must start after the previous grain of its class ends.
- * Grains that cover no sample are left out (they add nothing).
+ * Grains in classes: each grain goes to the class whose last grain ended
+ * earliest, and must start after that end (grains come in order of their
+ * starts, so a class's grains stay in order). Grains that cover no sample are
+ * left out (they add nothing).
  */
 function classes(
   grains: PsolaGrain[],
@@ -119,13 +120,12 @@ function classes(
 ): void {
   const ends = new Float64Array(count).fill(-1);
   const used = new Int32Array(count);
-  let next = 0;
   for (const g of grains) {
     const [start, end] = extent(g);
     if (end < start) continue;
-    const c = next % count;
-    next++;
-    if (start <= ends[c]) throw new Error(`the PSOLA graph keeps ${count} ${kind} grains in flight; a grain at ${g.dst.toFixed(1)} overlaps the one ${count} before it`);
+    let c = 0;
+    for (let k = 1; k < count; k++) if (ends[k] < ends[c]) c = k;
+    if (start <= ends[c]) throw new Error(`the PSOLA graph keeps ${count} ${kind} grains in flight; the grain at ${g.dst.toFixed(1)} overlaps ${count} others`);
     if (used[c] === slots) throw new Error(`the PSOLA graph holds ${slots * count} ${kind} grains, the shift needs more`);
     fill(c * slots + used[c]++, g, start, end);
     ends[c] = end;

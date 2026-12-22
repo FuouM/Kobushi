@@ -47,7 +47,7 @@ import { envelopeAt as hnmEnvelopeAt, type Frame as HnmFrame } from '../../src/h
 import { f0PerSample, semitonesToRatio, type F0Track } from '../../src/index.ts';
 import { fundamentalTilt } from '../../src/voice-source.ts';
 import { clampSlope, envelopeAt as whispEnvelopeAt, fundamentalPhase, slopeAt, type Frame as WhispFrame } from '../../src/whisp.ts';
-import { gpuSession, runOnDevice } from './device.ts';
+import { gpuSession, runOnDevice, type GpuSession } from './device.ts';
 import { DEFAULT_GRAPH_DIR } from './dsp.ts';
 
 const TWO_PI = 2 * Math.PI;
@@ -156,7 +156,7 @@ function shapeReader(dir: string): (sampleRate: number) => Shape {
 /** The device half: the graphs' sessions, every run through `onDevice`; inputs padded to the graphs' shapes, outputs trimmed. */
 export async function loadHarmonicDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<HarmonicDevice> {
   const shapeOf = shapeReader(dir);
-  const sessions = new Map<string, Promise<ort.InferenceSession>>();
+  const sessions = new Map<string, Promise<GpuSession>>();
   /** A graph's outputs, in its order. */
   const run = (name: string, sampleRate: number, feeds: Record<string, ort.Tensor>): Promise<Float32Array[]> => {
     const file = join(dir, `${name}_${sampleRate}.onnx`);

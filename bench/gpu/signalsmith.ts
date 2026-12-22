@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import * as ort from 'onnxruntime-node';
 import { semitonesToRatio, type F0Track } from '../../src/index.ts';
 import { signalsmithPredict, type SignalsmithBlock } from '../../src/signalsmith.ts';
-import { gpuSession, runOnDevice } from './device.ts';
+import { gpuSession, runOnDevice, type GpuSession } from './device.ts';
 import { DEFAULT_GRAPH_DIR } from './dsp.ts';
 
 /** The `signalsmith` section of tables_<sr>.json (bench/gpu/tables.ts signalsmithTables), without the window. */
@@ -66,8 +66,8 @@ function shapes(dir: string): (sampleRate: number) => { maxSamples: number; sign
 
 export async function loadSignalsmithDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<SignalsmithDevice> {
   const shapeOf = shapes(dir);
-  const sessions = new Map<string, Promise<ort.InferenceSession>>();
-  const session = (graph: string, sampleRate: number): Promise<ort.InferenceSession> => {
+  const sessions = new Map<string, Promise<GpuSession>>();
+  const session = (graph: string, sampleRate: number): Promise<GpuSession> => {
     const file = join(dir, `${graph}_${sampleRate}.onnx`);
     let s = sessions.get(file);
     if (!s) {

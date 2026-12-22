@@ -8,9 +8,10 @@ are fixed, as in graphs.py, and each graph is sized for the largest ratio of
 its size in the tables (pv.sizes): n samples (the bench's longest clip), K
 frames of N samples and B = N/2 + 1 bins, S stretched samples, T resampler
 taps. A shift runs on the smallest size that holds its ratio: the cost goes
-with K, and a ratio up to 1 needs half the frames of one up to 2.
+with K, and a ratio up to 1 needs half the frames of one up to 2. A size is
+named by its largest shift: s0, s4, s7 and s12 semitones.
 
-  pv_r<maxRatio>_<sr>.onnx   pvShift(x, sr, ratio) with preserveFormants:
+  pv_<size>_<sr>.onnx   pvShift(x, sr, ratio) with preserveFormants:
                  the stretch (pvStretchMapped with identity phase locking,
                  the harmonic envelope in voiced frames and the cepstral one
                  elsewhere) and resampleByStep. Without preserveFormants it
@@ -364,7 +365,7 @@ def build(sr: int, out: str) -> None:
                   info("lo", T.INT32, [bins]), info("hi", T.INT32, [bins]), info("t", T.FLOAT, [bins]), info("gain", T.FLOAT, [bins])]
         g = Graph()
         y = resample(g, stretch(g, n, p), p)
-        g.save(os.path.join(out, "pv_r%d_%d.onnx" % (p["maxRatio"], sr)), inputs, [(y, "y", [n])])
+        g.save(os.path.join(out, "pv_%s_%d.onnx" % (p["name"], sr)), inputs, [(y, "y", [n])])
 
 
 def main() -> None:

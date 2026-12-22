@@ -30,7 +30,7 @@ import { MAX_SECONDS } from '../corpora/prepare.ts';
 import { getFFTSizeForCheapTrick } from '../../src/world/cheaptrick.ts';
 import { kPi, Randn } from '../../src/world/common.ts';
 import { getTimeBase } from '../../src/world/synthesis.ts';
-import { gpuSession, runOnDevice } from './device.ts';
+import { gpuSession, runOnDevice, type GpuSession } from './device.ts';
 import { DEFAULT_GRAPH_DIR } from './dsp.ts';
 import { WORLD_CLASSES, WORLD_F0_CAP, WORLD_FRAME_MS, WORLD_PULSES, WORLD_PULSES_SMALL } from './world-shape.ts';
 
@@ -135,8 +135,8 @@ export async function loadGpuWorld(dir: string = DEFAULT_GRAPH_DIR): Promise<Gpu
     }
     return s;
   };
-  const sessions = new Map<string, Promise<ort.InferenceSession>>();
-  const session = (kind: string, sampleRate: number): Promise<ort.InferenceSession> => {
+  const sessions = new Map<string, Promise<GpuSession>>();
+  const session = (kind: string, sampleRate: number): Promise<GpuSession> => {
     const file = join(dir, `world_${kind}_${sampleRate}.onnx`);
     let s = sessions.get(file);
     if (!s) {

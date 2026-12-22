@@ -51,6 +51,17 @@ export interface Devices {
   signalsmith: SignalsmithDevice;
 }
 
+/** The bench methods whose GPU ports run on each device half (bench/run.ts releases a half's sessions once none has tasks left). */
+export const DEVICE_USERS: Record<keyof Devices, readonly string[]> = {
+  harvest: ['world'],
+  pv: ['pv', 'pv-formant', 'pghi'],
+  harmonic: ['whisp', 'hnm'],
+  wsola: ['wsola'],
+  psola: ['psola', 'lpc'],
+  lpc: ['lpc'],
+  signalsmith: ['signalsmith'],
+};
+
 export const loadDevices = async (): Promise<Devices> => ({
   harvest: await loadHarvestDevice(),
   pv: await loadPvDevice(),
@@ -204,13 +215,23 @@ export function gpuService(
   };
   return (worker, request) => {
     answer(worker, request).then(
-      (result) => worker.postMessage({ gpuReply: request.gpu, result } satisfies GpuReply),
+      // Moved, not copied: a copy costs this thread, which runs the device, as much again. An input's analysis is
+      // kept here for the other workers on its clip; every other result is the request's own.
+      (result) => worker.postMessage({ gpuReply: request.gpu, result } satisfies GpuReply, request.kind === 'input' ? [] : buffersOf(result)),
       (e: Error) => {
         worker.postMessage({ gpuReply: request.gpu, error: e.message } satisfies GpuReply);
         onFailure(new Error(`GPU request failed (${request.kind === 'device' ? `${request.device}.${request.method}` : `${request.kind}, ${request.sampleRate} Hz`}): ${e.message}`));
       },
     );
   };
+}
+
+/** The distinct buffers of the typed arrays in `value` (in arrays and plain objects, at any depth). */
+function buffersOf(value: unknown, into = new Set<ArrayBuffer>()): ArrayBuffer[] {
+  if (ArrayBuffer.isView(value)) into.add(value.buffer as ArrayBuffer);
+  else if (Array.isArray(value)) for (const v of value) buffersOf(v, into);
+  else if (value && typeof value === 'object') for (const v of Object.values(value)) buffersOf(v, into);
+  return [...into];
 }
 
 /**
@@ -226,11 +247,12 @@ export function gpuScoring(
   const waiting = new Map<number, { resolve: (v: never) => void; reject: (e: Error) => void }>();
   let next = 0;
   // Executor form: Promise.withResolvers is ES2024, and the project's lib is ES2022.
-  const ask = <T>(request: Request): Promise<T> =>
+  /** `moved`: buffers made for this request, handed over instead of copied (the main thread runs the device). */
+  const ask = <T>(request: Request, moved: ArrayBuffer[] = []): Promise<T> =>
     new Promise<T>((resolve, reject) => {
       const gpu = next++;
       waiting.set(gpu, { resolve: resolve as (v: never) => void, reject });
-      port.postMessage({ gpu, ...request } satisfies GpuRequest);
+      port.postMessage({ gpu, ...request } satisfies GpuRequest, moved);
     });
   const concat = (parts: Float32Array[]): Float32Array => {
     const flat = new Float32Array(parts.reduce((n, p) => n + p.length, 0));
@@ -261,7 +283,8 @@ export function gpuScoring(
         return { track: r.shs, ms: r.shsMs };
       },
       async signals(sampleRate, ys) {
-        const raw = await ask<RawShs>({ kind: 'shs', sampleRate, rows: ys.length, ys: concat(ys) });
+        const flat = concat(ys);
+        const raw = await ask<RawShs>({ kind: 'shs', sampleRate, rows: ys.length, ys: flat }, [flat.buffer as ArrayBuffer]);
         return ys.map((y, b) => shsTrackOf(raw, b, y, sampleRate));
       },
     },
@@ -272,12 +295,15 @@ export function gpuScoring(
     async outputs(clip, key, ys) {
       const { sampleRate } = clip;
       const waves16 = mos ? concat(ys.map((y) => utmosInput(y, sampleRate))) : undefined;
-      const r = await ask<OutputsResult>({ kind: 'outputs', key, sampleRate, rows: ys.length, ys: concat(ys), waves16 });
+      const flat = concat(ys);
+      const moved = waves16 ? [flat.buffer as ArrayBuffer, waves16.buffer as ArrayBuffer] : [flat.buffer as ArrayBuffer];
+      const r = await ask<OutputsResult>({ kind: 'outputs', key, sampleRate, rows: ys.length, ys: flat, waves16 }, moved);
       const mosOf = await scores(r.ssl, ys.length);
       return ys.map((_, b) => ({ ...analysisOf(r.raw, b, sampleRate), envelope: r.envelope[b], mos: mosOf[b] }));
     },
     async roundTrips(clip, key, backs) {
-      const r = await ask<Float32Array>({ kind: 'lsd', key, sampleRate: clip.sampleRate, rows: backs.length, ys: concat(backs) });
+      const flat = concat(backs);
+      const r = await ask<Float32Array>({ kind: 'lsd', key, sampleRate: clip.sampleRate, rows: backs.length, ys: flat }, [flat.buffer as ArrayBuffer]);
       return Array.from(r);
     },
   };

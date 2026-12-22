@@ -30,7 +30,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as ort from 'onnxruntime-node';
 import { semitonesToRatio, type F0Track } from '../../src/index.ts';
-import { gpuSession, runOnDevice } from './device.ts';
+import { gpuSession, runOnDevice, type GpuSession } from './device.ts';
 import { DEFAULT_GRAPH_DIR } from './dsp.ts';
 
 /** The `pv` section of tables_<sr>.json (bench/gpu/tables.ts pvTables), without the tables only the graph reads. */
@@ -38,7 +38,7 @@ export interface PvShape {
   fftSize: number;
   hop: number;
   /** The graphs' sizes, smallest first: a shift runs on the first whose maxRatio holds its ratio. */
-  sizes: { maxRatio: number; frames: number }[];
+  sizes: { name: string; maxRatio: number; frames: number }[];
   rolloff: number;
   harmonicReach: number;
   harmonicLevels: number;
@@ -71,7 +71,7 @@ export function pvShapes(dir: string = DEFAULT_GRAPH_DIR): (sampleRate: number) 
  * so a plan crosses a worker boundary by structured clone.
  */
 export interface PvPlan {
-  /** The graph's name without the sample rate: `pv_r<maxRatio>` or `pghi_r<maxRatio>`. */
+  /** The graph's name without the sample rate: `pv_<size>` or `pghi_<size>`. */
   graph: string;
   pos: Int32Array;
   ha: Float32Array;
@@ -98,8 +98,8 @@ export interface PvDevice {
 
 export async function loadPvDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<PvDevice> {
   const shapeOf = pvShapes(dir);
-  const sessions = new Map<string, Promise<ort.InferenceSession>>();
-  const session = (graph: string, sampleRate: number): Promise<ort.InferenceSession> => {
+  const sessions = new Map<string, Promise<GpuSession>>();
+  const session = (graph: string, sampleRate: number): Promise<GpuSession> => {
     const file = join(dir, `${graph}_${sampleRate}.onnx`);
     let s = sessions.get(file);
     if (!s) {
@@ -228,7 +228,7 @@ export function pvPlan(
       gain[b] = loudness;
     }
   }
-  const graph = `${phase === 'pghi' ? 'pghi' : 'pv'}_r${size.maxRatio}`;
+  const graph = `${phase === 'pghi' ? 'pghi' : 'pv'}_${size.name}`;
   return { graph, pos, ha, length: stretched, base, frac, fc: Math.min(1, 1 / ratio) * p.rolloff, voiced, left, right, last, lo, hi, t, gain };
 }
 

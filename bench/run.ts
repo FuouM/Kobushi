@@ -63,7 +63,7 @@ import { cpuScoring, measureTask, type Scoring } from './scoring.ts';
 import { loadGpuDsp } from './gpu/dsp.ts';
 import { deviceSeconds, deviceSecondsByLabel } from './gpu/device.ts';
 import { loadGpuWorld } from './gpu/world.ts';
-import { gpuScoring, gpuService, loadDevices, type GpuReply, type GpuRequest } from './gpu/service.ts';
+import { DEVICE_USERS, gpuScoring, gpuService, loadDevices, type GpuReply, type GpuRequest } from './gpu/service.ts';
 
 const REPO = fileURLToPath(new URL('../', import.meta.url));
 
@@ -156,6 +156,16 @@ async function runPool(tasks: Task[], jobs: number, cfg: WorkerConfig, onResult:
       ? { dsp: await loadGpuDsp(), world: await loadGpuWorld(), devices: await loadDevices(), encoder: cfg.mos ? await loadUtmosEncoder() : undefined }
       : undefined;
   const serve = gpu && gpuService(gpu.dsp, gpu.world, gpu.devices, gpu.encoder, gpuFailed);
+  // A method's GPU sessions are released once no task of a method that uses them is left (see the task order).
+  const left = new Map<string, number>();
+  for (const t of tasks) left.set(t.method, (left.get(t.method) ?? 0) + 1);
+  const finished = async (method: string): Promise<void> => {
+    left.set(method, left.get(method)! - 1);
+    if (!gpu || left.get(method)! > 0) return;
+    const idle = (users: readonly string[]) => users.includes(method) && users.every((m) => !left.get(m));
+    if (idle(['world'])) await gpu.world.close();
+    for (const [name, users] of Object.entries(DEVICE_USERS) as [keyof typeof DEVICE_USERS, readonly string[]][]) if (idle(users)) await gpu.devices[name].close();
+  };
 
   const pool = Promise.all(
     workers.map(async (w) => {
@@ -178,6 +188,7 @@ async function runPool(tasks: Task[], jobs: number, cfg: WorkerConfig, onResult:
         const result = await done;
         results.push(result);
         onResult(task, result);
+        await finished(task.method);
       }
       fail = () => undefined;
       await w.terminate();
@@ -285,7 +296,14 @@ async function main(): Promise<void> {
   const tasks: Task[] = [];
   for (const [corpus, clips] of clipsByCorpus)
     for (const clip of clips) for (const method of methods) if (!done.has(taskKey({ corpus, clip: clip.id, method }))) tasks.push({ id: tasks.length, corpus, clip, method, shifts });
-  tasks.sort((a, b) => (COST[b.method] ?? 1000) * b.clip.signal.length - (COST[a.method] ?? 1000) * a.clip.signal.length);
+  // On the GPU the tasks go method by method (costliest first, longest clips first within one), so runPool can
+  // release a method's sessions once its tasks are done and the device holds few methods' graphs at a time.
+  const cost = (t: Task) => (COST[t.method] ?? 1000) * t.clip.signal.length;
+  tasks.sort(
+    cfg.device === 'gpu'
+      ? (a, b) => (COST[b.method] ?? 1000) - (COST[a.method] ?? 1000) || b.method.localeCompare(a.method) || b.clip.signal.length - a.clip.signal.length
+      : (a, b) => cost(b) - cost(a),
+  );
   const clipCount = [...clipsByCorpus.values()].reduce((a, c) => a + c.length, 0);
   log(
     `${clipCount} clips (${[...clipsByCorpus].map(([c, x]) => `${c} ${x.length}`).join(', ')}) × ${methods.length} methods × ${shifts.length} shifts, ` +

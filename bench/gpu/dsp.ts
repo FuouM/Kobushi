@@ -32,7 +32,7 @@ import * as ort from 'onnxruntime-node';
 import { smoothF0, yinFromPicks, yinLayout, type F0Track } from '../../src/yin.ts';
 import { periodicity, shsGrid, shsTrack, type ShsCandidate } from '../../src/shs.ts';
 import { POWER_FRAME, POWER_HOP, hnrFromPeaks, hnrLayout, meanOverActive } from '../metrics.ts';
-import { gpuSession, runOnDevice } from './device.ts';
+import { gpuSession, runOnDevice, type GpuSession } from './device.ts';
 
 export const DEFAULT_GRAPH_DIR = fileURLToPath(new URL('../../.scratch/models/gpu-dsp/', import.meta.url));
 /** The options of bench/metrics.ts f0Track. */
@@ -151,8 +151,8 @@ export async function loadGpuDsp(dir: string = DEFAULT_GRAPH_DIR): Promise<GpuDs
     }
     return s;
   };
-  const sessions = new Map<string, Promise<ort.InferenceSession>>();
-  const session = (kind: string, sampleRate: number): Promise<ort.InferenceSession> => {
+  const sessions = new Map<string, Promise<GpuSession>>();
+  const session = (kind: string, sampleRate: number): Promise<GpuSession> => {
     const file = join(dir, `${kind}_${sampleRate}.onnx`);
     let s = sessions.get(file);
     if (!s) {
@@ -180,7 +180,7 @@ export async function loadGpuDsp(dir: string = DEFAULT_GRAPH_DIR): Promise<GpuDs
     rows: number,
     sampleRate: number,
     extra: Record<string, ort.Tensor>,
-    collect: (out: ort.InferenceSession.ReturnType, count: number, first: number) => void,
+    collect: (out: Record<string, ort.Tensor>, count: number, first: number) => void,
   ): Promise<void> => {
     const shape = shapeOf(sampleRate);
     const n = y.length / rows;
