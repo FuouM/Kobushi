@@ -102,8 +102,8 @@ def at(g: Graph, x: str, index: str) -> str:
     return g.op("GatherElements", [x, index], axis=2)
 
 
-def neighbours(g: Graph, mask: str, frames: int, bins: int):
-    """mask [1, K, B] of 0/1 -> the marked bin at or below each bin, the one at or above, and whether each exists.
+def neighbours(g: Graph, mask: str, frames: int, bins: int, exists: bool = True):
+    """mask [1, K, B] of 0/1 -> the marked bin at or below each bin, the one at or above, and (with `exists`) whether each exists.
 
     The c-th marked bin of a frame is written to slot c of a table (the unmarked ones to a spare slot), and a
     bin reads the slots of its running count.
@@ -114,9 +114,11 @@ def neighbours(g: Graph, mask: str, frames: int, bins: int):
     index = g.op("Expand", [g.const(np.arange(bins)[None, None, :], np.float32), g.ints(1, frames, bins)])
     table = g.op("ScatterElements", [g.op("Expand", [g.scalar(0.0), g.ints(1, frames, bins + 2)]), slot, index], axis=2)
     above = g.sub(g.add(count, g.scalar(1.0)), mask)
+    found = at(g, table, g.cast(count, T.INT32)), at(g, table, g.cast(above, T.INT32))
+    if not exists:
+        return found
     total = g.slice(count, bins - 1, bins, 2)
-    return (at(g, table, g.cast(count, T.INT32)), at(g, table, g.cast(above, T.INT32)),
-            g.op("Greater", [count, g.scalar(0.5)]), g.op("LessOrEqual", [above, total]))
+    return found + (g.op("Greater", [count, g.scalar(0.5)]), g.op("LessOrEqual", [above, total]))
 
 
 def owners(g: Graph, mag: str, frames: int, bins: int) -> str:

@@ -17,7 +17,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hann, resampleByStep } from '../../src/index.ts';
 import { MAX_SECONDS } from '../corpora/prepare.ts';
-import { frameSizes } from '../../src/phaseVocoder.ts';
+import { frameSizes, PGHI_TOLERANCE } from '../../src/phaseVocoder.ts';
+import { PghiIntegrator } from '../../src/pghi.ts';
 import { getKernel, TABLE_RES } from '../../src/resample.ts';
 import { shsGrid, shsSumMatrix } from '../../src/shs.ts';
 import { makeWindow } from '../../src/windows.ts';
@@ -205,7 +206,27 @@ function pvTables(sampleRate: number, maxSamples: number) {
     harmonicReach: Math.round(capBins + w),
     /** Window sizes 2^0 .. 2^(levels - 1) cover the widest search (2 w + 1 bins) in two. */
     harmonicLevels: 32 - Math.clz32(2 * w + 1),
+    /** PghiIntegrator's relative magnitude tolerance. */
+    pghiTolerance: PGHI_TOLERANCE,
   };
+}
+
+/**
+ * The random phases PghiIntegrator gives the bins below its tolerance, in
+ * the order it draws them, `count` of them: an integrator run on frames of
+ * zeros draws one per bin.
+ */
+function pghiRandomPhases(N: number, Hs: number, count: number): Float32Array {
+  const bins = (N >> 1) + 1;
+  const integrator = new PghiIntegrator(N, PGHI_TOLERANCE);
+  const zeros = new Float64Array(bins);
+  const frame = new Float64Array(bins);
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i += bins) {
+    integrator.frame(zeros, zeros, zeros, zeros, Hs, frame);
+    out.set(frame.subarray(0, Math.min(bins, count - i)), i);
+  }
+  return out;
 }
 
 /** Samples either side of the signal the harmonic graphs can read (zeros): past the widest whisp frame at its steepest chirp. */
@@ -284,6 +305,11 @@ for (const sampleRate of opt('--rates', '44100,48000').split(',').map(Number)) {
     harmonic: harmonicTables(sampleRate, maxSamples),
   };
   writeFileSync(file, JSON.stringify(tables));
+  // Every bin of every frame of the largest phase-vocoder graph may draw one.
+  const pv = tables.pv;
+  const draws = pv.sizes[pv.sizes.length - 1].frames * (pv.fftSize / 2 + 1);
+  const phases = pghiRandomPhases(pv.fftSize, pv.hop, draws);
+  writeFileSync(join(out, `pghi_random_${sampleRate}.f32`), new Uint8Array(phases.buffer));
   const r = tables.shs.resample;
   console.log(`wrote ${file}: SHS at ${tables.shs.grid.rate} Hz, resample ${r.phases} phases x ${r.taps} taps, stride ${r.stride}`);
 }

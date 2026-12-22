@@ -288,8 +288,9 @@ export function gpuScoring(
   };
   const shifts: Record<string, PitchShifter['shift']> = {
     world: worldShift,
-    pv: (x, sampleRate, semitones) => pv(x, sampleRate, semitones, false),
-    'pv-formant': (x, sampleRate, semitones, f0) => pv(x, sampleRate, semitones, true, f0),
+    pv: (x, sampleRate, semitones) => pv(x, sampleRate, semitones, 'pv'),
+    'pv-formant': (x, sampleRate, semitones, f0) => pv(x, sampleRate, semitones, 'pv-formant', f0),
+    pghi: (x, sampleRate, semitones, f0) => pv(x, sampleRate, semitones, 'pghi', f0),
     whisp: (x, sampleRate, semitones, f0) => harmonic.whisp(x, sampleRate, semitones, tracked('whisp', f0)),
     hnm: (x, sampleRate, semitones, f0) => harmonic.hnm(x, sampleRate, semitones, tracked('hnm', f0)),
   };

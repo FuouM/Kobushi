@@ -1,10 +1,11 @@
 /**
- * pv.ts — src/phaseVocoder.ts's pitch shift (the bench's `pv` and
- * `pv-formant`) on the GPU (the graph of bench/gpu/pv_graphs.py).
+ * pv.ts — src/phaseVocoder.ts's pitch shift (the bench's `pv`, `pv-formant`
+ * and `pghi`) on the GPU (the graphs of bench/gpu/pv_graphs.py and
+ * bench/gpu/pghi_graphs.py, which take the same inputs).
  *
  *   const device = await loadPvDevice();          // the thread that owns the GPU
  *   const shift = pvOn(device);                   // any thread (device.run reached over its boundary)
- *   const y = await shift(x, 48000, 7, true, track);
+ *   const y = await shift(x, 48000, 7, 'pv-formant', track);
  *
  * Two halves, so that the bench's workers do theirs and the thread that owns
  * the device does only the run:
@@ -70,7 +71,7 @@ export function pvShapes(dir: string = DEFAULT_GRAPH_DIR): (sampleRate: number) 
  * so a plan crosses a worker boundary by structured clone.
  */
 export interface PvPlan {
-  /** The graph's name without the sample rate: `pv_r<maxRatio>`. */
+  /** The graph's name without the sample rate: `pv_r<maxRatio>` or `pghi_r<maxRatio>`. */
   graph: string;
   pos: Int32Array;
   ha: Float32Array;
@@ -102,7 +103,7 @@ export async function loadPvDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<PvD
     const file = join(dir, `${graph}_${sampleRate}.onnx`);
     let s = sessions.get(file);
     if (!s) {
-      if (!existsSync(file)) throw new Error(`no GPU graph ${file}: run bench/gpu/pv_graphs.py --rates ${sampleRate}`);
+      if (!existsSync(file)) throw new Error(`no GPU graph ${file}: run bench/gpu/pv_graphs.py and bench/gpu/pghi_graphs.py --rates ${sampleRate}`);
       sessions.set(file, (s = gpuSession(file)));
     }
     return s;
@@ -144,10 +145,18 @@ export async function loadPvDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<PvD
 }
 
 /**
- * The plan of pvShift(x, sampleRate, ratio, { preserveFormants: track !== undefined, f0Track: track })
+ * The plan of pvShift(x, sampleRate, ratio, { preserveFormants: track !== undefined, f0Track: track, phase })
  * for `length` samples.
  */
-export function pvPlan(length: number, sampleRate: number, ratio: number, track: F0Track | undefined, maxSamples: number, p: PvShape): PvPlan {
+export function pvPlan(
+  length: number,
+  sampleRate: number,
+  ratio: number,
+  track: F0Track | undefined,
+  phase: 'vocoder' | 'pghi',
+  maxSamples: number,
+  p: PvShape,
+): PvPlan {
   const { fftSize: N, hop: Hs } = p;
   const size = p.sizes.find((s) => ratio <= s.maxRatio);
   const largest = p.sizes[p.sizes.length - 1].maxRatio;
@@ -219,26 +228,32 @@ export function pvPlan(length: number, sampleRate: number, ratio: number, track:
       gain[b] = loudness;
     }
   }
-  return { graph: `pv_r${size.maxRatio}`, pos, ha, length: stretched, base, frac, fc: Math.min(1, 1 / ratio) * p.rolloff, voiced, left, right, last, lo, hi, t, gain };
+  const graph = `${phase === 'pghi' ? 'pghi' : 'pv'}_r${size.maxRatio}`;
+  return { graph, pos, ha, length: stretched, base, frac, fc: Math.min(1, 1 / ratio) * p.rolloff, voiced, left, right, last, lo, hi, t, gain };
 }
 
+/** The bench's phase-vocoder methods: pghi is pv-formant with PGHI phases. */
+export type PvMethod = 'pv' | 'pv-formant' | 'pghi';
+
 /**
- * pitchShift(x, sampleRate, semitones, { method: formant ? 'pv-formant' : 'pv', f0: track }) with the
- * graph run by `device`: one device run per shift. `track` is the f0 the envelope is estimated with
- * (formant only, where it is required: the bench's tracking hands it over).
+ * pitchShift(x, sampleRate, semitones, { method, f0: track }) with the graph run by `device`: one
+ * device run per shift. `track` is the f0 the envelope is estimated with (pv-formant and pghi, where
+ * it is required: the bench's tracking hands it over).
  */
 export function pvOn(
   device: Pick<PvDevice, 'run'>,
   dir: string = DEFAULT_GRAPH_DIR,
-): (x: Float32Array, sampleRate: number, semitones: number, formant: boolean, track?: F0Track) => Promise<Float32Array> {
+): (x: Float32Array, sampleRate: number, semitones: number, method: PvMethod, track?: F0Track) => Promise<Float32Array> {
   const shapeOf = pvShapes(dir);
-  return async (x, sampleRate, semitones, formant, track) => {
+  return async (x, sampleRate, semitones, method, track) => {
     const ratio = semitonesToRatio(semitones);
     // pvShift: unity is a copy.
     if (ratio === 1) return new Float32Array(x);
     const { maxSamples, pv } = shapeOf(sampleRate);
     if (x.length > maxSamples) throw new Error(`the phase-vocoder graph takes up to ${maxSamples} samples, got ${x.length}`);
-    if (formant && !track) throw new Error('pv-formant on the GPU takes its f0 track from the bench; none was passed');
-    return device.run(x, sampleRate, pvPlan(x.length, sampleRate, ratio, formant ? track : undefined, maxSamples, pv));
+    const formant = method !== 'pv';
+    if (formant && !track) throw new Error(`${method} on the GPU takes its f0 track from the bench; none was passed`);
+    const phase = method === 'pghi' ? 'pghi' : 'vocoder';
+    return device.run(x, sampleRate, pvPlan(x.length, sampleRate, ratio, formant ? track : undefined, phase, maxSamples, pv));
   };
 }

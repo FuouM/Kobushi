@@ -145,6 +145,9 @@ export interface PhaseVocoderOptions {
   resample?: SincOptions;
 }
 
+/** `pghiTolerance`'s default (the paper's). */
+export const PGHI_TOLERANCE = 1e-6;
+
 interface EnvelopeWork {
   re: Float64Array;
   im: Float64Array;
@@ -418,7 +421,7 @@ function pvStretchMapped(
     }
   };
 
-  const pghi = opts.phase === 'pghi' ? new PghiIntegrator(N, opts.pghiTolerance ?? 1e-6) : null;
+  const pghi = opts.phase === 'pghi' ? new PghiIntegrator(N, opts.pghiTolerance ?? PGHI_TOLERANCE) : null;
   const dt = new Float64Array(half + 1);
   const df = new Float64Array(half + 1);
   const phC = new Float64Array(half + 1);

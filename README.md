@@ -701,9 +701,9 @@ On the GPU, the bench runs:
   distance, SHS tracking for the shift back, and the UTMOS encoder (the
   UTMOS head runs on each worker's CPU);
 - `world` (Harvest, CheapTrick, D4C and synthesis), `pv`, `pv-formant`,
-  `whisp` and `hnm`.
+  `pghi`, `whisp` and `hnm`.
 
-`pghi`, `signalsmith`, `lpc`, `psola` and `wsola` still run on the CPU.
+`signalsmith`, `lpc`, `psola` and `wsola` still run on the CPU.
 Each graph is the float32 transcription of the library's code, and a check
 script per part compares the two on real clips.
 
@@ -717,6 +717,7 @@ python -B bench/gpu/graphs.py            # YIN/HNR, envelope, log-spectral dista
 python -B bench/gpu/world_graphs.py      # WORLD analysis and synthesis
 python -B bench/gpu/harvest_graphs.py    # Harvest
 python -B bench/gpu/pv_graphs.py         # pv, pv-formant
+python -B bench/gpu/pghi_graphs.py       # pghi
 python -B bench/gpu/harmonic_graphs.py   # whisp, hnm
 python -B bench/utmos/export_onnx.py     # UTMOS encoder + head; needs .scratch/SpeechMOS and bench/utmos/fetch.ts
 ```
@@ -727,7 +728,7 @@ python -B bench/utmos/export_onnx.py     # UTMOS encoder + head; needs .scratch/
 | SHS tracking | `bench/gpu/check-shs.ts` |
 | WORLD | `bench/gpu/check-world.ts` |
 | Harvest | `bench/gpu/check-harvest.ts` |
-| pv | `bench/gpu/check-pv.ts` |
+| pv, pv-formant, pghi | `bench/gpu/check-pv.ts` |
 | whisp and hnm | `bench/gpu/check-harmonic.ts` |
 | UTMOS | `bench/utmos/gpu-check.ts` |
 
