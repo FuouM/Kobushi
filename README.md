@@ -144,6 +144,8 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 | `windows.ts` | Window shapes (Hann, Hamming, Blackman, Blackman–Harris, triangular) for the options below | Harris 1978 |
 | `variants.ts` | Option tables, presets and validation for every method | — |
 | `wsola.ts` | WSOLA time stretch (30 ms frames, ±12 ms similarity search) + resampling → pitch shift (formants move) | Verhelst & Roelands 1993 |
+| `oscillators.ts` | Sums a frame's harmonics as rotating phasors, shared by hnm and whisp | — |
+| `wasm/` | `signal.ts`: dot product, sinc, oscillator, single-bin and row-sum kernels with their JavaScript counterparts; `runtime.ts`: loading and the FFT; `kernels.ts`, `emit.ts`: the kernels and their encoder | — |
 | `resample.ts` | Kaiser-windowed-sinc resampler (tabulated kernel, anti-aliasing when decimating), plus linear | Smith & Gossett 1984; Kaiser 1974 |
 | `phaseVocoder.ts` | STFT phase vocoder time stretch with identity phase locking, then resampling. `preserveFormants`: per-frame envelope E(f), magnitudes × E(r·f)/E(f) before resampling, × √r for equal loudness | Flanagan & Golden 1966; Dolson 1986; Laroche & Dolson 1999; Röbel & Rodet 2005 |
 | `lpc.ts` | LPC source–filter shift: pre-emphasis, autocorrelation + Levinson–Durbin, PARCOR-domain coefficient interpolation, inverse filter → residual, PSOLA (or PV) on the residual, re-filter, de-emphasis. Exact reconstruction at ratio 1 | Atal & Hanauer 1971; Makhoul 1975; Moulines & Laroche 1995 |
@@ -272,6 +274,15 @@ as far as I found, does not.
    residual also holds everything above its maximum voiced frequency, re-times
    it by default.)
 
+Between harmonics the envelope is interpolated in log amplitude. Below the
+first one there is nothing to interpolate, and a shift down puts the new
+fundamental exactly there. Holding the first harmonic's level made it too weak,
+so the envelope rises by 6 dB per octave towards 0 Hz instead (at most 20 dB).
+On the ground truth that brings the downward envelope error from 2.14 to
+2.09 dB, and on the real take a −6 st shift has its fundamental 9.7 dB below the
+sung one instead of 12.7. It only matters when the envelope is read below the
+first harmonic: shifts down, or formants moved up further than the pitch.
+
 The new fundamental phase is the analysed one scaled by the ratio, so jitter
 is kept, and at ratio 1 WHiSP rebuilds its input exactly (max error ≈ 1e-11).
 Output length equals input length by construction.
@@ -315,16 +326,21 @@ The hot loops run in small WebAssembly SIMD kernels when the runtime supports
 them, with the plain JavaScript loops as the fallback:
 
 - **FFT** (every method): radix-4 transform, in a SIMD kernel from N = 64 up.
-- **SwiftF0**: the network's convolutions and matrix products.
-- **HNM**: harmonic synthesis sums each frame's harmonics with a rotating
-  phasor instead of one `cos` per harmonic per sample (JavaScript, both paths).
+- **Dot products**: windowed-sinc interpolation (resampling, WHiSP's warped
+  frames), WSOLA's similarity search, PSOLA's mark alignment, LPC's
+  autocorrelation and filters.
+- **Oscillator bank** (`oscillators.ts`): hnm and whisp sum a frame's harmonics
+  as rotating phasors instead of one `cos` per harmonic per sample.
+- **Single-bin sums** (Harvest's refinement) and **row sums** (SwiftF0's
+  convolutions and matrix products).
 
 The kernels are written in TypeScript (`src/wasm/kernels.ts`) and assembled
-into a ~2 KB module at first use by a tiny encoder (`src/wasm/emit.ts`), so
+into two modules (1.7 and 2.8 KB) at first use by a tiny encoder (`src/wasm/emit.ts`), so
 there is no toolchain, no build step and no binary in the repository. They do
 the same arithmetic in the same order as the JavaScript loops, without fused
 multiply-add, so **both paths give bit-identical output** (checked by
-`test/acceleration.test.ts` for every method and tracker). The API stays
+`test/acceleration.test.ts` for every method and tracker, and by
+`test/signal-kernels.test.ts` for the kernels). The API stays
 synchronous; nothing needs initialising.
 
 `setAcceleration('js' | 'wasm' | 'auto')` picks the path (`auto`, the
@@ -334,45 +350,49 @@ blocks WebAssembly (it needs `'wasm-unsafe-eval'`), everything runs in
 JavaScript.
 
 ms per second of audio, real-voice fixture, +4 st, Node 22, one core of a
-4-core Xeon (`npm run bench:speed`, `-- --js` for the JavaScript path):
+4-core Xeon, median of three interleaved runs (`npm run bench:speed`, `-- --js`
+for the JavaScript path):
 
-| Method | before | JavaScript | WebAssembly | speed-up |
+| Method | before (WebAssembly) | JavaScript | WebAssembly | speed-up |
 |---|---:|---:|---:|---:|
-| psola | 53 | 37 | 25 | 2.1× |
-| wsola | 28 | 27 | 27 | 1.0× |
-| pv | 42 | 41 | 34 | 1.2× |
-| pv-formant | 108 | 79 | 64 | 1.7× |
-| lpc | 81 | 68 | 51 | 1.6× |
-| pghi | 127 | 97 | 82 | 1.5× |
-| signalsmith | 145 | 104 | 86 | 1.7× |
-| hnm | 192 | 109 | 100 | 1.9× |
-| world | 1444 | 520 | 340 | 4.2× |
-| whisp | – | 127 | 105 | – |
-| f0 yin | 48 | 33 | 22 | 2.2× |
-| f0 swiftf0 | 637 | 550 | 179 | 3.6× |
-| f0 ac | 87 | 46 | 32 | 2.7× |
-| f0 shs | 25 | 22 | 22 | 1.1× |
-| f0 harvest | 618 | 140 | 127 | 4.9× |
+| psola | 30 | 25 | 10 | 3.0× |
+| wsola | 23 | 22 | 9 | 2.6× |
+| pv | 26 | 28 | 19 | 1.4× |
+| pv-formant | 51 | 48 | 28 | 1.8× |
+| lpc | 57 | 57 | 25 | 2.3× |
+| pghi | 69 | 67 | 45 | 1.5× |
+| signalsmith | 63 | 66 | 47 | 1.3× |
+| hnm | 48 | 55 | 26 | 1.8× |
+| world | 284 | 413 | 267 | 1.1× |
+| whisp | 113 | 122 | 51 | 2.2× |
+| f0 yin | 12 | 18 | 9 | 1.3× |
+| f0 swiftf0 | 147 | 422 | 97 | 1.5× |
+| f0 ac | 16 | 37 | 16 | 1.0× |
+| f0 shs | 19 | 16 | 5 | 3.8× |
+| f0 harvest | 94 | 121 | 76 | 1.2× |
 
-"before" is the code before the kernels. wsola and shs do little FFT work, so
-they barely change; whisp is new, so it has no "before". The world and harvest rows include the WORLD speed-up
-below; the other rows are from the kernel change and move by ±10 % between runs.
-Since this table, psola and lpc align their pitch marks and hnm finds a real
-maximum voiced frequency (see [Which variant](#which-variant-of-each-method));
-on a 16-core desktop, WebAssembly path, that moved psola from 40 to 54 ms/s,
-lpc from 112 to 131 and hnm from 173 to 105.
+"Before" is the version that had only the FFT and SwiftF0 kernels, with
+WebAssembly on; the speed-up is WebAssembly against WebAssembly. Times move by
+±10 % between runs. Besides the kernels: resampling by a whole-number rate
+reads its sinc weights from a table per phase; YIN packs two real FFTs in one;
+SHS computes its log axis once; WSOLA searches on half-rate copies first and
+slides the energy; pghi replaces the heap's top instead of popping and pushing;
+WORLD's minimum phase uses real FFTs of half the size. The output is the same
+to rounding: at most 3e-8 for lpc, 1.5e-8 for signalsmith and world, and 3e-5 Hz
+for SwiftF0's f0 in a +5 st shift of the real take, no difference in the others.
 
 ### WORLD
 
 WORLD was mostly copying and allocating around small FFTs, not computing.
-Per stage, ms per second of audio on the same fixture, WebAssembly path:
+An earlier pass fixed that. Per stage, ms per second of audio on the same
+fixture, WebAssembly path (measured then, before the table above):
 
 | Stage | before | after | speed-up | output |
 |---|---:|---:|---:|---|
 | Harvest f0 | 829 | 125 | 6.6× | f0 within 1e-13 relative, same voicing |
 | CheapTrick | 56 | 35 | 1.6× | bit-identical |
 | D4C | 350 | 129 | 2.7× | within 1e-15 |
-| synthesis | 122 | 63 | 1.9× | bit-identical |
+| synthesis | 122 | 63 | 1.9× | within 1e-13 (bit-identical before the half-size FFTs above) |
 | whole shift | 1402 | 325 | 4.3× | within 1.5e-8, same length |
 
 What changed: the real FFTs WORLD uses run straight from and into WORLD's own
@@ -445,7 +465,7 @@ the sung take; ms per second of audio. Latest run:
 | signalsmith | native | midi | 4.7 | 5.5 | 11.3 | 7.58 | 11.77 |
 | hnm | native | midi | 2.8 | 4.0 | 7.4 | 5.28 | 10.11 |
 | world | native | midi | 2.5 | 7.0 | 6.9 | 7.03 | 11.40 |
-| whisp | native | midi | 2.1 | 3.4 | 8.1 | 5.33 | 10.04 |
+| whisp | native | midi | 2.1 | 3.4 | 8.1 | 5.34 | 10.04 |
 | lpc-residual-marks | native | midi | 3.6 | 4.7 | 13.7 | 5.64 | 10.18 |
 | psola | native | sung | 7.8 | 8.9 | 9.8 | 4.77 | 9.17 |
 | wsola | native | sung | 7.5 | 9.3 | 10.3 | 7.73 | 11.54 |
@@ -456,7 +476,7 @@ the sung take; ms per second of audio. Latest run:
 | signalsmith | native | sung | 6.5 | 9.0 | 11.9 | 7.39 | 11.17 |
 | hnm | native | sung | 8.3 | 8.9 | 9.7 | 5.01 | 9.29 |
 | world | native | sung | 6.7 | 8.0 | 8.9 | 6.23 | 10.10 |
-| whisp | native | sung | 6.7 | 5.9 | 10.5 | 4.94 | 9.15 |
+| whisp | native | sung | 6.7 | 5.9 | 10.5 | 4.95 | 9.15 |
 | lpc-residual-marks | native | sung | 8.4 | 9.5 | 15.6 | 5.53 | 9.53 |
 | psola | segments | midi | 15.1 | 21.6 | 6.3 | 4.71 | 9.67 |
 | wsola | segments | midi | 14.3 | 22.6 | 8.5 | 7.64 | 12.21 |
@@ -467,7 +487,7 @@ the sung take; ms per second of audio. Latest run:
 | signalsmith | segments | midi | 15.9 | 24.1 | 6.4 | 7.33 | 11.62 |
 | hnm | segments | midi | 15.9 | 21.6 | 7.0 | 5.07 | 9.88 |
 | world | segments | midi | 17.2 | 24.8 | 6.7 | 6.37 | 10.88 |
-| whisp | segments | midi | 13.9 | 22.0 | 8.3 | 5.00 | 9.75 |
+| whisp | segments | midi | 13.9 | 22.1 | 8.2 | 5.00 | 9.75 |
 | lpc-residual-marks | segments | midi | 16.2 | 20.4 | 15.0 | 5.51 | 10.01 |
 
 The curve comes from the default tracker (SHS), the f0 the shifters follow;
@@ -522,7 +542,7 @@ st. wsola and pv move formants by design, so their distances are large.
 | hnm | up | 7.97 | 3.23 | 1.5 | 0.0 | 1.7 |
 | world | down | 8.79 | 2.66 | 1.5 | 0.0 | -0.1 |
 | world | up | 10.61 | 4.33 | 0.8 | 0.1 | 0.6 |
-| whisp | down | 6.30 | 2.14 | 0.6 | 0.0 | -0.2 |
+| whisp | down | 6.30 | 2.09 | 0.6 | 0.0 | 0.0 |
 | whisp | up | 7.38 | 2.85 | 0.9 | 0.1 | 0.4 |
 
 whisp is closest to the right answer in both directions on spectrum and
@@ -537,13 +557,18 @@ defaults, `npm run bench:truth -- --variants`):
 
 | variant | down LSD / env dB | up LSD / env dB | note |
 |---|---|---|---|
-| whisp (defaults) | 6.30 / 2.14 | 7.38 / 2.85 | |
-| phase: 'nearest' (hnm's rule) | 8.43 / 2.92 | 7.45 / 2.87 | phase by harmonic number is the biggest win going down |
-| phase: 'source-filter' | 6.34 / 2.14 | 7.40 / 2.84 | the vocal-tract phase correction changes nothing measurable |
-| warp: false | 6.69 / 2.42 | 9.04 / 4.06 | without warping, 8-period windows smear vibrato and some upward shifts land on the wrong pitch (6.1 % gross errors) |
-| refineF0: false | 6.50 / 2.20 | 8.06 / 3.35 | f0 refinement matters most going up |
-| periods: 4 | 6.48 / 2.28 | 7.34 / 2.92 | |
-| residual: 'pitch-sync' | 6.36 / 2.19 | 7.31 / 2.93 | |
+| whisp (defaults) | 6.30 / 2.09 | 7.38 / 2.85 | |
+| phase: 'nearest' (hnm's rule) | 8.42 / 2.88 | 7.45 / 2.87 | phase by harmonic number is the biggest win going down |
+| phase: 'source-filter' | 6.34 / 2.09 | 7.40 / 2.84 | the vocal-tract phase correction changes nothing measurable |
+| warp: false | 6.68 / 2.37 | 9.04 / 4.06 | without warping, 8-period windows smear vibrato and some upward shifts land on the wrong pitch (6.1 % gross errors) |
+| refineF0: false | 6.49 / 2.15 | 8.06 / 3.35 | f0 refinement matters most going up |
+| periods: 4 | 6.47 / 2.23 | 7.34 / 2.92 | |
+| residual: 'pitch-sync' | 6.36 / 2.14 | 7.31 / 2.93 | |
+
+Tried and left out, because they did not lower these scores: fusing the
+envelopes of neighbouring frames across a vibrato (5.59 → 5.34 dB at best on held-out
+harmonics of the real take, worse with most settings), a spline envelope,
+shorter windows for the high harmonics, and analysing the residual a second time.
 
 ```sh
 npm run bench:truth                      # all methods
@@ -717,8 +742,11 @@ that reads and writes WAV, with placeholders `{in}`, `{out}`, `{st}`,
   harmonic energy the analysis missed at the original pitch.
 * whisp: relies on the f0 track like hnm; the 8-period window (≈ 73 ms at
   110 Hz) blurs fast changes in a low voice; tuned on synthetic voices and one
-  real take.
-* world is about 0.35 s per second of audio; signalsmith's 120 ms blocks smear
+  real take. The first harmonic's level follows the voice source more than the
+  vocal tract: against the real take's sung version it comes out about 11 dB too
+  strong at +6 st and 10 dB too weak at −6 st. One synthesised singer is too
+  little to set a correction from.
+* world is about 0.27 s per second of audio; signalsmith's 120 ms blocks smear
   fast pitch changes.
 * Tested on synthetic vowels and one real (synthesised-singer) voice; no listening tests yet.
 
