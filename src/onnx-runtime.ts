@@ -12,7 +12,7 @@
  * booleans in Uint8Array. Integer Div truncates.
  */
 
-import { heapF64, kernels, scratch } from './wasm/runtime.ts';
+import { RowSum, withArena } from './wasm/signal.ts';
 import { readOnnx, type OnnxAttribute, type OnnxGraph, type OnnxNode, type OnnxTensor } from './onnx-proto.ts';
 
 export type DType = 'f32' | 'f64' | 'i64' | 'bool';
@@ -110,6 +110,8 @@ function elementwise(inputs: Tensor[], type: DType, f: (...v: number[]) => numbe
   return out;
 }
 
+const isSuffix = (tail: readonly number[], dims: readonly number[]) => tail.every((d, i) => d === dims[dims.length - tail.length + i]);
+
 /**
  * Add / Sub / Mul on float or int tensors: the same values as `elementwise`,
  * with one tight loop per operator instead of a callback per element.
@@ -135,6 +137,14 @@ function arith(op: 'add' | 'sub' | 'mul', a: Tensor, b: Tensor): Tensor {
     if (op === 'add') for (let i = 0; i < n; i++) o[i] = v + y[i];
     else if (op === 'sub') for (let i = 0; i < n; i++) o[i] = v - y[i];
     else for (let i = 0; i < n; i++) o[i] = v * y[i];
+  } else if (x.length === n && isSuffix(b.dims, dims)) {
+    // y repeats over the leading axes.
+    const m = y.length;
+    for (let r = 0; r < n; r += m) {
+      if (op === 'add') for (let i = 0; i < m; i++) o[r + i] = x[r + i] + y[i];
+      else if (op === 'sub') for (let i = 0; i < m; i++) o[r + i] = x[r + i] - y[i];
+      else for (let i = 0; i < m; i++) o[r + i] = x[r + i] * y[i];
+    }
   } else {
     const ia = broadcastIndex(a.dims, dims);
     const ib = broadcastIndex(b.dims, dims);
@@ -173,22 +183,27 @@ function matmul(a: Tensor, b: Tensor): Tensor {
   const ad = a.data as Float64Array;
   const bd = b.data as Float64Array;
   const od = out.data as Float64Array;
-  const k = kernels();
-  if (k) {
-    // Same loop, row by row, in the WebAssembly kernel.
-    const aOff = scratch(8 * (ad.length + bd.length + od.length));
-    const bOff = aOff + 8 * ad.length;
-    const oOff = bOff + 8 * bd.length;
-    let h = heapF64();
-    h.set(ad, aOff / 8);
-    h.set(bd, bOff / 8);
-    h.fill(0, oOff / 8, oOff / 8 + od.length);
+  const done = withArena((m) => {
+    // The loop below, one output row per kernel call.
+    const right = m.f64(m.k ? bd.length + 8 : 0);
+    const row = m.f64(m.k ? N + 8 : 0);
+    const sum = RowSum.create(m, K);
+    if (!sum) return false;
+    right.data.set(bd);
     for (let p = 0; p < nb; p++) {
-      k.matmul(oOff + 8 * p * M * N, aOff + 8 * ia[p] * M * K, bOff + 8 * ib[p] * K * N, M, K, N);
+      for (let i = 0; i < M; i++) {
+        sum.clear();
+        for (let k = 0; k < K; k++) {
+          const v = ad[ia[p] * M * K + i * K + k];
+          if (v !== 0) sum.add(v, right, (ib[p] * K + k) * N);
+        }
+        sum.run(row, N, 0);
+        od.set(row.data.subarray(0, N), (p * M + i) * N);
+      }
     }
-    h = heapF64();
-    od.set(h.subarray(oOff / 8, oOff / 8 + od.length));
-  } else {
+    return true;
+  });
+  if (!done) {
     const row = new Float64Array(N);
     for (let p = 0; p < nb; p++) {
       const ao = ia[p] * M * K;
@@ -239,18 +254,12 @@ function conv(node: OnnxNode, x: Tensor, w: Tensor, bias?: Tensor): Tensor {
   const wd = w.data as Float64Array;
   const od = out.data as Float64Array;
   const bd = bias?.data as Float64Array | undefined;
-  // Unit column stride: each output row is an axpy, run in the WebAssembly
-  // kernel when available (x and the accumulator then live in kernel memory).
-  const k = sw === 1 ? kernels() : null;
-  const xOff = k ? scratch(8 * (C * H * W + OH * OW)) : 0;
-  const accOff = xOff + 8 * C * H * W;
-  const acc = k ? null : new Float64Array(OH * OW);
+  if (sw === 1 && convRows()) return out;
+  const acc = new Float64Array(OH * OW);
   for (let n = 0; n < Nb; n++) {
-    if (k) heapF64().set(xd.subarray(n * C * H * W, (n + 1) * C * H * W), xOff / 8);
     for (let m = 0; m < Mo; m++) {
       const b0 = bd ? bd[m] : 0;
-      if (acc) acc.fill(b0);
-      else heapF64().fill(b0, accOff / 8, accOff / 8 + OH * OW);
+      acc.fill(b0);
       for (let c = 0; c < C; c++) {
         const xo = (n * C + c) * H * W;
         for (let kh = 0; kh < KH; kh++) {
@@ -268,22 +277,54 @@ function conv(node: OnnxNode, x: Tensor, w: Tensor, bias?: Tensor): Tensor {
             for (let oh = ohLo; oh < ohHi; oh++) {
               const xr = xo + (oh * sh + offH) * W + offW;
               const ar = oh * OW;
-              if (k) {
-                k.axpy(accOff + 8 * (ar + owLo), xOff + 8 * (xr - n * C * H * W + owLo), wv, owHi - owLo);
-              } else if (sw === 1) {
-                for (let ow = owLo; ow < owHi; ow++) acc![ar + ow] += wv * xd[xr + ow];
-              } else {
-                for (let ow = owLo; ow < owHi; ow++) acc![ar + ow] += wv * xd[xr + ow * sw];
-              }
+              for (let ow = owLo; ow < owHi; ow++) acc[ar + ow] += wv * xd[xr + ow * sw];
             }
           }
         }
       }
-      if (acc) od.set(acc, (n * Mo + m) * OH * OW);
-      else od.set(heapF64().subarray(accOff / 8, accOff / 8 + OH * OW), (n * Mo + m) * OH * OW);
+      od.set(acc, (n * Mo + m) * OH * OW);
     }
   }
   return out;
+
+  /**
+   * The same sums in the same order with the WebAssembly kernel, one output
+   * row at a time (needs unit column stride). Each input row is padded with
+   * the zeros the convolution reads past its ends. False without WebAssembly.
+   */
+  function convRows(): boolean {
+    return withArena((m) => {
+      const stride = Math.max(pw + W, OW + (KW - 1) * dw) + 8;
+      const padded = m.f64(m.k ? C * H * stride : 0);
+      const row = m.f64(m.k ? OW + 8 : 0);
+      const sum = RowSum.create(m, C * KH * KW);
+      if (!sum) return false;
+      for (let n = 0; n < Nb; n++) {
+        for (let r = 0; r < C * H; r++) {
+          const from = (n * C * H + r) * W;
+          padded.data.set(xd.subarray(from, from + W), r * stride + pw);
+        }
+        for (let c = 0; c < Mo; c++) {
+          for (let oh = 0; oh < OH; oh++) {
+            sum.clear();
+            for (let i = 0; i < C; i++) {
+              for (let kh = 0; kh < KH; kh++) {
+                const ih = oh * sh + kh * dh - ph;
+                if (ih < 0 || ih >= H) continue;
+                for (let kw = 0; kw < KW; kw++) {
+                  const wv = wd[((c * C + i) * KH + kh) * KW + kw];
+                  if (wv !== 0) sum.add(wv, padded, (i * H + ih) * stride + kw * dw);
+                }
+              }
+            }
+            sum.run(row, OW, bd ? bd[c] : 0);
+            od.set(row.data.subarray(0, OW), ((n * Mo + c) * OH + oh) * OW);
+          }
+        }
+      }
+      return true;
+    });
+  }
 }
 
 function transpose(x: Tensor, perm: number[]): Tensor {
@@ -312,11 +353,15 @@ function gatherBox(x: Tensor, outDims: number[], start: number[], step: number[]
   const out = tensor(x.type, outDims);
   const s = strides(x.dims);
   const n = out.data.length;
+  if (n === 0) return out;
   const counter = new Array<number>(r).fill(0);
-  for (let i = 0; i < n; i++) {
+  // One run along the last axis at a time.
+  const last = r - 1;
+  const run = r ? outDims[last] : 1;
+  for (let i = 0; i < n; i += run) {
     let src = 0;
     let inside = true;
-    for (let k = 0; k < r; k++) {
+    for (let k = 0; k < last; k++) {
       const c = start[k] + counter[k] * step[k];
       if (c < 0 || c >= x.dims[k]) {
         inside = false;
@@ -324,8 +369,11 @@ function gatherBox(x: Tensor, outDims: number[], start: number[], step: number[]
       }
       src += c * s[k];
     }
-    out.data[i] = inside ? x.data[src] : fill;
-    for (let k = r - 1; k >= 0; k--) {
+    for (let j = 0; j < run; j++) {
+      const c = r ? start[last] + j * step[last] : 0;
+      out.data[i + j] = inside && c >= 0 && (r === 0 || c < x.dims[last]) ? x.data[src + c] : fill;
+    }
+    for (let k = last - 1; k >= 0; k--) {
       if (++counter[k] < outDims[k]) break;
       counter[k] = 0;
     }

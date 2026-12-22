@@ -238,6 +238,11 @@ export function signalsmithShift(
   const fracC = (aRe: Float64Array, aIm: Float64Array, pos: number) => {
     const lo = Math.floor(pos);
     const t = pos - lo;
+    if (lo >= 0 && lo + 1 < bands) {
+      fr = aRe[lo] + (aRe[lo + 1] - aRe[lo]) * t;
+      fi = aIm[lo] + (aIm[lo + 1] - aIm[lo]) * t;
+      return;
+    }
     const r0 = at(aRe, lo);
     const i0 = at(aIm, lo);
     fr = r0 + (at(aRe, lo + 1) - r0) * t;
@@ -247,7 +252,10 @@ export function signalsmithShift(
   const first = -Math.ceil(B / H);
   const last = Math.ceil((L + B) / H);
   analyse(first * H - H, prevRe, prevIm);
-  const rotStep = 2 * Math.PI * H;
+  // Expected phase advance of each band over one interval.
+  const advance = Float64Array.from({ length: bands }, (_, b) => binToFreq(b) * 2 * Math.PI * H);
+  const advanceCos = advance.map(Math.cos);
+  const advanceSin = advance.map(Math.sin);
   for (let j = first; j <= last; j++) {
     const c = j * H;
     const cc = Math.max(0, Math.min(L - 1, c));
@@ -259,9 +267,8 @@ export function signalsmithShift(
 
     // Advance output and previous input by one interval's expected phase.
     for (let b = 0; b < bands; b++) {
-      const ph = binToFreq(b) * rotStep;
-      const cr = Math.cos(ph);
-      const ci = Math.sin(ph);
+      const cr = advanceCos[b];
+      const ci = advanceSin[b];
       let r = outRe[b];
       let i = outIm[b];
       outRe[b] = r * cr - i * ci;

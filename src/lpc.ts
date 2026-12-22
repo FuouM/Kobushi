@@ -34,6 +34,7 @@ import { getFFT } from './fft.ts';
 import { makeWindow, type WindowShape } from './windows.ts';
 import { f0PerSample } from './yin.ts';
 import { trackF0 } from './f0.ts';
+import { withArena } from './wasm/signal.ts';
 
 export interface LpcOptions {
   /** Predictor order. Default round(sampleRate/1000) + 4. */
@@ -136,12 +137,11 @@ export function reflectionToDirect(k: Float64Array, p: number, out: Float64Array
 
 /** Biased autocorrelation r[0..p] of `frame`. */
 export function autocorrelation(frame: Float64Array, p: number, r: Float64Array): void {
-  const n = frame.length;
-  for (let lag = 0; lag <= p; lag++) {
-    let s = 0;
-    for (let i = lag; i < n; i++) s += frame[i] * frame[i - lag];
-    r[lag] = s;
-  }
+  withArena((m) => {
+    const f = m.f64(frame);
+    const n = frame.length;
+    for (let lag = 0; lag <= p; lag++) r[lag] = lag < n ? m.dot64(f, lag, f, 0, n - lag) : 0;
+  });
 }
 
 /**
@@ -256,6 +256,37 @@ function alignMarksToResidual(marks: PitchMarks, e: Float32Array): void {
 }
 
 /**
+ * Runs the predictor Σ_{j=1..p} a[j]·s[n − j] over s, whose coefficients
+ * change every `sub` samples, and hands each value to `use`, which may write
+ * the current sample (`past[n]`, the signal the predictor reads). Returns the
+ * signal.
+ */
+function predict(
+  s: Float64Array,
+  coeffs: Float64Array[],
+  sub: number,
+  p: number,
+  use: (n: number, prediction: number, past: Float64Array) => void,
+): Float64Array {
+  const L = s.length;
+  return withArena((m) => {
+    // p zeros before the signal, so every sample sees p predecessors.
+    const padded = m.f64(p + L);
+    const reversed = m.f64(p);
+    padded.data.set(s, p);
+    const signal = padded.data.subarray(p);
+    for (let n = 0; n < L; n++) {
+      if (n % sub === 0) {
+        const a = coeffs[n / sub];
+        for (let j = 1; j <= p; j++) reversed.data[p - j] = a[j];
+      }
+      use(n, m.dot64(reversed, 0, padded, n, p), signal);
+    }
+    return signal.slice();
+  });
+}
+
+/**
  * LPC-based formant-preserving pitch shift. `ratio` may be per-sample when
  * the residual shifter is PSOLA. Output length = input length.
  */
@@ -359,13 +390,9 @@ export function lpcShift(
 
   // 4. Inverse filter → residual.
   const e = new Float32Array(L);
-  for (let n = 0; n < L; n++) {
-    const a = coeffs[Math.floor(n / sub)];
-    let acc = xp[n];
-    const m = Math.min(p, n);
-    for (let j = 1; j <= m; j++) acc += a[j] * xp[n - j];
-    e[n] = acc;
-  }
+  predict(xp, coeffs, sub, p, (n, prediction) => {
+    e[n] = xp[n] + prediction;
+  });
 
   // 5. Shift the residual. f0 comes from the original signal (more reliable).
   let eShift: Float32Array;
@@ -389,14 +416,9 @@ export function lpcShift(
   }
 
   // 6. Synthesis filter 1/A(z), then de-emphasis 1/(1 − a z⁻¹).
-  const yp = new Float64Array(L);
-  for (let n = 0; n < L; n++) {
-    const a = coeffsSyn[Math.floor(n / sub)];
-    let acc = synGain ? eShift[n] * synGain[n] : eShift[n];
-    const m = Math.min(p, n);
-    for (let j = 1; j <= m; j++) acc -= a[j] * yp[n - j];
-    yp[n] = acc;
-  }
+  const yp = predict(new Float64Array(L), coeffsSyn, sub, p, (n, prediction, past) => {
+    past[n] = (synGain ? eShift[n] * synGain[n] : eShift[n]) - prediction;
+  });
   const y = new Float32Array(L);
   let prev = 0;
   for (let n = 0; n < L; n++) {

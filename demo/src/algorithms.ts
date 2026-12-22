@@ -208,6 +208,21 @@ export const F0_INFO: Record<F0Method | 'default', AlgorithmInfo> = {
     ],
     source: 'Hermes 1988',
   },
+  contrast: {
+    label: 'Warped harmonic contrast',
+    tag: 'new here',
+    summary:
+      'Takes the candidates of subharmonic summation and compares the energy on their harmonics with the energy between them, along the pitch glide; joined by a Viterbi path.',
+    pros: 'Fewer voicing errors than subharmonic summation, on singing and speech.',
+    cons: 'About four times slower than subharmonic summation.',
+    stats: [
+      ['Vocadito RPA (24 tracks)', '97.8 %'],
+      ['Median error', '3.1 cents'],
+      ['Voicing error', '5.3 %'],
+      ['Speed', '≈ 4 × SHS'],
+    ],
+    source: 'Made for Kobushi',
+  },
   harvest: {
     label: 'Harvest',
     tag: 'WORLD',

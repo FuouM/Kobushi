@@ -85,6 +85,7 @@ export class Body {
   eqz() { return this.op(0x45); }
   ltS() { return this.op(0x48); }
   ltU() { return this.op(0x49); }
+  gtS() { return this.op(0x4a); }
   gtU() { return this.op(0x4b); }
   geU() { return this.op(0x4f); }
 
@@ -94,13 +95,28 @@ export class Body {
   f64Mul() { return this.op(0xa2); }
   f64Eq() { return this.op(0x61); }
   f64Neg() { return this.op(0x9a); }
+  f64Div() { return this.op(0xa3); }
+  f64Min() { return this.op(0xa4); }
+  f64Ceil() { return this.op(0x9b); }
+  f64Floor() { return this.op(0x9c); }
+  f64Gt() { return this.op(0x64); }
+  /** Truncate to i32, saturating (NaN → 0). */
+  i32TruncSatF64S() { return this.op(0xfc, 0x02); }
+  f64ConvertI32S() { return this.op(0xb7); }
+  f32DemoteF64() { return this.op(0xb6); }
 
   // memory
   i32Load(offset = 0) { return this.op(0x28).mem(2, offset); }
+  f32LoadPromote(offset = 0) { return this.op(0x2a).mem(2, offset).op(0xbb); }
   f64Load(offset = 0) { return this.op(0x2b).mem(3, offset); }
   f64Store(offset = 0) { return this.op(0x39).mem(3, offset); }
+  f32Store(offset = 0) { return this.op(0x38).mem(2, offset); }
+  /** Two consecutive f32 as an f64x2. */
+  f32x2LoadPromote(offset = 0) { return this.simd(0x5d).mem(2, offset).simd(0x5f); }
   v128Load(offset = 0) { return this.simd(0x00).mem(3, offset); }
   v128Store(offset = 0) { return this.simd(0x0b).mem(3, offset); }
+  /** Load one f64 and broadcast it to both lanes. */
+  v128Load64Splat(offset = 0) { return this.simd(0x0a).mem(3, offset); }
   /** Load one f32 and broadcast it to all four lanes. */
   v128Load32Splat(offset = 0) { return this.simd(0x09).mem(2, offset); }
 
@@ -110,6 +126,15 @@ export class Body {
   swapLanes() { this.simd(0x0d); this.code.push(8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7); return this; }
   /** Broadcast lane 0 (lo) or lane 1 (hi) of an f64x2 to both lanes. */
   dupLane(lane: 0 | 1) { this.simd(0x21); this.code.push(lane); return this.splat(); }
+  /** (a.lo, b.lo) and (a.hi, b.hi) of the two f64x2 on the stack. */
+  zipLo() { this.simd(0x0d); this.code.push(0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23); return this; }
+  zipHi() { this.simd(0x0d); this.code.push(8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31); return this; }
+  f64Lane(lane: 0 | 1) { this.simd(0x21); this.code.push(lane); return this; }
+  i32Lane(lane: 0 | 1) { this.simd(0x1b); this.code.push(lane); return this; }
+  vAbs() { return this.simd(0xec); }
+  /** f64x2 → i32 in lanes 0 and 1 (truncating, saturating), and back. */
+  vTruncU() { return this.simd(0xfd); }
+  vConvertU() { return this.simd(0xff); }
   splat() { return this.simd(0x14); }
   vAdd() { return this.simd(0xf0); }
   vSub() { return this.simd(0xf1); }

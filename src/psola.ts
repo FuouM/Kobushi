@@ -33,6 +33,7 @@
 import { f0PerSample, type F0Track } from './yin.ts';
 import { trackF0 } from './f0.ts';
 import { taper, type WindowShape } from './windows.ts';
+import { withArena, type Arena, type Block32 } from './wasm/signal.ts';
 
 export interface PsolaOptions {
   /** Precomputed f0 track (frame-based). If omitted, the default tracker (`trackF0`) runs on the input. */
@@ -78,6 +79,13 @@ export interface PsolaOptions {
    * before they are overlap-added. Default 1 (formants kept).
    */
   formantShift?: number;
+  /**
+   * Place voiced grains at sub-sample positions. Rounded to whole samples,
+   * the pulses jitter by up to half a sample, which fills the gaps between
+   * high harmonics with noise, the more so the higher the pitch. Default
+   * true; false gives whole-sample PSOLA (a little faster).
+   */
+  subSample?: boolean;
 }
 
 /** Options for `findPitchMarks`. */
@@ -97,6 +105,8 @@ export interface PitchMarks {
   voiced: Uint8Array;
   /** Local analysis period (samples) at each mark; the unvoiced hop for unvoiced marks. */
   period: Float32Array;
+  /** Sub-sample part of each position (−0.5..0.5), from the marks' alignment; whole samples if absent. */
+  fraction?: Float32Array;
 }
 
 /**
@@ -180,6 +190,7 @@ export function findPitchMarks(
     positions: Int32Array.from(pos),
     voiced: Uint8Array.from(voi),
     period: Float32Array.from(per),
+    fraction: new Float32Array(pos.length),
   };
   if (opts.regularize ?? true) {
     regularizeMarks(marks, L);
@@ -200,8 +211,14 @@ export function findPitchMarks(
  * 1.7 % → 0.9 %, the input's own 0.85 %).
  */
 function alignMarks(x: Float32Array, marks: PitchMarks, search: number): void {
+  withArena((m) => alignMarksIn(m, m.f32(x), marks, search));
+}
+
+function alignMarksIn(m: Arena, loaded: Block32, marks: PitchMarks, search: number): void {
+  const x = loaded.data;
   const P = marks.positions;
   const V = marks.voiced;
+  const F = marks.fraction!;
   const L = x.length;
   for (let k = 1; k < P.length; k++) {
     if (!V[k] || !V[k - 1]) continue;
@@ -212,24 +229,36 @@ function alignMarks(x: Float32Array, marks: PitchMarks, search: number): void {
     const lo = Math.max(a + 1, half, P[k] - maxLag);
     const hi = Math.min(L - 1 - half, P[k] + maxLag);
     if (a - half < 0 || lo > hi) continue;
-    let ea = 0;
-    for (let j = -half; j <= half; j++) ea += x[a + j] * x[a + j];
+    const len = 2 * half + 1;
+    const ea = m.dot32(loaded, a - half, loaded, a - half, len);
     // Energy of the candidate period, slid by one sample per lag.
-    let eb = 0;
-    for (let j = -half; j <= half; j++) eb += x[lo + j] * x[lo + j];
+    let eb = m.dot32(loaded, lo - half, loaded, lo - half, len);
     let best = P[k];
     let bestR = -Infinity;
+    // Correlations just before and after the best lag, for the parabola.
+    let before = NaN;
+    let after = NaN;
+    let last = NaN;
     for (let b = lo; b <= hi; b++) {
       if (b > lo) eb += x[b + half] * x[b + half] - x[b - half - 1] * x[b - half - 1];
-      let c = 0;
-      for (let j = -half; j <= half; j++) c += x[a + j] * x[b + j];
+      const c = m.dot32(loaded, a - half, loaded, b - half, len);
       const r = c / Math.sqrt(ea * Math.max(0, eb) + 1e-20);
       if (r > bestR) {
         bestR = r;
         best = b;
-      }
+        before = last;
+        after = NaN;
+      } else if (b === best + 1) after = r;
+      last = r;
     }
+    // Sub-sample position: this lag's fraction on top of the previous mark's.
+    const curve = before - 2 * bestR + after;
+    let f = F[k - 1] + (curve < 0 ? (0.5 * (before - after)) / curve : 0);
+    const whole = Math.round(f);
+    if (whole !== 0 && best + whole > a && best + whole < L) best += whole;
+    f -= whole;
     P[k] = best;
+    F[k] = f;
   }
 }
 
@@ -313,6 +342,8 @@ export function psolaShift(
   const capPeriods = opts.maxGrainPeriods ?? 1.5;
   const formant = opts.formantShift ?? 1;
   const interpolate = opts.grainSelection === 'interpolate';
+  const exact = opts.subSample ?? true;
+  const frac = (i: number) => (exact ? (marks.fraction?.[i] ?? 0) : 0);
   if (M === 0) {
     y.set(x);
     return y;
@@ -322,11 +353,11 @@ export function psolaShift(
   const left = new Float32Array(M);
   const right = new Float32Array(M);
   for (let i = 0; i < M; i++) {
-    const m = marks.positions[i];
+    const m = marks.positions[i] + frac(i);
     const T = marks.period[i];
     const cap = marks.voiced[i] ? capPeriods * T : hopU;
-    const dl = i > 0 ? m - marks.positions[i - 1] : T;
-    const dr = i < M - 1 ? marks.positions[i + 1] - m : T;
+    const dl = i > 0 ? m - marks.positions[i - 1] - frac(i - 1) : T;
+    const dr = i < M - 1 ? marks.positions[i + 1] + frac(i + 1) - m : T;
     left[i] = Math.max(2, Math.min(dl, cap));
     right[i] = Math.max(2, Math.min(dr, cap));
   }
@@ -350,15 +381,15 @@ export function psolaShift(
       // 'interpolate': the two voiced marks around ts, if there are two.
       const k0 = marks.positions[k] <= ts ? k : k - 1;
       if (interpolate && k0 >= 0 && k0 + 1 < M && marks.voiced[k0] && marks.voiced[k0 + 1]) {
-        const p0 = marks.positions[k0];
-        const p1 = marks.positions[k0 + 1];
+        const p0 = marks.positions[k0] + frac(k0);
+        const p1 = marks.positions[k0 + 1] + frac(k0 + 1);
         const t = Math.min(1, Math.max(0, (ts - p0) / Math.max(1, p1 - p0)));
-        const dst = Math.round(ts);
+        const dst = exact ? ts : Math.round(ts);
         overlapAddGrain(x, y, p0, dst, left[k0], right[k0], cov, null, shape, formant, 1 - t);
         overlapAddGrain(x, y, p1, dst, left[k0 + 1], right[k0 + 1], cov, null, shape, formant, t);
         ts += ((1 - t) * marks.period[k0] + t * marks.period[k0 + 1]) / r;
       } else {
-        overlapAddGrain(x, y, m, Math.round(ts), left[k], right[k], cov, null, shape, formant, 1);
+        overlapAddGrain(x, y, m + frac(k), exact ? ts : Math.round(ts), left[k], right[k], cov, null, shape, formant, 1);
         ts += marks.period[k] / r;
       }
     } else {
@@ -388,7 +419,8 @@ export function psolaMarkOptions(opts: PsolaOptions): PitchMarkOptions {
  * into y centred at dst. If `covOut` is given the window is accumulated into
  * it; if `covIn` is given each sample is weighted by max(0, 1 − covIn).
  * `formant` ≠ 1 resamples the grain: output offset j reads the input at
- * src + j·formant (linear interpolation), over half-lengths l/formant, r/formant.
+ * src + j·formant, over half-lengths l/formant, r/formant. src and dst may lie
+ * between samples: the grain is then read by windowed-sinc interpolation.
  */
 function overlapAddGrain(
   x: Float32Array,
@@ -404,24 +436,8 @@ function overlapAddGrain(
   gain: number,
 ): void {
   const L = x.length;
-  if (formant !== 1) {
-    const lo = l / formant;
-    const ro = r / formant;
-    const li = Math.floor(lo);
-    const ri = Math.floor(ro);
-    for (let j = -li; j <= ri; j++) {
-      const d = dst + j;
-      if (d < 0 || d >= L) continue;
-      const sp = src + j * formant;
-      const s0 = Math.floor(sp);
-      if (s0 < 0 || s0 >= L) continue;
-      const f = sp - s0;
-      const v = s0 + 1 < L ? x[s0] + f * (x[s0 + 1] - x[s0]) : x[s0];
-      let w = gain * taper(shape, j < 0 ? (Math.PI * j) / lo : (Math.PI * j) / ro);
-      if (covOut) covOut[d] += w;
-      if (covIn) w *= Math.max(0, 1 - covIn[d]);
-      y[d] += w * v;
-    }
+  if (formant !== 1 || !Number.isInteger(src) || !Number.isInteger(dst)) {
+    addFractionalGrain(x, y, src, dst, l, r, covOut, covIn, shape, formant, gain);
     return;
   }
   const li = Math.floor(l);
@@ -434,5 +450,63 @@ function overlapAddGrain(
     if (covOut) covOut[d] += w;
     if (covIn) w *= Math.max(0, 1 - covIn[d]);
     y[d] += w * x[s];
+  }
+}
+
+/** Taps of the grain interpolation: x[i − TAPS/2 + 1 .. i + TAPS/2] around position i + u. */
+const TAPS = 16;
+/** Sub-sample steps of its table. */
+const PHASES = 256;
+let interpolator: Float64Array | undefined;
+
+/** Hann-windowed sinc, one row of TAPS per phase (each sums to 1). */
+function sincTable(): Float64Array {
+  if (interpolator) return interpolator;
+  const t = new Float64Array((PHASES + 1) * TAPS);
+  for (let p = 0; p <= PHASES; p++) {
+    let sum = 0;
+    for (let q = 0; q < TAPS; q++) {
+      const d = q - (TAPS / 2 - 1) - p / PHASES;
+      const c = Math.abs(d) >= TAPS / 2 ? 0 : (d === 0 ? 1 : Math.sin(Math.PI * d) / (Math.PI * d)) * (0.5 + 0.5 * Math.cos((2 * Math.PI * d) / TAPS));
+      t[p * TAPS + q] = c;
+      sum += c;
+    }
+    for (let q = 0; q < TAPS; q++) t[p * TAPS + q] /= sum;
+  }
+  return (interpolator = t);
+}
+
+function addFractionalGrain(
+  x: Float32Array,
+  y: Float32Array,
+  src: number,
+  dst: number,
+  l: number,
+  r: number,
+  covOut: Float32Array | null,
+  covIn: Float32Array | null,
+  shape: WindowShape,
+  formant: number,
+  gain: number,
+): void {
+  const L = x.length;
+  const table = sincTable();
+  const lo = l / formant;
+  const ro = r / formant;
+  const end = Math.min(L - 1, Math.floor(dst + ro));
+  for (let d = Math.max(0, Math.ceil(dst - lo)); d <= end; d++) {
+    const j = d - dst;
+    const sp = src + j * formant;
+    let i = Math.floor(sp);
+    let p = Math.round((sp - i) * PHASES) * TAPS;
+    if (i < 0 || i >= L) continue;
+    i -= TAPS / 2 - 1;
+    let v = 0;
+    if (i >= 0 && i + TAPS <= L) for (let q = 0; q < TAPS; q++) v += table[p++] * x[i + q];
+    else for (let q = 0; q < TAPS; q++) v += table[p++] * (x[i + q] ?? 0);
+    let w = gain * taper(shape, j < 0 ? (Math.PI * j) / lo : (Math.PI * j) / ro);
+    if (covOut) covOut[d] += w;
+    if (covIn) w *= Math.max(0, 1 - covIn[d]);
+    y[d] += w * v;
   }
 }

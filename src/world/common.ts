@@ -344,31 +344,29 @@ export class Randn {
   }
 }
 
+const cepstrumWorkCache = new Map<number, { seq: Float64Array; spec: HalfSpectrum }>();
+function cepstrumWork(size: number): { seq: Float64Array; spec: HalfSpectrum } {
+  let w = cepstrumWorkCache.get(size);
+  if (!w) cepstrumWorkCache.set(size, (w = { seq: new Float64Array(size), spec: halfSpectrum(size) }));
+  return w;
+}
+
 /**
  * Minimum-phase spectrum of a log-amplitude spectrum (bins 0..size/2),
  * common.cpp GetMinimumPhaseSpectrum. Pass `out` to reuse its arrays.
  */
 export function minimumPhaseSpectrum(logSpectrum: Float64Array, size: number, out?: HalfSpectrum): HalfSpectrum {
   const half = size / 2;
-  // Real cepstrum of the (mirrored, real, even) log spectrum; z is split (all re, then all im).
-  const { z, re, im } = work(size);
-  for (let i = 0; i <= half; i++) z[i] = logSpectrum[i];
-  for (let i = half + 1; i < size; i++) z[i] = logSpectrum[size - i];
-  z.fill(0, size);
-  const fft = getFFT(size);
-  fft.transformInto(z, false, 1, re, im);
-  // WORLD: forward FFT, then flip the imaginary sign (= unnormalised inverse), fold to causal.
-  z[0] = re[0];
-  z[size] = -im[0];
-  for (let i = 1; i < half; ++i) {
-    z[i] = re[i] * 2;
-    z[size + i] = im[i] * -2;
-  }
-  z[half] = re[half];
-  z[size + half] = -im[half];
-  z.fill(0, half + 1, size);
-  z.fill(0, size + half + 1);
-  fft.transformInto(z, false, 1, re, im);
+  const { seq, spec } = cepstrumWork(size);
+  // Real cepstrum of the mirrored log spectrum: real and even, so its transform is real.
+  for (let i = 0; i <= half; i++) seq[i] = logSpectrum[i];
+  for (let i = half + 1; i < size; i++) seq[i] = logSpectrum[size - i];
+  forwardReal(seq, size, size, spec);
+  // Folded to the causal side (still real), and back.
+  seq[0] = spec.re[0];
+  for (let i = 1; i < half; ++i) seq[i] = spec.re[i] * 2;
+  seq[half] = spec.re[half];
+  const { re, im } = forwardReal(seq, size, half + 1, spec);
   const res = out ?? halfSpectrum(size);
   for (let i = 0; i <= half; ++i) {
     const mag = Math.exp(re[i] / size);

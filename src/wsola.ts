@@ -29,6 +29,7 @@
 
 import { makeWindow, type WindowShape } from './windows.ts';
 import { resampleByStep, resampleAt, timeMap, invertTimeMap, type SincOptions } from './resample.ts';
+import { withArena, type Arena, type Block32 } from './wasm/signal.ts';
 
 export interface WsolaOptions {
   /** Frame length in seconds. Default 0.030. */
@@ -115,103 +116,113 @@ function wsolaStretchMapped(
   const xpad = new Float32Array(Lp);
   for (let i = 0; i < Lp; i++) xpad[i] = xp(i);
 
-  const ypad = new Float32Array(Lo + 2 * N);
-  const wsum = normalise ? new Float32Array(ypad.length) : null;
-  const K = Math.ceil((Lo + pad) / Hs) + 1;
-  const ovl = N - Hs; // compare over the overlapping part of the frame
-  let prev = 0;
-  for (let k = 0; k < K; k++) {
-    let pos: number;
-    if (k === 0) {
-      pos = 0;
-    } else {
-      const nominal = Math.round(nominalAt(k));
-      const tmplStart = prev + Hs; // natural continuation of the last segment
-      const lo = Math.max(0, nominal - delta);
-      const hi = Math.min(Lp - N, nominal + delta);
-      if (tmplStart + ovl > Lp || hi < lo) {
-        pos = Math.max(0, Math.min(Lp - N, nominal));
+  return withArena((m) => {
+    const src = new Matcher(m, xpad, similarity, fullSearch);
+    const ypad = new Float32Array(Lo + 2 * N);
+    const wsum = normalise ? new Float32Array(ypad.length) : null;
+    const K = Math.ceil((Lo + pad) / Hs) + 1;
+    const ovl = N - Hs; // compare over the overlapping part of the frame
+    let prev = 0;
+    for (let k = 0; k < K; k++) {
+      let pos: number;
+      if (k === 0) {
+        pos = 0;
       } else {
-        pos = bestMatch(xpad, tmplStart, ovl, lo, hi, similarity, fullSearch);
+        const nominal = Math.round(nominalAt(k));
+        const tmplStart = prev + Hs; // natural continuation of the last segment
+        const lo = Math.max(0, nominal - delta);
+        const hi = Math.min(Lp - N, nominal + delta);
+        if (tmplStart + ovl > Lp || hi < lo) {
+          pos = Math.max(0, Math.min(Lp - N, nominal));
+        } else {
+          pos = src.best(tmplStart, ovl, lo, hi);
+        }
       }
+      const outStart = k * Hs;
+      for (let j = 0; j < N; j++) {
+        const o = outStart + j;
+        if (o >= ypad.length) break;
+        const s = pos + j;
+        if (s < Lp) ypad[o] += w[j] * xpad[s];
+        if (wsum) wsum[o] += w[j];
+      }
+      prev = pos;
     }
-    const outStart = k * Hs;
-    for (let j = 0; j < N; j++) {
-      const o = outStart + j;
-      if (o >= ypad.length) break;
-      const s = pos + j;
-      if (s < Lp) ypad[o] += w[j] * xpad[s];
-      if (wsum) wsum[o] += w[j];
-    }
-    prev = pos;
-  }
-  if (wsum) for (let i = 0; i < ypad.length; i++) ypad[i] /= Math.max(wsum[i], 1e-3);
-  return ypad.slice(pad, pad + Lo);
+    if (wsum) for (let i = 0; i < ypad.length; i++) ypad[i] /= Math.max(wsum[i], 1e-3);
+    return ypad.slice(pad, pad + Lo);
+  });
 }
 
 /**
- * Lag in [lo, hi] whose segment x[q .. q+len) best matches x[tmpl .. tmpl+len)
- * (normalised cross-correlation by default). Coarse pass on every 4th lag
- * using every 2nd sample, then a full-resolution pass around the winner; or
- * every lag at full resolution with `full`.
+ * Finds the lag in [lo, hi] whose segment x[q .. q+len) best matches
+ * x[tmpl .. tmpl+len) (normalised cross-correlation by default). Coarse pass
+ * on every 4th lag using every 2nd sample, then a full-resolution pass around
+ * the winner; or every lag at full resolution with `full`.
  */
-function bestMatch(
-  x: Float32Array,
-  tmpl: number,
-  len: number,
-  lo: number,
-  hi: number,
-  similarity: 'ncc' | 'xcorr' | 'amdf' = 'ncc',
-  full = false,
-): number {
-  const score = (q: number, stride: number): number => {
-    if (similarity === 'amdf') {
-      let d = 0;
-      for (let n = 0; n < len; n += stride) d += Math.abs(x[tmpl + n] - x[q + n]);
-      return -d;
+class Matcher {
+  private readonly m: Arena;
+  private readonly similarity: 'ncc' | 'xcorr' | 'amdf';
+  private readonly full: boolean;
+  private readonly x: Block32;
+  /** The even and the odd samples of x, for the coarse pass. */
+  private readonly halves: [Block32, Block32];
+
+  constructor(m: Arena, x: Float32Array, similarity: 'ncc' | 'xcorr' | 'amdf', full: boolean) {
+    this.m = m;
+    this.similarity = similarity;
+    this.full = full;
+    this.x = m.f32(x);
+    const half = (odd: number) => m.f32(Float32Array.from({ length: (x.length + 1 - odd) >> 1 }, (_, i) => x[2 * i + odd]));
+    this.halves = [half(0), half(1)];
+  }
+
+  /**
+   * Scores the segments of `len` values starting at from, from + step, … (`count`
+   * of them) in b against the one at ai in a; hands them to `use` in order.
+   */
+  private scores(a: Block32, ai: number, b: Block32, from: number, step: number, count: number, len: number, use: (i: number, score: number) => void): void {
+    const y = b.data;
+    // Segment energy, slid from one segment to the next.
+    let e = this.similarity === 'ncc' && count > 0 ? this.m.dot32(b, from, b, from, len) : 0;
+    for (let i = 0; i < count; i++) {
+      const bi = from + i * step;
+      if (this.similarity === 'amdf') {
+        let d = 0;
+        for (let n = 0; n < len; n++) d += Math.abs(a.data[ai + n] - y[bi + n]);
+        use(i, -d);
+        continue;
+      }
+      const c = this.m.dot32(a, ai, b, bi, len);
+      if (this.similarity === 'xcorr') {
+        use(i, c);
+        continue;
+      }
+      if (i > 0) for (let q = bi - step; q < bi; q++) e += y[q + len] * y[q + len] - y[q] * y[q];
+      use(i, e > 1e-20 ? c / Math.sqrt(e) : 0);
     }
-    let c = 0;
-    let e = 0;
-    for (let n = 0; n < len; n += stride) {
-      const v = x[q + n];
-      c += x[tmpl + n] * v;
-      e += v * v;
-    }
-    if (similarity === 'xcorr') return c;
-    return e > 1e-20 ? c / Math.sqrt(e) : 0;
-  };
-  if (full) {
+  }
+
+  best(tmpl: number, len: number, lo: number, hi: number): number {
     let best = lo;
     let bestS = -Infinity;
-    for (let q = lo; q <= hi; q++) {
-      const s = score(q, 1);
+    const consider = (q: number, s: number) => {
       if (s > bestS) {
         bestS = s;
         best = q;
       }
+    };
+    const { x, halves } = this;
+    if (!this.full) {
+      // lo, lo + 4, … all have the parity of lo: every 2nd value of one half.
+      const count = Math.floor((hi - lo) / 4) + 1;
+      this.scores(halves[tmpl & 1], tmpl >> 1, halves[lo & 1], lo >> 1, 2, count, (len + 1) >> 1, (i, s) => consider(lo + 4 * i, s));
+      const winner = best;
+      [lo, hi] = [Math.max(lo, winner - 4), Math.min(hi, winner + 4)];
+      bestS = -Infinity;
     }
+    this.scores(x, tmpl, x, lo, 1, hi - lo + 1, len, (i, s) => consider(lo + i, s));
     return best;
   }
-  let best = lo;
-  let bestS = -Infinity;
-  for (let q = lo; q <= hi; q += 4) {
-    const s = score(q, 2);
-    if (s > bestS) {
-      bestS = s;
-      best = q;
-    }
-  }
-  const fLo = Math.max(lo, best - 4);
-  const fHi = Math.min(hi, best + 4);
-  bestS = -Infinity;
-  for (let q = fLo; q <= fHi; q++) {
-    const s = score(q, 1);
-    if (s > bestS) {
-      bestS = s;
-      best = q;
-    }
-  }
-  return best;
 }
 
 /**

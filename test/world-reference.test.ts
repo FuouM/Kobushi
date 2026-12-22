@@ -2,14 +2,16 @@
  * The faster WORLD code vs a frozen copy of the code it replaced
  * (test/reference/world, from commit 00f1b15), on both acceleration paths.
  *
- * Stages whose arithmetic is unchanged must match bit for bit: CheapTrick,
- * synthesis. Two stages changed the order of a few sums, so they are allowed
+ * CheapTrick, whose arithmetic is unchanged, must match bit for bit. The
+ * other stages do the same computation in another order, so they are allowed
  * rounding-level differences:
  *   - Harvest computes its refinement window from a cosine table and takes the
  *     few harmonic bins it needs as direct sums instead of two full FFTs
  *     (f0 relative difference ≤ 1e-12; voicing must be identical).
  *   - D4C picks the lower half of the power spectrum with a selection instead
  *     of a sort, so that half is summed in a different order (≤ 1e-14).
+ *   - Synthesis takes its minimum phase through real FFTs of half the size
+ *     (≤ 1e-13).
  * The whole shift must keep the input length and differ by less than 1e-6.
  *
  * Also checks the FFT entry point WORLD now uses (FFT.transformInto) against
@@ -113,12 +115,13 @@ for (const mode of modes) {
       assert.ok(d <= 1e-14, `max difference ${d}`);
     });
 
-    test('synthesis: bit-identical', () => {
+    test('synthesis: within 1e-13', () => {
       const shifted = f0Ref.map((v) => v * 2 ** (4 / 12));
       const yNew = run(() => worldSynthesis(shifted, spRef, apRef, fftSize, FRAME_MS, SR, x.length));
       const yRef = run(() => refSynthesis.worldSynthesis(shifted, spRef, apRef, fftSize, FRAME_MS, SR, x.length));
       assert.equal(yNew.length, x.length);
-      assert.equal(maxAbsDiff(yNew, yRef), 0);
+      const d = maxAbsDiff(yNew, yRef);
+      assert.ok(d <= 1e-13, `max difference ${d}`);
     });
 
     test('whole shift: same length, within 1e-6', () => {

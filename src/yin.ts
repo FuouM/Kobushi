@@ -60,10 +60,8 @@ export function yin(x: Float32Array, sampleRate: number, opts: YinOptions = {}):
   const aper = new Float32Array(nFrames);
 
   const seg = new Float64Array(segLen);
-  const aRe = new Float64Array(M);
-  const aIm = new Float64Array(M);
-  const bRe = new Float64Array(M);
-  const bIm = new Float64Array(M);
+  const zRe = new Float64Array(M);
+  const zIm = new Float64Array(M);
   const d = new Float64Array(tauMax + 1);
   const dn = new Float64Array(tauMax + 1);
   const cumE = new Float64Array(segLen + 1);
@@ -81,22 +79,28 @@ export function yin(x: Float32Array, sampleRate: number, opts: YinOptions = {}):
     const rms = Math.sqrt(e0 / W);
 
     // Cross-correlation r(τ) = Σ_{j<W} s[j] s[j+τ] via FFT.
-    aRe.fill(0);
-    aIm.fill(0);
-    bRe.fill(0);
-    bIm.fill(0);
-    for (let j = 0; j < W; j++) aRe[j] = seg[j];
-    for (let j = 0; j < segLen; j++) bRe[j] = seg[j];
-    fft.forward(aRe, aIm);
-    fft.forward(bRe, bIm);
-    for (let k = 0; k < M; k++) {
-      // conj(A) * B
-      const r = aRe[k] * bRe[k] + aIm[k] * bIm[k];
-      const i = aRe[k] * bIm[k] - aIm[k] * bRe[k];
-      bRe[k] = r;
-      bIm[k] = i;
+    // Both signals are real, so one transform of a + i·b holds both spectra:
+    // A = (Z[k] + Z*[−k]) / 2, B = (Z[k] − Z*[−k]) / 2i.
+    zRe.fill(0);
+    zIm.fill(0);
+    for (let j = 0; j < W; j++) zRe[j] = seg[j];
+    for (let j = 0; j < segLen; j++) zIm[j] = seg[j];
+    fft.forward(zRe, zIm);
+    for (let k = 0; k <= M >> 1; k++) {
+      const q = (M - k) & (M - 1);
+      const aRe = (zRe[k] + zRe[q]) / 2;
+      const aIm = (zIm[k] - zIm[q]) / 2;
+      const bRe = (zIm[k] + zIm[q]) / 2;
+      const bIm = (zRe[q] - zRe[k]) / 2;
+      // conj(A)·B, Hermitian
+      const r = aRe * bRe + aIm * bIm;
+      const i = aRe * bIm - aIm * bRe;
+      zRe[k] = r;
+      zIm[k] = i;
+      zRe[q] = r;
+      zIm[q] = q === k ? i : -i;
     }
-    fft.inverse(bRe, bIm);
+    fft.inverse(zRe, zIm);
 
     // Running energy of shifted windows: E(τ) = Σ_{j<W} s[j+τ]^2.
     cumE[0] = 0;
@@ -108,7 +112,7 @@ export function yin(x: Float32Array, sampleRate: number, opts: YinOptions = {}):
     let running = 0;
     for (let tau = 1; tau <= tauMax; tau++) {
       const eTau = cumE[tau + W] - cumE[tau];
-      const v = e0 + eTau - 2 * bRe[tau];
+      const v = e0 + eTau - 2 * zRe[tau];
       d[tau] = v > 0 ? v : 0;
       running += d[tau];
       dn[tau] = running > 0 ? (d[tau] * tau) / running : 1;

@@ -131,6 +131,13 @@ const PSOLA_OPTIONS: OptionSpec[] = [
     description: "'nearest' repeats or skips the nearest analysis grain; 'interpolate' cross-fades the two grains around each synthesis mark.",
   },
   {
+    key: 'subSample',
+    label: 'Sub-sample grains',
+    kind: 'boolean',
+    default: true,
+    description: 'Place grains between samples; off: whole samples, rougher on high notes.',
+  },
+  {
     key: 'regularizeMarks',
     label: 'Regularise marks',
     kind: 'boolean',
@@ -617,6 +624,13 @@ const HNM_OPTIONS: OptionSpec[] = [
     default: true,
     description: 'Scale harmonic amplitudes by √ratio so the output is as loud as the input.',
   },
+  {
+    key: 'sourceTilt',
+    label: 'Voice-like fundamental',
+    kind: 'boolean',
+    default: true,
+    description: "Weaken the fundamental on upward shifts as singers' voices do; off: take it from the spectral envelope alone.",
+  },
   formantSpec,
 ];
 
@@ -670,9 +684,9 @@ const WHISP_OPTIONS: OptionSpec[] = [
     key: 'residual',
     label: 'Residual',
     kind: 'choice',
-    choices: ['keep', 'pitch-sync'],
+    choices: ['keep', 'pitch-sync', 'remodulate'],
     default: 'keep',
-    description: "'keep': breath and noise added back unchanged; 'pitch-sync': re-timed with the new periods, as hnm.",
+    description: "'keep': breath and noise added back unchanged; 'pitch-sync': re-timed with the new periods, as hnm; 'remodulate': left in place, but pulsing at the new pitch.",
   },
   {
     key: 'maxHarmonicHz',
@@ -690,6 +704,13 @@ const WHISP_OPTIONS: OptionSpec[] = [
     kind: 'boolean',
     default: true,
     description: 'Scale harmonic amplitudes by √ratio so the output is as loud as the input.',
+  },
+  {
+    key: 'sourceTilt',
+    label: 'Voice-like fundamental',
+    kind: 'boolean',
+    default: true,
+    description: "Weaken the fundamental on upward shifts as singers' voices do; off: take it from the spectral envelope alone.",
   },
   formantSpec,
 ];
@@ -790,8 +811,8 @@ export const METHOD_PRESETS: Record<PitchShiftMethod, readonly Preset[]> = {
     {
       name: 'textbook',
       label: 'Textbook TD-PSOLA',
-      description: 'Raw peak-picked marks, no regularisation (Moulines & Charpentier as published).',
-      options: { psola: { regularizeMarks: false } },
+      description: 'Raw peak-picked marks on whole samples, no regularisation (Moulines & Charpentier as published).',
+      options: { psola: { regularizeMarks: false, subSample: false } },
     },
     {
       name: 'dry',
@@ -873,6 +894,7 @@ export const METHOD_PRESETS: Record<PitchShiftMethod, readonly Preset[]> = {
   whisp: [
     DEFAULT_PRESET,
     { name: 'pitch-sync-residual', label: 'Moving breath', description: 'Breath and noise re-timed with the new periods.', options: { whisp: { residual: 'pitch-sync' } } },
+    { name: 'pulsing-breath', label: 'Pulsing breath', description: 'Breath stays in place but pulses at the new pitch.', options: { whisp: { residual: 'remodulate' } } },
     { name: 'short-window', label: '4-period window', description: 'Shorter analysis window: more time detail, less clean harmonics.', options: { whisp: { periods: 4 } } },
     { name: 'hnm-phase', label: 'Nearest-harmonic phase', description: "hnm's phase rule, for comparison.", options: { whisp: { phase: 'nearest' } } },
   ],

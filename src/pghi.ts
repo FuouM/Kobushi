@@ -49,37 +49,40 @@ export class PghiIntegrator {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   }
 
-  private push(key: number, id: number): void {
-    let i = this.heapSize++;
-    while (i > 0) {
-      const p = (i - 1) >> 1;
-      if (this.heapKey[p] >= key) break;
-      this.heapKey[i] = this.heapKey[p];
-      this.heapId[i] = this.heapId[p];
-      i = p;
-    }
-    this.heapKey[i] = key;
-    this.heapId[i] = id;
-  }
-
-  private pop(): number {
-    const top = this.heapId[0];
-    const n = --this.heapSize;
-    const key = this.heapKey[n];
-    const id = this.heapId[n];
-    let i = 0;
+  /** Put (key, id) at heap slot i, moving larger entries below it up. */
+  private siftDown(i: number, key: number, id: number): void {
+    const { heapKey, heapId, heapSize: n } = this;
     for (;;) {
       let c = 2 * i + 1;
       if (c >= n) break;
-      if (c + 1 < n && this.heapKey[c + 1] > this.heapKey[c]) c++;
-      if (this.heapKey[c] <= key) break;
-      this.heapKey[i] = this.heapKey[c];
-      this.heapId[i] = this.heapId[c];
+      if (c + 1 < n && heapKey[c + 1] > heapKey[c]) c++;
+      if (heapKey[c] <= key) break;
+      heapKey[i] = heapKey[c];
+      heapId[i] = heapId[c];
       i = c;
     }
-    this.heapKey[i] = key;
-    this.heapId[i] = id;
-    return top;
+    heapKey[i] = key;
+    heapId[i] = id;
+  }
+
+  private push(key: number, id: number): void {
+    const { heapKey, heapId } = this;
+    let i = this.heapSize++;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (heapKey[p] >= key) break;
+      heapKey[i] = heapKey[p];
+      heapId[i] = heapId[p];
+      i = p;
+    }
+    heapKey[i] = key;
+    heapId[i] = id;
+  }
+
+  /** Remove the largest entry. */
+  private drop(): void {
+    const n = --this.heapSize;
+    if (n > 0) this.siftDown(0, this.heapKey[n], this.heapId[n]);
   }
 
   /** Start a new integration: the frame keeps `phase` (e.g. the analysis phase). */
@@ -101,38 +104,40 @@ export class PghiIntegrator {
       if (sCur[m] > abstol) {
         todo[m] = 1;
         remaining++;
-        this.push(sPrev[m], m);
+        this.heapKey[this.heapSize] = sPrev[m];
+        this.heapId[this.heapSize++] = m;
       } else {
         todo[m] = 0;
         out[m] = 2 * Math.PI * this.random();
       }
     }
+    for (let i = (this.heapSize >> 1) - 1; i >= 0; i--) this.siftDown(i, this.heapKey[i], this.heapId[i]);
     const cur = half + 1;
     while (remaining > 0) {
-      const id = this.pop();
+      const id = this.heapId[0];
       if (id < cur) {
         const m = id;
         if (todo[m]) {
           out[m] = prevPhase[m] + (hop / 2) * (prevDt[m] + dt[m]);
           todo[m] = 0;
           remaining--;
-          this.push(sCur[m], m + cur);
-        }
-      } else {
-        const m = id - cur;
-        if (m + 1 <= half && todo[m + 1]) {
-          out[m + 1] = out[m] + (df[m] + df[m + 1]) / 2;
-          todo[m + 1] = 0;
-          remaining--;
-          this.push(sCur[m + 1], m + 1 + cur);
-        }
-        if (m - 1 >= 0 && todo[m - 1]) {
-          out[m - 1] = out[m] - (df[m] + df[m - 1]) / 2;
-          todo[m - 1] = 0;
-          remaining--;
-          this.push(sCur[m - 1], m - 1 + cur);
-        }
+          // The current frame's bin takes the popped entry's place.
+          this.siftDown(0, sCur[m], m + cur);
+        } else this.drop();
+        continue;
       }
+      const m = id - cur;
+      let replaced = false;
+      for (const q of [m + 1, m - 1]) {
+        if (q < 0 || q > half || !todo[q]) continue;
+        out[q] = out[m] + ((q - m) * (df[m] + df[q])) / 2;
+        todo[q] = 0;
+        remaining--;
+        if (replaced) this.push(sCur[q], q + cur);
+        else this.siftDown(0, sCur[q], q + cur);
+        replaced = true;
+      }
+      if (!replaced) this.drop();
     }
     prevPhase.set(out);
     prevDt.set(dt);

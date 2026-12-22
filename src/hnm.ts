@@ -40,7 +40,9 @@
  */
 
 import { getFFT, hann, nextPowerOfTwo } from './fft.ts';
+import { harmonicSum, type HarmonicFrame } from './oscillators.ts';
 import { retimeResidual } from './retime.ts';
+import { fundamentalTilt } from './voice-source.ts';
 import type { F0Track } from './yin.ts';
 
 export interface HnmOptions {
@@ -73,6 +75,12 @@ export interface HnmOptions {
   phase?: 'measured' | 'zero';
   /** Scale the harmonic amplitudes by √ratio so the loudness matches the input. Default true. */
   loudnessCompensation?: boolean;
+  /**
+   * Set the fundamental's level on upward shifts the way singers' voices
+   * change with pitch (voice-source.ts) instead of from the envelope alone,
+   * which leaves it too strong. Default true.
+   */
+  sourceTilt?: boolean;
   /**
    * Noise part in voiced stretches. 'pitch-sync' (default): re-timed with the
    * new periods (retime.ts), so the pulse bursts above the maximum voiced
@@ -186,88 +194,6 @@ export function envelopeAt(fr: Frame, f: number): number {
 
 const wrap = (a: number) => a - TWO_PI * Math.round(a / TWO_PI);
 
-/**
- * Additive synthesis between frame centres c_i = i·hop. `phase1(i)` gives the
- * fundamental phase track for segment [c_i, c_{i+1}) via `fund`, harmonic k
- * amplitude/offset per frame via `params`.
- */
-function synthesise(
-  L: number,
-  hop: number,
-  nFrames: number,
-  fund: (i: number, n: number) => number,
-  params: (i: number) => { amp: Float64Array; offset: Float64Array },
-): Float64Array {
-  const y = new Float64Array(L);
-  // Per-harmonic state for one frame: amplitude ramp and the rotating phasor
-  // e^{i(o0 + dO·t)}, advanced by e^{i·dO/hop} each sample.
-  let cap = 0;
-  let a0 = new Float64Array(0);
-  let da = new Float64Array(0);
-  let cr = new Float64Array(0);
-  let ci = new Float64Array(0);
-  let rr = new Float64Array(0);
-  let ri = new Float64Array(0);
-  let cur = params(0);
-  for (let i = 0; i + 1 < nFrames; i++) {
-    const next = params(i + 1);
-    const K = Math.max(cur.amp.length, next.amp.length);
-    const start = i * hop;
-    const end = Math.min(L, start + hop);
-    if (K > cap) {
-      cap = K;
-      a0 = new Float64Array(K);
-      da = new Float64Array(K);
-      cr = new Float64Array(K);
-      ci = new Float64Array(K);
-      rr = new Float64Array(K);
-      ri = new Float64Array(K);
-    }
-    let kMax = 0;
-    for (let k = 1; k <= K; k++) {
-      const A0 = k <= cur.amp.length ? cur.amp[k - 1] : 0;
-      const A1 = k <= next.amp.length ? next.amp[k - 1] : 0;
-      const o0 = k <= cur.offset.length ? cur.offset[k - 1] : k <= next.offset.length ? next.offset[k - 1] : 0;
-      const o1 = k <= next.offset.length ? next.offset[k - 1] : o0;
-      const dO = wrap(o1 - o0);
-      a0[k - 1] = A0;
-      da[k - 1] = (A1 - A0) / hop;
-      cr[k - 1] = Math.cos(o0);
-      ci[k - 1] = Math.sin(o0);
-      rr[k - 1] = Math.cos(dO / hop);
-      ri[k - 1] = Math.sin(dO / hop);
-      if (A0 !== 0 || A1 !== 0) kMax = k;
-    }
-    if (kMax === 0) {
-      cur = next;
-      continue;
-    }
-    for (let n = start; n < end; n++) {
-      const t = n - start;
-      const phi = fund(i, t);
-      // cos(kφ + θk) summed over k, with e^{ikφ} by repeated rotation.
-      const c1 = Math.cos(phi);
-      const s1 = Math.sin(phi);
-      let ck = c1;
-      let sk = s1;
-      let acc = 0;
-      for (let k = 0; k < kMax; k++) {
-        const amp = a0[k] + da[k] * t;
-        acc += amp * (ck * cr[k] - sk * ci[k]);
-        const c = ck * c1 - sk * s1;
-        sk = sk * c1 + ck * s1;
-        ck = c;
-        const r = cr[k] * rr[k] - ci[k] * ri[k];
-        ci[k] = ci[k] * rr[k] + cr[k] * ri[k];
-        cr[k] = r;
-      }
-      y[n] += acc;
-    }
-    cur = next;
-  }
-  return y;
-}
-
 export function hnmShift(x: Float32Array, sampleRate: number, ratio: number | Float32Array, opts: HnmOptions = {}): Float32Array {
   const L = x.length;
   if (typeof ratio !== 'number' && ratio.length !== L) throw new Error('ratio curve must match input length');
@@ -285,6 +211,7 @@ export function hnmShift(x: Float32Array, sampleRate: number, ratio: number | Fl
   const noiseGain = opts.noiseGain ?? 1;
   const zeroPhase = opts.phase === 'zero';
   const loudness = opts.loudnessCompensation ?? true;
+  const sourceTilt = opts.sourceTilt ?? true;
   const hop = Math.max(1, Math.round(cfg.hopSeconds * sampleRate));
   const nFrames = Math.ceil(L / hop) + 1;
   const empty = new Float64Array(0);
@@ -316,15 +243,16 @@ export function hnmShift(x: Float32Array, sampleRate: number, ratio: number | Fl
     for (let k = 1; k <= o.length; k++) o[k - 1] = wrap(fr.phase[k - 1] - k * fr.phase[0]);
     return o;
   });
-  const h = synthesise(
+  const maxK = frames.reduce((m, fr) => Math.max(m, fr.amp.length), 0);
+  const h = harmonicSum(
     L,
     hop,
-    nFrames,
+    maxK,
+    (i) => frames[i] && { amp: frames[i].amp, rel: offsets[i] },
     (i, t) => {
       const c = cubic[i];
       return c.th + c.w * t + c.a * t * t + c.b * t * t * t;
     },
-    (i) => ({ amp: frames[i].amp, offset: offsets[i] }),
   );
   let noise: Float64Array = new Float64Array(L);
   for (let n = 0; n < L; n++) noise[n] = x[n] - h[n];
@@ -334,33 +262,37 @@ export function hnmShift(x: Float32Array, sampleRate: number, ratio: number | Fl
   const fShift = frames.map((fr, i) => fr.f0 * ratioAt(i * hop));
   const startPhase = new Float64Array(nFrames);
   for (let i = 1; i < nFrames; i++) startPhase[i] = startPhase[i - 1] + (Math.PI * hop * (fShift[i - 1] + fShift[i])) / sampleRate;
-  const shiftedParams = (i: number) => {
+  /** Harmonics of the shifted frame i below the frame's maximum voiced frequency. */
+  const shiftedCount = (i: number) => {
+    const K = frames[i].amp.length;
+    return K === 0 ? 0 : Math.max(0, Math.floor(((K + 0.5) * frames[i].f0) / fShift[i] - 0.5));
+  };
+  const shiftedFrame = (i: number): HarmonicFrame | undefined => {
     const fr = frames[i];
-    if (fr.amp.length === 0) return { amp: empty, offset: empty };
+    if (!fr) return undefined;
     const f1 = fShift[i];
-    const fm = (fr.amp.length + 0.5) * fr.f0;
-    const K = Math.floor(fm / f1 - 0.5);
-    const amp = new Float64Array(Math.max(0, K));
+    const amp = new Float64Array(shiftedCount(i));
     const offset = new Float64Array(amp.length);
     const gain = loudness ? Math.sqrt(f1 / fr.f0) : 1;
     for (let k = 1; k <= amp.length; k++) {
       const e = envelopeAt(fr, formantShift === 1 ? k * f1 : (k * f1) / formantShift);
-      amp[k - 1] = Number.isFinite(e) ? Math.exp(e) * gain : 0;
+      const tilt = k === 1 && sourceTilt ? fundamentalTilt(envelopeAt(fr, fr.f0), envelopeAt(fr, f1), f1 / fr.f0) : 0;
+      amp[k - 1] = Number.isFinite(e) ? Math.exp(e + tilt) * gain : 0;
       const src = Math.min(fr.amp.length, Math.max(1, Math.round((k * f1) / fr.f0)));
       offset[k - 1] = zeroPhase ? 0 : offsets[i][src - 1];
     }
-    return { amp, offset };
+    return { amp, rel: offset };
   };
-  const hs = synthesise(
+  const hs = harmonicSum(
     L,
     hop,
-    nFrames,
+    frames.reduce((m, _, i) => Math.max(m, shiftedCount(i)), 0),
+    shiftedFrame,
     (i, t) => {
       const w0 = (TWO_PI * fShift[i]) / sampleRate;
       const w1 = (TWO_PI * fShift[i + 1]) / sampleRate;
       return startPhase[i] + w0 * t + ((w1 - w0) * t * t) / (2 * hop);
     },
-    shiftedParams,
   );
   if ((opts.residual ?? 'pitch-sync') === 'pitch-sync') {
     // Fundamental phases per sample, unwrapped, where both frames of a

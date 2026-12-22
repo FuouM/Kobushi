@@ -5,6 +5,8 @@
  *   'swiftf0' SwiftF0 neural tracker (Nieradzik 2025, MIT), built-in ONNX interpreter.
  *   'ac'      autocorrelation + Viterbi path (Boersma 1993, as in Praat).
  *   'shs'     subharmonic summation + Viterbi path (Hermes 1988); the default.
+ *   'contrast' warped harmonic contrast: SHS's candidates re-scored on
+ *             chirp-warped frames (new here, contrast.ts).
  *   'harvest' Harvest (Morise 2017), from the WORLD port.
  *
  * All return an F0Track (frame i centred on sample i·hop; f0 kept in
@@ -15,11 +17,12 @@ import { yin, smoothF0, type F0Track } from './yin.ts';
 import { swiftF0 } from './swiftf0.ts';
 import { acPitch } from './ac-pitch.ts';
 import { shsPitch } from './shs.ts';
+import { contrastPitch } from './contrast.ts';
 import { harvest } from './world/harvest.ts';
 
-export type F0Method = 'yin' | 'swiftf0' | 'ac' | 'shs' | 'harvest';
+export type F0Method = 'yin' | 'swiftf0' | 'ac' | 'shs' | 'contrast' | 'harvest';
 
-export const F0_METHODS: readonly F0Method[] = ['yin', 'swiftf0', 'ac', 'shs', 'harvest'];
+export const F0_METHODS: readonly F0Method[] = ['yin', 'swiftf0', 'ac', 'shs', 'contrast', 'harvest'];
 
 /**
  * Tracker used when none is named, by `trackF0` and by every shifter that
@@ -30,9 +33,9 @@ export const F0_METHODS: readonly F0Method[] = ['yin', 'swiftf0', 'ac', 'shs', '
 export const DEFAULT_F0: F0Method = 'shs';
 
 export interface F0Options {
-  /** Lowest f0 searched, Hz. Default: each tracker's own (YIN 60, SwiftF0 46.875, ac 75, shs 50, harvest 71). */
+  /** Lowest f0 searched, Hz. Default: each tracker's own (YIN 60, SwiftF0 46.875, ac 75, shs and contrast 50, harvest 71). */
   fmin?: number;
-  /** Highest f0 searched, Hz. Default: each tracker's own (YIN 800, SwiftF0 2093.75, ac 600, shs 1000, harvest 800). */
+  /** Highest f0 searched, Hz. Default: each tracker's own (YIN 800, SwiftF0 2093.75, ac 600, shs and contrast 1000, harvest 800). */
   fmax?: number;
 }
 
@@ -47,6 +50,8 @@ export function trackF0(x: Float32Array, sampleRate: number, method: F0Method = 
       return acPitch(x, sampleRate, opts);
     case 'shs':
       return shsPitch(x, sampleRate, opts);
+    case 'contrast':
+      return contrastPitch(x, sampleRate, opts);
     case 'harvest':
       return harvest(x, sampleRate, opts);
     default: {

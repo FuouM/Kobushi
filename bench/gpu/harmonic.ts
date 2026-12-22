@@ -45,6 +45,7 @@ import * as ort from 'onnxruntime-node';
 import { hann, nextPowerOfTwo, princArg } from '../../src/fft.ts';
 import { envelopeAt as hnmEnvelopeAt, type Frame as HnmFrame } from '../../src/hnm.ts';
 import { f0PerSample, semitonesToRatio, type F0Track } from '../../src/index.ts';
+import { fundamentalTilt } from '../../src/voice-source.ts';
 import { clampSlope, envelopeAt as whispEnvelopeAt, fundamentalPhase, slopeAt, type Frame as WhispFrame } from '../../src/whisp.ts';
 import { gpuSession, onDevice } from './device.ts';
 import { DEFAULT_GRAPH_DIR } from './dsp.ts';
@@ -441,7 +442,8 @@ export function harmonicOn(device: Pick<HarmonicDevice, 'analyse' | 'synthesise'
       for (let k = 1; k <= Kn; k++) {
         const hz = k * f0n;
         const e = whispEnvelopeAt(fr, hz);
-        amp[k - 1] = Math.exp(e.logA) * e.g * loud;
+        const tilt = k === 1 ? fundamentalTilt(whispEnvelopeAt(fr, fr.f0).logA, e.logA, ratio) : 0;
+        amp[k - 1] = Math.exp(e.logA + tilt) * e.g * loud;
         const ks = k <= K ? k : Math.max(1, Math.min(K, Math.round(hz / fr.f0)));
         rel[k - 1] = fr.phase[ks - 1] - ks * fr.phase[0];
       }
@@ -697,7 +699,8 @@ export function harmonicOn(device: Pick<HarmonicDevice, 'analyse' | 'synthesise'
       const gain = Math.sqrt(f1 / fr.f0);
       for (let k = 1; k <= K; k++) {
         const e = hnmEnvelopeAt(fr, k * f1);
-        amp[k - 1] = Number.isFinite(e) ? Math.exp(e) * gain : 0;
+        const tilt = k === 1 ? fundamentalTilt(hnmEnvelopeAt(fr, fr.f0), e, f1 / fr.f0) : 0;
+        amp[k - 1] = Number.isFinite(e) ? Math.exp(e + tilt) * gain : 0;
         const src = Math.min(fr.amp.length, Math.max(1, Math.round((k * f1) / fr.f0)));
         rel[k - 1] = offsets[i][src - 1];
       }

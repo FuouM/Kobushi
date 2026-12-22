@@ -26,6 +26,7 @@
 import { getFFT, hann, nextPowerOfTwo } from './fft.ts';
 import { viterbiPath, type PathCosts, type PitchCandidate } from './f0-path.ts';
 import { resampleRate } from './resample.ts';
+import { withArena, type Arena, type Block32 } from './wasm/signal.ts';
 import type { F0Track } from './yin.ts';
 
 export interface ShsOptions extends PathCosts {
@@ -121,11 +122,27 @@ export function shsTrack(candidates: ShsCandidate[][], levels: ArrayLike<number>
 }
 
 export function shsPitch(x: Float32Array, sampleRate: number, opts: ShsOptions = {}): F0Track {
+  const { candidates, levels, hop } = shsCandidates(x, sampleRate, opts);
+  return shsTrack(candidates, levels, hop, sampleRate, opts);
+}
+
+/** A candidate with its subharmonic sum relative to the frame's best (`v` is that times the periodicity). */
+export interface ShsScored extends ShsCandidate {
+  h: number;
+}
+
+/** Steps 1 to 4 without the path: every frame's candidates and its level (mean square). */
+export function shsCandidates(x: Float32Array, sampleRate: number, opts: ShsOptions = {}): { candidates: ShsScored[][]; levels: Float64Array; hop: number } {
+  return withArena((m) => candidatesIn(m, x, sampleRate, opts));
+}
+
+function candidatesIn(m: Arena, x: Float32Array, sampleRate: number, opts: ShsOptions): { candidates: ShsScored[][]; levels: Float64Array; hop: number } {
   const N = opts.subharmonics ?? 15;
   const h = opts.compression ?? 0.84;
   const grid = shsGrid(sampleRate, opts);
   const { rate: sr, frameLen, nfft, K, sLo, kMin, kMax, hop: hopOut, corrLen } = grid;
   const y = sr === sampleRate ? x : resampleRate(x, sampleRate, sr);
+  const loaded = m.f32(x);
   const fft = getFFT(nfft);
   const win = hann(frameLen, false);
   const half = nfft >> 1;
@@ -139,7 +156,7 @@ export function shsPitch(x: Float32Array, sampleRate: number, opts: ShsOptions =
   const peaks = new Float64Array(half + 1);
   const H = new Float64Array(K);
   const levels = new Float64Array(nFrames);
-  const spectra: ShsCandidate[][] = [];
+  const candidates: ShsScored[][] = [];
 
   for (let fi = 0; fi < nFrames; fi++) {
     const centre = Math.round(((fi * hopOut) / sampleRate) * sr);
@@ -154,7 +171,7 @@ export function shsPitch(x: Float32Array, sampleRate: number, opts: ShsOptions =
     }
     levels[fi] = energy / frameLen;
     fft.forward(re, im);
-    for (let b = 0; b <= half; b++) mag[b] = Math.hypot(re[b], im[b]);
+    for (let b = 0; b <= half; b++) mag[b] = Math.sqrt(re[b] * re[b] + im[b] * im[b]);
     // Keep peak lobes only, then smooth.
     peaks.fill(0);
     for (let b = 1; b < half; b++) {
@@ -164,7 +181,7 @@ export function shsPitch(x: Float32Array, sampleRate: number, opts: ShsOptions =
     }
     for (let b = 1; b < half; b++) mag[b] = 0.25 * peaks[b - 1] + 0.5 * peaks[b] + 0.25 * peaks[b + 1];
     const best = sum(mag, H);
-    const cands: ShsCandidate[] = [];
+    const cands: ShsScored[] = [];
     if (best > 0) {
       const frameStart = fi * hopOut - (corrLen >> 1);
       for (let k = kMin + 1; k < kMax; k++) {
@@ -173,14 +190,14 @@ export function shsPitch(x: Float32Array, sampleRate: number, opts: ShsOptions =
           const d = den < 0 ? (0.5 * (H[k - 1] - H[k + 1])) / den : 0;
           const peak = H[k] - 0.25 * (H[k - 1] - H[k + 1]) * d;
           const f = Math.pow(2, sAt(k + d));
-          cands.push({ f, v: (peak / best) * periodicity(x, frameStart, corrLen, Math.round(sampleRate / f)) });
+          cands.push({ f, h: peak / best, v: (peak / best) * periodicityAt(m, loaded, frameStart, corrLen, Math.round(sampleRate / f)) });
         }
       }
     }
-    spectra.push(cands);
+    candidates.push(cands);
   }
 
-  return shsTrack(spectra, levels, hopOut, sampleRate, opts);
+  return { candidates, levels, hop: hopOut };
 }
 
 /**
@@ -197,29 +214,39 @@ function subharmonicSummer(grid: ShsGrid, subharmonics: number, compression: num
   for (let k = 0; k < K; k++) weight[k] = 0.5 + Math.atan(3 * (sAt(k) - Math.log2(65))) / Math.PI;
   const shift = Array.from({ length: subharmonics }, (_, n) => Math.log2(n + 1) * POINTS_PER_OCTAVE);
   const P = new Float64Array(K);
+  // Where each axis point reads the spectrum. Points past its end read bin
+  // `half` twice with weight 0.
+  const bin = new Int32Array(K);
+  const binT = new Float64Array(K);
+  for (let k = 0; k < K; k++) {
+    const pos = Math.pow(2, sAt(k)) / binHz;
+    bin[k] = Math.floor(pos);
+    binT[k] = pos - bin[k];
+    if (bin[k] + 1 > half) {
+      bin[k] = half - 1;
+      weight[k] = 0;
+    }
+  }
+  // Subharmonic n reads P at k + ⌊shift⌋ with the same fraction for every k.
+  const gain = Float64Array.from(shift, (_, n) => Math.pow(compression, n));
   return (mag, H) => {
     // Log-frequency spectrum.
     for (let k = 0; k < K; k++) {
-      const pos = Math.pow(2, sAt(k)) / binHz;
-      const b0 = Math.floor(pos);
-      const t = pos - b0;
-      P[k] = b0 + 1 <= half ? weight[k] * (mag[b0] * (1 - t) + mag[b0 + 1] * t) : 0;
+      const b = bin[k];
+      const t = binT[k];
+      P[k] = weight[k] * (mag[b] * (1 - t) + mag[b + 1] * t);
     }
-    // Subharmonic sum.
+    // Subharmonic sum, one subharmonic at a time.
+    for (let k = kMin; k <= kMax; k++) H[k] = 0;
+    for (let n = 0; n < subharmonics; n++) {
+      const s = Math.floor(shift[n]);
+      const t1 = gain[n] * (shift[n] - s);
+      const t0 = gain[n] - t1;
+      const end = Math.min(kMax, K - 2 - s);
+      for (let k = kMin; k <= end; k++) H[k] += t0 * P[k + s] + t1 * P[k + s + 1];
+    }
     let best = 0;
-    for (let k = kMin; k <= kMax; k++) {
-      let s = 0;
-      let g = 1;
-      for (let n = 0; n < subharmonics; n++) {
-        const q = k + shift[n];
-        const q0 = Math.floor(q);
-        if (q0 + 1 >= K) break;
-        s += g * (P[q0] + (q - q0) * (P[q0 + 1] - P[q0]));
-        g *= compression;
-      }
-      H[k] = s;
-      if (s > best) best = s;
-    }
+    for (let k = kMin; k <= kMax; k++) if (H[k] > best) best = H[k];
     return best;
   };
 }
@@ -247,19 +274,18 @@ export function shsSumMatrix(sampleRate: number, opts: ShsOptions = {}): Float64
   return matrix;
 }
 
+/** The same on a loaded signal. */
+function periodicityAt(m: Arena, x: Block32, start: number, len: number, lag: number): number {
+  const lo = Math.max(0, -start);
+  const n = Math.min(len, x.data.length - start - lag) - lo;
+  if (n <= 0) return 0;
+  const a = start + lo;
+  const xx = m.dot32(x, a, x, a, n);
+  const yy = m.dot32(x, a + lag, x, a + lag, n);
+  return xx > 0 && yy > 0 ? Math.max(0, m.dot32(x, a, x, a + lag, n) / Math.sqrt(xx * yy)) : 0;
+}
+
 /** Normalised cross-correlation of x[start, start+len) with x[start+lag, start+lag+len), clamped to ≥ 0. */
 export function periodicity(x: Float32Array, start: number, len: number, lag: number): number {
-  let xy = 0;
-  let xx = 0;
-  let yy = 0;
-  const lo = Math.max(0, -start);
-  const hi = Math.min(len, x.length - start - lag);
-  for (let i = lo; i < hi; i++) {
-    const a = x[start + i];
-    const b = x[start + i + lag];
-    xy += a * b;
-    xx += a * a;
-    yy += b * b;
-  }
-  return xx > 0 && yy > 0 ? Math.max(0, xy / Math.sqrt(xx * yy)) : 0;
+  return withArena((m) => periodicityAt(m, m.f32(x), start, len, lag));
 }
