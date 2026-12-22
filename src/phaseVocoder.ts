@@ -384,7 +384,7 @@ function pvStretchMapped(
     fft.forward(re, im);
     let maxMag = 0;
     for (let b = 0; b <= half; b++) {
-      const m = Math.hypot(re[b], im[b]);
+      const m = Math.sqrt(re[b] * re[b] + im[b] * im[b]);
       f.mag[b] = m;
       f.smag[b] = m;
       f.phA[b] = Math.atan2(im[b], re[b]);

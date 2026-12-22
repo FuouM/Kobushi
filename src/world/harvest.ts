@@ -35,6 +35,7 @@ import {
   halfSpectrum,
   type HalfSpectrum,
 } from './common.ts';
+import { withArena, type Arena, type Block64 } from '../wasm/signal.ts';
 
 export interface HarvestOptions {
   /** Hz. Default 71 (WORLD kFloorF0). */
@@ -220,8 +221,34 @@ function circle(n: number): { c: Float64Array; s: Float64Array } {
   return t;
 }
 
-let refineA = new Float64Array(0);
-let refineB = new Float64Array(0);
+/** What refinedF0 keeps in kernel memory over the candidates of one signal. */
+interface RefineWork {
+  m: Arena;
+  /** The windowed frame and its derivative-windowed twin. */
+  a: Block64;
+  b: Block64;
+  out: Block64;
+  /** (cos, sin)(2πj/N) for j < N, for the largest frame FFT size N; smaller sizes read it with a stride. */
+  tw: Block64;
+  size: number;
+}
+
+function refineWork(m: Arena, fs: number, lowestF0: number): RefineWork {
+  const longest = refineLength(fs, lowestF0);
+  const size = refineSize(longest);
+  const { c, s } = circle(size);
+  const tw = m.f64(2 * size);
+  for (let j = 0; j < size; j++) {
+    tw.data[2 * j] = c[j];
+    tw.data[2 * j + 1] = s[j];
+  }
+  return { m, a: m.f64(longest), b: m.f64(longest), out: m.f64(4), tw, size };
+}
+
+/** Frame length for a candidate: 3 periods, odd. */
+const refineLength = (fs: number, f0: number) => Math.trunc((1.5 * fs) / f0 + 1) * 2 + 1;
+/** WORLD's FFT size for a frame of that length. */
+const refineSize = (length: number) => Math.trunc(Math.pow(2, 2 + Math.trunc(Math.log(length) / kLog2)));
 
 /**
  * Instantaneous-frequency refinement of one candidate (harvest.cpp
@@ -231,19 +258,15 @@ let refineB = new Float64Array(0);
  * rounding (≈1e-13 relative) and ~20× less work. The Blackman window's phase is
  * split as cos(φ0 + 2πi/L) so it needs no per-sample Math.cos.
  */
-function refinedF0(y: Float64Array, yLength: number, fs: number, position: number, f0: number, f0Floor: number, f0Ceil: number): [number, number] {
+function refinedF0(w: RefineWork, y: Float64Array, yLength: number, fs: number, position: number, f0: number, f0Floor: number, f0Ceil: number): [number, number] {
   if (f0 <= 0) return [0, 0];
-  const halfLen = Math.trunc((1.5 * fs) / f0 + 1);
-  const windowLengthInTime = (2 * halfLen + 1) / fs;
-  const baseLength = halfLen * 2 + 1;
-  const fftSize = Math.trunc(Math.pow(2, 2 + Math.trunc(Math.log(halfLen * 2 + 1) / kLog2)));
+  const baseLength = refineLength(fs, f0);
+  const halfLen = (baseLength - 1) / 2;
+  const windowLengthInTime = baseLength / fs;
+  const fftSize = refineSize(baseLength);
   const basicIndex = matlabRound((position - halfLen / fs) * fs + 0.001);
-  if (refineA.length < baseLength) {
-    refineA = new Float64Array(baseLength);
-    refineB = new Float64Array(baseLength);
-  }
-  const a = refineA;
-  const b = refineB;
+  const a = w.a.data;
+  const b = w.b.data;
   // Main window w[i] = 0.42 + 0.5·cos θi + 0.08·cos 2θi, θi = 2π((basicIndex + i − 1)/fs − position)/W.
   const phi0 = (2 * kPi * ((basicIndex - 1) / fs - position)) / windowLengthInTime;
   const cp = Math.cos(phi0);
@@ -264,8 +287,9 @@ function refinedF0(y: Float64Array, yLength: number, fs: number, position: numbe
     b[i] = v * d;
     prev = cur;
   }
-  const tw = circle(fftSize);
-  const mask = fftSize - 1;
+  const stride = w.size / fftSize;
+  const mask = w.size - 1;
+  const bin = w.out.data;
   const nh = Math.min(Math.trunc(fs / 2 / f0), 6);
   let num = 0;
   let den = 0;
@@ -273,20 +297,11 @@ function refinedF0(y: Float64Array, yLength: number, fs: number, position: numbe
   for (let h = 0; h < nh; ++h) {
     const idx = matlabRound(((f0 * fftSize) / fs) * (h + 1));
     // M = Σ a[i]·e^{−2πi·idx·i/N}, D likewise for b.
-    let mr = 0;
-    let mi = 0;
-    let dr = 0;
-    let di = 0;
-    let j = 0;
-    for (let i = 0; i < baseLength; ++i) {
-      const c = tw.c[j];
-      const s = tw.s[j];
-      mr += a[i] * c;
-      mi -= a[i] * s;
-      dr += b[i] * c;
-      di -= b[i] * s;
-      j = (j + idx) & mask;
-    }
+    w.m.bin(w.out, w.a, w.b, w.tw, baseLength, idx * stride, mask);
+    const mr = bin[0];
+    const mi = -bin[1];
+    const dr = bin[2];
+    const di = -bin[3];
     const power = mr * mr + mi * mi;
     const numI = mr * di - mi * dr;
     const inst = power === 0 ? 0 : (idx * fs) / fftSize + ((numI / power) * fs) / 2 / kPi;
@@ -552,13 +567,19 @@ function harvestGeneralBody(x: Float32Array, fs: number, framePeriod: number, f0
   overlapCandidates(f0Length, n / overlap, cands);
 
   const scores = Array.from({ length: f0Length }, () => new Float64Array(maxCand));
-  for (let i = 0; i < f0Length; i++) {
-    for (let j = 0; j < n; ++j) {
-      const [f, s] = refinedF0(y, yLength, actualFs, tp[i], cands[i][j], f0Floor, f0Ceil);
-      cands[i][j] = f;
-      scores[i][j] = s;
+  withArena((m) => {
+    let lowest = Infinity;
+    for (const c of cands) for (let j = 0; j < n; ++j) if (c[j] > 0 && c[j] < lowest) lowest = c[j];
+    if (lowest === Infinity) return;
+    const w = refineWork(m, actualFs, lowest);
+    for (let i = 0; i < f0Length; i++) {
+      for (let j = 0; j < n; ++j) {
+        const [f, s] = refinedF0(w, y, yLength, actualFs, tp[i], cands[i][j], f0Floor, f0Ceil);
+        cands[i][j] = f;
+        scores[i][j] = s;
+      }
     }
-  }
+  });
   removeUnreliable(f0Length, n, cands, scores);
   return smoothF0Contour(fixF0Contour(cands, scores, f0Length, n), f0Length);
 }

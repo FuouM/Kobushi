@@ -25,8 +25,6 @@ declare const WebAssembly: {
 
 export interface Kernels {
   fft(re: number, im: number, src: number, interleaved: number, tw: number, rev: number, n: number, log2: number, sign: number): void;
-  axpy(y: number, x: number, a: number, n: number): void;
-  matmul(out: number, a: number, b: number, M: number, K: number, N: number): void;
 }
 
 /** 'auto' uses WebAssembly when it works, 'js' never does, 'wasm' insists. */

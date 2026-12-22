@@ -8,12 +8,10 @@
  *   fft(re, im, src, interleaved,    complex FFT into split re/im arrays from an
  *       tw, rev, n, log2, sign)       interleaved or split source, same radix-4
  *                                     schedule as FFT in fft.ts
- *   axpy(y, x, a, n)                 y[i] += a·x[i]
- *   matmul(out, a, b, M, K, N)       out[M×N] += a[M×K]·b[K×N], skipping a = 0
  *
  * Pointers are byte offsets into the imported memory. The signal kernels
- * (correlation, sinc interpolation, harmonic oscillator bank) are a second
- * module with its own memory; signal.ts holds their JavaScript counterparts.
+ * (correlation, sinc interpolation, harmonic oscillator bank, DFT bins,
+ * weighted row sums) are a second module with its own memory; signal.ts holds their JavaScript counterparts.
  */
 
 import { Body, encodeModule, F64, I32, V128 } from './emit.ts';
@@ -194,62 +192,9 @@ function fftSplitKernel(): Body {
   return b;
 }
 
-function axpyKernel(): Body {
-  // params: y, x, a, n
-  const b = new Body([I32, I32, F64, I32]);
-  const [Y, X, A, N] = [0, 1, 2, 3];
-  const i = b.local(I32);
-  const py = b.local(I32);
-  const px = b.local(I32);
-  const av = b.local(V128);
-  b.get(A).splat().set(av);
-  b.i32(0).set(i);
-  // Pairs, then the odd last element.
-  b.block(() =>
-    b.loop(() => {
-      b.get(i).i32(1).add().get(N).geU().brIf(1);
-      b.get(Y).get(i).i32(3).shl().add().set(py);
-      b.get(X).get(i).i32(3).shl().add().set(px);
-      b.get(py).get(py).v128Load().get(av).get(px).v128Load().vMul().vAdd().v128Store();
-      b.get(i).i32(2).add().set(i);
-      b.br(0);
-    }),
-  );
-  b.get(i).get(N).ltU().if(() => {
-    b.get(Y).get(i).i32(3).shl().add().set(py);
-    b.get(X).get(i).i32(3).shl().add().set(px);
-    b.get(py).get(py).f64Load().get(A).get(px).f64Load().f64Mul().f64Add().f64Store();
-  });
-  return b;
-}
-
-const AXPY = 1; // function index of axpy in the module below
-
-function matmulKernel(): Body {
-  // params: out, a, b, M, K, N
-  const b = new Body([I32, I32, I32, I32, I32, I32]);
-  const [OUT, A, B, M, K, N] = [0, 1, 2, 3, 4, 5];
-  const i = b.local(I32);
-  const k = b.local(I32);
-  const row = b.local(I32);
-  const pa = b.local(I32);
-  const v = b.local(F64);
-  loopRange(b, i, () => b.i32(0), () => b.get(M), () => b.i32(1), () => {
-    b.get(OUT).get(i).get(N).mul().i32(3).shl().add().set(row);
-    b.get(A).get(i).get(K).mul().i32(3).shl().add().set(pa);
-    loopRange(b, k, () => b.i32(0), () => b.get(K), () => b.i32(1), () => {
-      b.get(pa).get(k).i32(3).shl().add().f64Load().set(v);
-      b.get(v).f64(0).f64Eq().eqz().if(() => {
-        b.get(row).get(B).get(k).get(N).mul().i32(3).shl().add().get(v).get(N).call(AXPY);
-      });
-    });
-  });
-  return b;
-}
-
 /** The kernel module's bytes (a few KB, built once). */
 export function kernelModuleBytes(): Uint8Array<ArrayBuffer> {
-  return encodeModule({ fft: fftSplitKernel(), axpy: axpyKernel(), matmul: matmulKernel() });
+  return encodeModule({ fft: fftSplitKernel() });
 }
 
 /**
@@ -428,7 +373,68 @@ function bankKernel(): Body {
   return b;
 }
 
+/**
+ * One DFT bin of two real sequences: out = (Σ a·c, Σ a·s, Σ b·c, Σ b·s) with
+ * (c, s) = tw[(i·step) & mask], interleaved; even and odd i are summed apart.
+ */
+function binKernel(): Body {
+  // params: out (f64), a, b (f64), tw, n, step, mask
+  const b = new Body([I32, I32, I32, I32, I32, I32, I32]);
+  const [OUT, A, B, TW, N, STEP, MASK] = [0, 1, 2, 3, 4, 5, 6];
+  const [i, j, odd] = [b.local(I32), b.local(I32), b.local(I32)];
+  const acc = [
+    [b.local(V128), b.local(V128)],
+    [b.local(V128), b.local(V128)],
+  ];
+  const t = b.local(V128);
+  const term = (h: 0 | 1) => {
+    b.get(TW).get(j).i32(4).shl().add().v128Load().set(t);
+    b.get(acc[h][0]).get(t).get(A).f64Load(8 * h).splat().vMul().vAdd().set(acc[h][0]);
+    b.get(acc[h][1]).get(t).get(B).f64Load(8 * h).splat().vMul().vAdd().set(acc[h][1]);
+    b.get(j).get(STEP).add().get(MASK).and().set(j);
+  };
+  b.get(N).i32(1).and().set(odd);
+  loopRange(b, i, () => b.i32(0), () => b.get(N).get(odd).sub(), () => b.i32(2), () => {
+    term(0);
+    term(1);
+    b.get(A).i32(16).add().set(A);
+    b.get(B).i32(16).add().set(B);
+  });
+  b.get(odd).if(() => term(0));
+  b.get(OUT).get(acc[0][0]).get(acc[1][0]).vAdd().v128Store();
+  b.get(OUT).get(acc[0][1]).get(acc[1][1]).vAdd().v128Store(16);
+  return b;
+}
+
+/**
+ * Weighted sum of many rows: out[i] = init + Σ_t w_t·row_t[i], terms in order,
+ * for i < n rounded up to a multiple of 8. `terms` holds 16 bytes per term:
+ * w (f64), the row's byte address (i32), 4 unused.
+ */
+function rowsKernel(): Body {
+  // params: out (f64), n, terms, count, init
+  const b = new Body([I32, I32, I32, I32, F64]);
+  const [OUT, N, TERMS, COUNT, INIT] = [0, 1, 2, 3, 4];
+  const [i, t, end, p] = Array.from({ length: 4 }, () => b.local(I32));
+  const [w, init] = [b.local(V128), b.local(V128)];
+  const acc = Array.from({ length: 4 }, () => b.local(V128));
+  b.get(INIT).splat().set(init);
+  b.get(TERMS).get(COUNT).i32(4).shl().add().set(end);
+  b.get(N).i32(3).shl().set(N);
+  loopRange(b, i, () => b.i32(0), () => b.get(N), () => b.i32(64), () => {
+    for (const a of acc) b.get(init).set(a);
+    loopRange(b, t, () => b.get(TERMS), () => b.get(end), () => b.i32(16), () => {
+      b.get(t).v128Load64Splat().set(w);
+      b.get(t).i32Load(8).get(i).add().set(p);
+      acc.forEach((a, q) => b.get(a).get(w).get(p).v128Load(16 * q).vMul().vAdd().set(a));
+    });
+    b.get(OUT).get(i).add().set(p);
+    acc.forEach((a, q) => b.get(p).get(a).v128Store(16 * q));
+  });
+  return b;
+}
+
 /** The signal module's bytes. */
 export function signalModuleBytes(): Uint8Array<ArrayBuffer> {
-  return encodeModule({ dot32: dotKernel(false), dot64: dotKernel(true), sinc: sincKernel(), bank: bankKernel() });
+  return encodeModule({ dot32: dotKernel(false), dot64: dotKernel(true), sinc: sincKernel(), bank: bankKernel(), bin: binKernel(), rows: rowsKernel() });
 }

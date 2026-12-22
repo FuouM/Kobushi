@@ -115,6 +115,8 @@ export class Body {
   f32x2LoadPromote(offset = 0) { return this.simd(0x5d).mem(2, offset).simd(0x5f); }
   v128Load(offset = 0) { return this.simd(0x00).mem(3, offset); }
   v128Store(offset = 0) { return this.simd(0x0b).mem(3, offset); }
+  /** Load one f64 and broadcast it to both lanes. */
+  v128Load64Splat(offset = 0) { return this.simd(0x0a).mem(3, offset); }
   /** Load one f32 and broadcast it to all four lanes. */
   v128Load32Splat(offset = 0) { return this.simd(0x09).mem(2, offset); }
 

@@ -25,6 +25,8 @@ interface SignalKernels {
   dot64(a: number, b: number, n: number): number;
   sinc(out: number, x: number, L: number, table: number, tau: number, n: number, halfWidth: number, fc: number, rolloff: number, res: number): void;
   bank(out: number, c1: number, s1: number, n: number, state: number, stride: number, K: number): void;
+  bin(out: number, a: number, b: number, tw: number, n: number, step: number, mask: number): void;
+  rows(out: number, n: number, terms: number, count: number, init: number): void;
 }
 
 export interface Block<T extends Float32Array | Float64Array> {
@@ -44,7 +46,8 @@ let depth = 0;
 const live: Block<Float32Array | Float64Array>[] = [];
 
 export class Arena {
-  private readonly k: SignalKernels | null;
+  /** The kernels, or null on the JavaScript path. */
+  readonly k: SignalKernels | null;
 
   constructor(k: SignalKernels | null) {
     this.k = k;
@@ -117,6 +120,53 @@ export class Arena {
   bank(out: Block64, c1: Block64, s1: Block64, n: number, state: Block64, stride: number, K: number): void {
     if (this.k) this.k.bank(out.ptr, c1.ptr, s1.ptr, n, state.ptr, stride, K);
     else bankJs(out.data, c1.data, s1.data, n, state.data, stride, K);
+  }
+
+  /**
+   * One DFT bin of a[0..n) and b[0..n): out.data = (Σ a·c, Σ a·s, Σ b·c,
+   * Σ b·s), (c, s) = (tw[2j], tw[2j + 1]) at j = (i·step) & mask.
+   */
+  bin(out: Block64, a: Block64, b: Block64, tw: Block64, n: number, step: number, mask: number): void {
+    if (this.k) this.k.bin(out.ptr, a.ptr, b.ptr, tw.ptr, n, step, mask);
+    else binJs(out.data, a.data, b.data, tw.data, n, step, mask);
+  }
+}
+
+/**
+ * Σ_t w_t·row_t for many short lists of rows (the convolutions of
+ * onnx-runtime.ts). WebAssembly only: `null` tells the caller to run its own
+ * loop.
+ */
+export class RowSum {
+  private readonly k: SignalKernels;
+  private readonly terms: Block64;
+  private readonly address: Int32Array;
+  private count = 0;
+
+  static create(m: Arena, maxTerms: number): RowSum | null {
+    return m.k ? new RowSum(m, m.k, maxTerms) : null;
+  }
+
+  private constructor(m: Arena, k: SignalKernels, maxTerms: number) {
+    this.k = k;
+    this.terms = m.f64(2 * maxTerms);
+    // Allocate nothing in the arena after this: the view would go stale.
+    this.address = new Int32Array(this.terms.data.buffer, this.terms.ptr, 4 * maxTerms);
+  }
+
+  clear(): void {
+    this.count = 0;
+  }
+
+  add(weight: number, x: Block64, offset: number): void {
+    this.terms.data[2 * this.count] = weight;
+    this.address[4 * this.count + 2] = x.ptr + 8 * offset;
+    this.count++;
+  }
+
+  /** out[0..n) = init + the terms; reads and writes up to 7 values past n. */
+  run(out: Block64, n: number, init: number): void {
+    this.k.rows(out.ptr, n, this.terms.ptr, this.count, init);
   }
 }
 
@@ -233,4 +283,32 @@ function bankJs(out: Float64Array, c1: Float64Array, s1: Float64Array, n: number
     }
     out[s] = acc[0] + acc[2] + (acc[1] + acc[3]);
   }
+}
+
+function binJs(out: Float64Array, a: Float64Array, b: Float64Array, tw: Float64Array, n: number, step: number, mask: number): void {
+  let ac = 0;
+  let as = 0;
+  let bc = 0;
+  let bs = 0;
+  let ac1 = 0;
+  let as1 = 0;
+  let bc1 = 0;
+  let bs1 = 0;
+  for (let i = 0, j = 0; i < n; i += 2) {
+    ac += tw[2 * j] * a[i];
+    as += tw[2 * j + 1] * a[i];
+    bc += tw[2 * j] * b[i];
+    bs += tw[2 * j + 1] * b[i];
+    j = (j + step) & mask;
+    if (i + 1 === n) break;
+    ac1 += tw[2 * j] * a[i + 1];
+    as1 += tw[2 * j + 1] * a[i + 1];
+    bc1 += tw[2 * j] * b[i + 1];
+    bs1 += tw[2 * j + 1] * b[i + 1];
+    j = (j + step) & mask;
+  }
+  out[0] = ac + ac1;
+  out[1] = as + as1;
+  out[2] = bc + bc1;
+  out[3] = bs + bs1;
 }
