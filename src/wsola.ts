@@ -176,16 +176,30 @@ class Matcher {
     this.halves = [half(0), half(1)];
   }
 
-  private score(a: Block32, ai: number, b: Block32, bi: number, len: number): number {
-    if (this.similarity === 'amdf') {
-      let d = 0;
-      for (let n = 0; n < len; n++) d += Math.abs(a.data[ai + n] - b.data[bi + n]);
-      return -d;
+  /**
+   * Scores the segments of `len` values starting at from, from + step, … (`count`
+   * of them) in b against the one at ai in a; hands them to `use` in order.
+   */
+  private scores(a: Block32, ai: number, b: Block32, from: number, step: number, count: number, len: number, use: (i: number, score: number) => void): void {
+    const y = b.data;
+    // Segment energy, slid from one segment to the next.
+    let e = this.similarity === 'ncc' && count > 0 ? this.m.dot32(b, from, b, from, len) : 0;
+    for (let i = 0; i < count; i++) {
+      const bi = from + i * step;
+      if (this.similarity === 'amdf') {
+        let d = 0;
+        for (let n = 0; n < len; n++) d += Math.abs(a.data[ai + n] - y[bi + n]);
+        use(i, -d);
+        continue;
+      }
+      const c = this.m.dot32(a, ai, b, bi, len);
+      if (this.similarity === 'xcorr') {
+        use(i, c);
+        continue;
+      }
+      if (i > 0) for (let q = bi - step; q < bi; q++) e += y[q + len] * y[q + len] - y[q] * y[q];
+      use(i, e > 1e-20 ? c / Math.sqrt(e) : 0);
     }
-    const c = this.m.dot32(a, ai, b, bi, len);
-    if (this.similarity === 'xcorr') return c;
-    const e = this.m.dot32(b, bi, b, bi, len);
-    return e > 1e-20 ? c / Math.sqrt(e) : 0;
   }
 
   best(tmpl: number, len: number, lo: number, hi: number): number {
@@ -199,11 +213,14 @@ class Matcher {
     };
     const { x, halves } = this;
     if (!this.full) {
-      for (let q = lo; q <= hi; q += 4) consider(q, this.score(halves[tmpl & 1], tmpl >> 1, halves[q & 1], q >> 1, (len + 1) >> 1));
-      [lo, hi] = [Math.max(lo, best - 4), Math.min(hi, best + 4)];
+      // lo, lo + 4, … all have the parity of lo: every 2nd value of one half.
+      const count = Math.floor((hi - lo) / 4) + 1;
+      this.scores(halves[tmpl & 1], tmpl >> 1, halves[lo & 1], lo >> 1, 2, count, (len + 1) >> 1, (i, s) => consider(lo + 4 * i, s));
+      const winner = best;
+      [lo, hi] = [Math.max(lo, winner - 4), Math.min(hi, winner + 4)];
       bestS = -Infinity;
     }
-    for (let q = lo; q <= hi; q++) consider(q, this.score(x, tmpl, x, q, len));
+    this.scores(x, tmpl, x, lo, 1, hi - lo + 1, len, (i, s) => consider(lo + i, s));
     return best;
   }
 }

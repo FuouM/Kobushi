@@ -99,11 +99,11 @@ export class Arena {
 
   /** Σ a[ai + i]·b[bi + i], i < n. The ranges must lie inside the blocks. */
   dot32(a: Block32, ai: number, b: Block32, bi: number, n: number): number {
-    return this.k ? this.k.dot32(a.ptr + 4 * ai, b.ptr + 4 * bi, n) : dotJs(a.data, ai, b.data, bi, n);
+    return this.k ? this.k.dot32(a.ptr + 4 * ai, b.ptr + 4 * bi, n) : dot32Js(a.data, ai, b.data, bi, n);
   }
 
   dot64(a: Block64, ai: number, b: Block64, bi: number, n: number): number {
-    return this.k ? this.k.dot64(a.ptr + 8 * ai, b.ptr + 8 * bi, n) : dotJs(a.data, ai, b.data, bi, n);
+    return this.k ? this.k.dot64(a.ptr + 8 * ai, b.ptr + 8 * bi, n) : dot64Js(a.data, ai, b.data, bi, n);
   }
 
   /**
@@ -189,7 +189,25 @@ export function withArena<T>(f: (a: Arena) => T): T {
   }
 }
 
-function dotJs(a: Float32Array | Float64Array, ai: number, b: Float32Array | Float64Array, bi: number, n: number): number {
+// One copy per element type: a shared loop would see both array types and run slower.
+function dot32Js(a: Float32Array, ai: number, b: Float32Array, bi: number, n: number): number {
+  let s0 = 0;
+  let s1 = 0;
+  let s2 = 0;
+  let s3 = 0;
+  const end = n & -4;
+  let i = 0;
+  for (; i < end; i += 4) {
+    s0 += a[ai + i] * b[bi + i];
+    s1 += a[ai + i + 1] * b[bi + i + 1];
+    s2 += a[ai + i + 2] * b[bi + i + 2];
+    s3 += a[ai + i + 3] * b[bi + i + 3];
+  }
+  for (; i < n; i++) s0 += a[ai + i] * b[bi + i];
+  return s0 + s2 + (s1 + s3);
+}
+
+function dot64Js(a: Float64Array, ai: number, b: Float64Array, bi: number, n: number): number {
   let s0 = 0;
   let s1 = 0;
   let s2 = 0;
@@ -229,21 +247,35 @@ function sincJs(
     let s2 = 0;
     let s3 = 0;
     const scale = fc * res;
-    const tap = (j: number): number => {
-      const v = Math.abs(t - j) * scale;
-      const vi = Math.floor(v);
-      const lo = table[vi];
-      return x[j] * (lo + (v - vi) * (table[vi + 1] - lo));
-    };
+    let v = 0;
+    let vi = 0;
+    let lo = 0;
     if (k < hi) {
       const end = k + ((hi - k) & -4);
       for (; k < end; k += 4) {
-        s0 += tap(k);
-        s1 += tap(k + 1);
-        s2 += tap(k + 2);
-        s3 += tap(k + 3);
+        v = Math.abs(t - k) * scale;
+        vi = Math.floor(v);
+        lo = table[vi];
+        s0 += x[k] * (lo + (v - vi) * (table[vi + 1] - lo));
+        v = Math.abs(t - (k + 1)) * scale;
+        vi = Math.floor(v);
+        lo = table[vi];
+        s1 += x[k + 1] * (lo + (v - vi) * (table[vi + 1] - lo));
+        v = Math.abs(t - (k + 2)) * scale;
+        vi = Math.floor(v);
+        lo = table[vi];
+        s2 += x[k + 2] * (lo + (v - vi) * (table[vi + 1] - lo));
+        v = Math.abs(t - (k + 3)) * scale;
+        vi = Math.floor(v);
+        lo = table[vi];
+        s3 += x[k + 3] * (lo + (v - vi) * (table[vi + 1] - lo));
       }
-      for (; k < hi; k++) s0 += tap(k);
+      for (; k < hi; k++) {
+        v = Math.abs(t - k) * scale;
+        vi = Math.floor(v);
+        lo = table[vi];
+        s0 += x[k] * (lo + (v - vi) * (table[vi + 1] - lo));
+      }
     }
     out[i] = (s0 + s2 + (s1 + s3)) * fc;
   }

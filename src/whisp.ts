@@ -414,11 +414,17 @@ function synthesise(sf: HarmonicFrame[], phi: Float64Array, hop: number, n: numb
   return harmonicSum(n, hop, K, (l) => sf[l], (l, t) => phi[l * hop + t]);
 }
 
-/** Log-amplitude harmonic envelope (linear in frequency) and its voicing gain at `hz`. */
+/**
+ * Log-amplitude harmonic envelope (linear in frequency) and its voicing gain
+ * at `hz`. Below the first harmonic it rises by 6 dB per octave: the glottal
+ * pulse's spectrum falls as 1/k with the harmonic number, so against the upper
+ * harmonics a fundamental shifted down by r gains 1/r. Held flat instead, it
+ * comes out 6 dB too weak an octave down.
+ */
 export function envelopeAt(fr: Frame, hz: number): { logA: number; g: number } {
   const K = fr.amp.length;
   const pos = hz / fr.f0 - 1; // harmonic index (0-based, fractional)
-  if (pos <= 0) return { logA: Math.log(fr.amp[0] + 1e-12), g: fr.gain[0] };
+  if (pos <= 0) return { logA: Math.log(fr.amp[0] + 1e-12) + Math.log(fr.f0 / Math.max(hz, 0.1 * fr.f0)), g: fr.gain[0] };
   if (pos >= K - 1) return { logA: Math.log(fr.amp[K - 1] + 1e-12), g: fr.gain[K - 1] };
   const i = Math.floor(pos);
   const u = pos - i;
