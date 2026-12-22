@@ -52,7 +52,7 @@ export interface PsolaDevice {
   close(): Promise<void>;
 }
 
-function shapes(dir: string): (sampleRate: number) => { maxSamples: number; psola: PsolaShape } {
+export function psolaShapes(dir: string = DEFAULT_GRAPH_DIR): (sampleRate: number) => { maxSamples: number; psola: PsolaShape } {
   const known = new Map<number, { maxSamples: number; psola: PsolaShape }>();
   return (sampleRate) => {
     let s = known.get(sampleRate);
@@ -68,7 +68,7 @@ function shapes(dir: string): (sampleRate: number) => { maxSamples: number; psol
 }
 
 export async function loadPsolaDevice(dir: string = DEFAULT_GRAPH_DIR): Promise<PsolaDevice> {
-  const shapeOf = shapes(dir);
+  const shapeOf = psolaShapes(dir);
   const sessions = new Map<number, Promise<ort.InferenceSession>>();
   return {
     async render(x, sampleRate, plan) {
@@ -205,7 +205,7 @@ export function psolaOn(
   device: Pick<PsolaDevice, 'render'>,
   dir: string = DEFAULT_GRAPH_DIR,
 ): (x: Float32Array, sampleRate: number, semitones: number, track: F0Track) => Promise<Float32Array> {
-  const shapeOf = shapes(dir);
+  const shapeOf = psolaShapes(dir);
   return async (x, sampleRate, semitones, track) => {
     const grains = psolaGrains(x, sampleRate, semitonesToRatio(semitones), { f0Track: track });
     if (!grains) return new Float32Array(x);

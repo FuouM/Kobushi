@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { hann, resampleByStep } from '../../src/index.ts';
 import { MAX_SECONDS } from '../corpora/prepare.ts';
 import { frameSizes, PGHI_TOLERANCE } from '../../src/phaseVocoder.ts';
+import { lpcLayout } from '../../src/lpc.ts';
 import { PghiIntegrator } from '../../src/pghi.ts';
 import { GRAIN_PHASES, GRAIN_TAPS, sincTable } from '../../src/psola.ts';
 import { getKernel, TABLE_RES } from '../../src/resample.ts';
@@ -351,6 +352,8 @@ for (const sampleRate of opt('--rates', '44100,48000').split(',').map(Number)) {
     pv: pvLayout,
     wsola: wsolaTables(sampleRate, maxSamples, pvLayout.sizes),
     psola: psolaTables(),
+    /** LPC's layout (src/lpc.ts lpcShift at its defaults) for the longest clip: the inverse filter's coefficient blocks. */
+    lpc: lpcLayout(maxSamples, sampleRate),
     harmonic: harmonicTables(sampleRate, maxSamples),
   };
   writeFileSync(file, JSON.stringify(tables));

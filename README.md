@@ -703,10 +703,13 @@ On the GPU, the bench runs:
 - `world` (Harvest, CheapTrick, D4C and synthesis), `pv`, `pv-formant`,
   `pghi`, `whisp`, `hnm`, `wsola` (whose chain of segment choices is
   walked on the CPU, each step a lookup in the GPU's coarse search and a
-  9-lag refinement) and `psola` (pitch marks and grain layout, a chain
-  from mark to mark, on the CPU; the overlap-add on the GPU).
+  9-lag refinement), `psola` (pitch marks and grain layout, a chain
+  from mark to mark, on the CPU; the overlap-add on the GPU) and `lpc`
+  (the inverse filter and the residual's overlap-add on the GPU; the
+  all-pole models, which float32 moves by up to −25 dB at sharp formants,
+  and the synthesis filter, a recursion from sample to sample, on the CPU).
 
-`signalsmith` and `lpc` still run on the CPU.
+`signalsmith` still runs on the CPU.
 Each graph is the float32 transcription of the library's code, and a check
 script per part compares the two on real clips.
 
@@ -722,7 +725,8 @@ python -B bench/gpu/harvest_graphs.py    # Harvest
 python -B bench/gpu/pv_graphs.py         # pv, pv-formant
 python -B bench/gpu/pghi_graphs.py       # pghi
 python -B bench/gpu/wsola_graphs.py      # wsola
-python -B bench/gpu/psola_graphs.py      # psola
+python -B bench/gpu/psola_graphs.py      # psola, lpc's residual
+python -B bench/gpu/lpc_graphs.py        # lpc
 python -B bench/gpu/harmonic_graphs.py   # whisp, hnm
 python -B bench/utmos/export_onnx.py     # UTMOS encoder + head; needs .scratch/SpeechMOS and bench/utmos/fetch.ts
 ```
@@ -737,6 +741,7 @@ python -B bench/utmos/export_onnx.py     # UTMOS encoder + head; needs .scratch/
 | whisp and hnm | `bench/gpu/check-harmonic.ts` |
 | wsola | `bench/gpu/check-wsola.ts` |
 | psola | `bench/gpu/check-psola.ts` |
+| lpc | `bench/gpu/check-lpc.ts` |
 | UTMOS | `bench/utmos/gpu-check.ts` |
 
 Run each script with `node --experimental-strip-types --no-warnings`.
