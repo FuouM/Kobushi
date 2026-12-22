@@ -35,15 +35,22 @@ import { harmonicOn, loadHarmonicDevice, type HarmonicDevice } from './harmonic.
 import { harvestOn, loadHarvestDevice, type HarvestDevice } from './harvest.ts';
 import { loadPvDevice, pvOn, type PvDevice } from './pv.ts';
 import { worldPlan, type GpuWorld, type WorldAnalysis, type WorldPlan } from './world.ts';
+import { loadWsolaDevice, wsolaOn, type WsolaDevice } from './wsola.ts';
 
 /** The device halves of the shifters' GPU ports: what a worker calls on the main thread by name. */
 export interface Devices {
   harvest: HarvestDevice;
   pv: PvDevice;
   harmonic: HarmonicDevice;
+  wsola: WsolaDevice;
 }
 
-export const loadDevices = async (): Promise<Devices> => ({ harvest: await loadHarvestDevice(), pv: await loadPvDevice(), harmonic: await loadHarmonicDevice() });
+export const loadDevices = async (): Promise<Devices> => ({
+  harvest: await loadHarvestDevice(),
+  pv: await loadPvDevice(),
+  harmonic: await loadHarmonicDevice(),
+  wsola: await loadWsolaDevice(),
+});
 
 interface InputRequest {
   kind: 'input';
@@ -281,6 +288,7 @@ export function gpuScoring(
   };
   const pv = pvOn(remote('pv'));
   const harmonic = harmonicOn(remote('harmonic'));
+  const wsola = wsolaOn(remote('wsola'));
   /** whisp and hnm track with SHS (PitchShifter.tracker): the bench's tracking hands every shift its input's track. */
   const tracked = (id: string, f0: F0Track | undefined): F0Track => {
     if (!f0) throw new Error(`${id} on the GPU takes its f0 track from the bench's tracking; none was passed`);
@@ -291,6 +299,7 @@ export function gpuScoring(
     pv: (x, sampleRate, semitones) => pv(x, sampleRate, semitones, 'pv'),
     'pv-formant': (x, sampleRate, semitones, f0) => pv(x, sampleRate, semitones, 'pv-formant', f0),
     pghi: (x, sampleRate, semitones, f0) => pv(x, sampleRate, semitones, 'pghi', f0),
+    wsola,
     whisp: (x, sampleRate, semitones, f0) => harmonic.whisp(x, sampleRate, semitones, tracked('whisp', f0)),
     hnm: (x, sampleRate, semitones, f0) => harmonic.hnm(x, sampleRate, semitones, tracked('hnm', f0)),
   };

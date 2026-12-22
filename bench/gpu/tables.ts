@@ -20,6 +20,7 @@ import { MAX_SECONDS } from '../corpora/prepare.ts';
 import { frameSizes, PGHI_TOLERANCE } from '../../src/phaseVocoder.ts';
 import { PghiIntegrator } from '../../src/pghi.ts';
 import { getKernel, TABLE_RES } from '../../src/resample.ts';
+import { wsolaLayout } from '../../src/wsola.ts';
 import { shsGrid, shsSumMatrix } from '../../src/shs.ts';
 import { makeWindow } from '../../src/windows.ts';
 import { getFFTSizeForCheapTrick } from '../../src/world/cheaptrick.ts';
@@ -31,9 +32,10 @@ import { WORLD_CLASSES, WORLD_F0_CAP, WORLD_FRAME_MS, WORLD_PULSES, WORLD_PULSES
 /**
  * Rows per GPU run. The analysis graph holds about 0.4 GB of GPU memory per
  * row at 6 s (measured: 2.2 GB at 6 rows), and there is one such session per
- * sample rate, beside the SHS graph's.
+ * sample rate, beside the SHS graph's. One row: every part of the bench's
+ * device side together has to fit a 12 GB card beside the desktop.
  */
-const BATCH = 2;
+const BATCH = 1;
 
 const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
 
@@ -211,6 +213,37 @@ function pvTables(sampleRate: number, maxSamples: number) {
   };
 }
 
+/** Frames per run of the WSOLA coarse-search graph. */
+const WSOLA_CHUNK = 32;
+
+/**
+ * WSOLA's layout (src/wsola.ts wsolaShift at its defaults): the coarse
+ * search's candidates and template rows, and per size of PV_MAX_RATIOS the
+ * frames of the longest stretch and the resampler (the phase vocoder's).
+ */
+function wsolaTables(sampleRate: number, maxSamples: number, pvSizes: { maxRatio: number; tapLo: number; taps: number }[]) {
+  const { N, Hs, delta } = wsolaLayout(sampleRate);
+  const overlap = N - Hs;
+  return {
+    frameSize: N,
+    hop: Hs,
+    delta,
+    /** Samples per coarse comparison (every 2nd of the overlap). */
+    coarseLength: (overlap + 1) >> 1,
+    /** Candidates per frame (every 4th lag of 2 delta + 1) and previous positions per frame (2 delta + 1). */
+    candidates: Math.floor((2 * delta) / 4) + 1,
+    domain: 2 * delta + 1,
+    chunk: WSOLA_CHUNK,
+    /** The padded input (wsolaPadded) of the longest clip. */
+    padded: maxSamples + 2 * N + 2 * delta,
+    sizes: pvSizes.map(({ maxRatio, tapLo, taps }) => {
+      const stretched = Math.round(maxSamples * maxRatio);
+      return { maxRatio, stretched, frames: Math.ceil((stretched + N / 2) / Hs) + 1, tapLo, taps };
+    }),
+    window: Array.from(makeWindow('hann', N, true)),
+  };
+}
+
 /**
  * The random phases PghiIntegrator gives the bins below its tolerance, in
  * the order it draws them, `count` of them: an integrator run on frames of
@@ -232,9 +265,9 @@ function pghiRandomPhases(N: number, Hs: number, count: number): Float32Array {
 /** Samples either side of the signal the harmonic graphs can read (zeros): past the widest whisp frame at its steepest chirp. */
 const HARMONIC_PAD = 8192;
 /** Points (DFT size times frames) per run of a harmonic analysis graph. */
-const HARMONIC_POINTS = 1 << 18;
+const HARMONIC_POINTS = 1 << 17;
 /** The oscillator bank: blocks per run, harmonics per block. */
-const BANK_BLOCKS = 4096;
+const BANK_BLOCKS = 2048;
 const BANK_HARMONICS = 16;
 /** hnm's residual re-timing: grains per signal, and grains that can cover one sample. */
 const RETIME_MARKS = 16384;
@@ -294,6 +327,7 @@ mkdirSync(out, { recursive: true });
 for (const sampleRate of opt('--rates', '44100,48000').split(',').map(Number)) {
   const file = join(out, `tables_${sampleRate}.json`);
   const maxSamples = Math.round(MAX_SECONDS * sampleRate);
+  const pvLayout = pvTables(sampleRate, maxSamples);
   const tables = {
     sampleRate,
     maxSamples,
@@ -301,7 +335,8 @@ for (const sampleRate of opt('--rates', '44100,48000').split(',').map(Number)) {
     shs: shsTables(sampleRate, maxSamples),
     world: worldTables(sampleRate, maxSamples),
     harvest: harvestTables(sampleRate, maxSamples),
-    pv: pvTables(sampleRate, maxSamples),
+    pv: pvLayout,
+    wsola: wsolaTables(sampleRate, maxSamples, pvLayout.sizes),
     harmonic: harmonicTables(sampleRate, maxSamples),
   };
   writeFileSync(file, JSON.stringify(tables));

@@ -72,6 +72,12 @@ function hopLength(N: number, opts: WsolaOptions): number {
   return o === 2 ? N / 2 : Math.max(1, Math.round(N / o));
 }
 
+/** Frame length N, synthesis hop Hs and search tolerance ±delta, in samples (bench/gpu/wsola.ts lays its graphs out by them). */
+export function wsolaLayout(sampleRate: number, opts: WsolaOptions = {}): { N: number; Hs: number; delta: number } {
+  const N = frameLength(sampleRate, opts);
+  return { N, Hs: hopLength(N, opts), delta: Math.max(1, Math.round((opts.toleranceSeconds ?? 0.012) * sampleRate)) };
+}
+
 /** WSOLA time stretch. Output length = round(input.length * alpha). */
 export function wsolaStretch(
   x: Float32Array,
@@ -95,11 +101,8 @@ function wsolaStretchMapped(
   nominalAt: (k: number) => number,
   opts: WsolaOptions,
 ): Float32Array {
-  const N = frameLength(sampleRate, opts);
-  const Hs = hopLength(N, opts);
-  const delta = Math.max(1, Math.round((opts.toleranceSeconds ?? 0.012) * sampleRate));
+  const { N, Hs, delta } = wsolaLayout(sampleRate, opts);
   const pad = N / 2; // so frame 0 is centred on sample 0
-  const L = x.length;
   const shape = opts.window ?? 'hann';
   const w = makeWindow(shape, N, true);
   // Hann frames at hop N/2 sum to 1; anything else is divided by the window sum.
@@ -107,14 +110,8 @@ function wsolaStretchMapped(
   const similarity = opts.similarity ?? 'ncc';
   const fullSearch = opts.search === 'full';
 
-  const xp = (i: number): number => {
-    const j = i - pad;
-    return j >= 0 && j < L ? x[j] : 0;
-  };
-  // Padded input copy for fast inner loops.
-  const Lp = L + 2 * pad + N + 2 * delta;
-  const xpad = new Float32Array(Lp);
-  for (let i = 0; i < Lp; i++) xpad[i] = xp(i);
+  const xpad = wsolaPadded(x, N, delta);
+  const Lp = xpad.length;
 
   return withArena((m) => {
     const src = new Matcher(m, xpad, similarity, fullSearch);
@@ -153,13 +150,20 @@ function wsolaStretchMapped(
   });
 }
 
+/** The input with N/2 zeros in front (frame 0 centred on sample 0) and room for the last frame's search behind. */
+export function wsolaPadded(x: Float32Array, N: number, delta: number): Float32Array {
+  const xpad = new Float32Array(x.length + 2 * N + 2 * delta);
+  xpad.set(x, N / 2);
+  return xpad;
+}
+
 /**
  * Finds the lag in [lo, hi] whose segment x[q .. q+len) best matches
  * x[tmpl .. tmpl+len) (normalised cross-correlation by default). Coarse pass
  * on every 4th lag using every 2nd sample, then a full-resolution pass around
  * the winner; or every lag at full resolution with `full`.
  */
-class Matcher {
+export class Matcher {
   private readonly m: Arena;
   private readonly similarity: 'ncc' | 'xcorr' | 'amdf';
   private readonly full: boolean;
@@ -203,24 +207,37 @@ class Matcher {
   }
 
   best(tmpl: number, len: number, lo: number, hi: number): number {
+    return this.full ? this.finest(tmpl, len, lo, hi) : this.fine(tmpl, len, lo, hi, this.coarse(tmpl, len, lo, hi));
+  }
+
+  /** The coarse pass: the best of lo, lo + 4, … (all of lo's parity: every 2nd value of one half), on every 2nd sample. */
+  coarse(tmpl: number, len: number, lo: number, hi: number): number {
+    const count = Math.floor((hi - lo) / 4) + 1;
     let best = lo;
     let bestS = -Infinity;
-    const consider = (q: number, s: number) => {
+    this.scores(this.halves[tmpl & 1], tmpl >> 1, this.halves[lo & 1], lo >> 1, 2, count, (len + 1) >> 1, (i, s) => {
       if (s > bestS) {
         bestS = s;
-        best = q;
+        best = lo + 4 * i;
       }
-    };
-    const { x, halves } = this;
-    if (!this.full) {
-      // lo, lo + 4, … all have the parity of lo: every 2nd value of one half.
-      const count = Math.floor((hi - lo) / 4) + 1;
-      this.scores(halves[tmpl & 1], tmpl >> 1, halves[lo & 1], lo >> 1, 2, count, (len + 1) >> 1, (i, s) => consider(lo + 4 * i, s));
-      const winner = best;
-      [lo, hi] = [Math.max(lo, winner - 4), Math.min(hi, winner + 4)];
-      bestS = -Infinity;
-    }
-    this.scores(x, tmpl, x, lo, 1, hi - lo + 1, len, (i, s) => consider(lo + i, s));
+    });
+    return best;
+  }
+
+  /** The full-resolution pass over the lags within 4 of the coarse pass's `winner`. */
+  fine(tmpl: number, len: number, lo: number, hi: number, winner: number): number {
+    return this.finest(tmpl, len, Math.max(lo, winner - 4), Math.min(hi, winner + 4));
+  }
+
+  private finest(tmpl: number, len: number, lo: number, hi: number): number {
+    let best = lo;
+    let bestS = -Infinity;
+    this.scores(this.x, tmpl, this.x, lo, 1, hi - lo + 1, len, (i, s) => {
+      if (s > bestS) {
+        bestS = s;
+        best = lo + i;
+      }
+    });
     return best;
   }
 }

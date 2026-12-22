@@ -207,6 +207,13 @@ function logger(file: string) {
 
 const minutes = (s: number) => (s < 90 ? `${s.toFixed(0)} s` : `${(s / 60).toFixed(1)} min`);
 
+/**
+ * Workers by default on the GPU, where the device sets the pace: the CPU
+ * the workers keep busy slows its runs too (the same 2-clip run: device
+ * busy 90 s with 15 workers, 71 s with 6).
+ */
+const GPU_JOBS = 6;
+
 /** Relative cost of a method, to start the slowest tasks first (bench:speed figures). */
 const COST: Record<string, number> = { world: 340, whisp: 105, hnm: 100, signalsmith: 86, pghi: 82, 'pv-formant': 64, lpc: 51, pv: 34, wsola: 27, psola: 25 };
 
@@ -219,11 +226,11 @@ async function main(): Promise<void> {
   const corpora = (arg('corpora') ?? CORPORA.join(',')).split(',');
   const shifts = (arg('shifts') ?? '-12,-7,-4,4,7,12').split(',').map(Number);
   const limit = arg('limit') ? Number(arg('limit')) : Infinity;
-  const jobs = Number(arg('jobs') ?? Math.max(1, availableParallelism() - 1));
   const outDir = resolve(arg('out') ?? join(REPO, '.scratch', 'bench'));
   const cache = cacheRoot(arg('cache'));
   const device = arg('device') ?? 'gpu';
   if (device !== 'cpu' && device !== 'gpu') throw new Error(`--device takes gpu or cpu, got ${device}`);
+  const jobs = Number(arg('jobs') ?? Math.max(1, Math.min(device === 'gpu' ? GPU_JOBS : Infinity, availableParallelism() - 1)));
   const cfg: WorkerConfig = { external: arg('external') && resolve(arg('external')!), roundTrip: !argv.includes('--no-roundtrip'), mos: argv.includes('--mos'), device };
   const wanted = arg('methods')?.split(',');
   const methods = shiftersFor(cfg.external)

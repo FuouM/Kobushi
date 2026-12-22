@@ -318,8 +318,9 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--speechmos", default=os.path.join(".scratch", "SpeechMOS"))
     ap.add_argument("--model", default=os.path.join(".scratch", "models", "utmos22"))
-    # The bench's outputs per task (its six shifts) and its longest clip (bench/corpora/prepare.ts MAX_SECONDS) at 16 kHz.
-    ap.add_argument("--rows", type=int, default=6)
+    # Half the bench's outputs per task (its six shifts, in two runs: the GPU memory of six rows did not fit beside the
+    # other graphs) and its longest clip (bench/corpora/prepare.ts MAX_SECONDS) at 16 kHz.
+    ap.add_argument("--rows", type=int, default=3)
     ap.add_argument("--samples", type=int, default=16000 * 6)
     args = ap.parse_args()
 

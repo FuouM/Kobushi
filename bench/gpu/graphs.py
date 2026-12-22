@@ -218,16 +218,16 @@ class Graph:
         return self.frames(sliding, lags, np.arange(count) * hop)
 
     def save(self, path: str, inputs, outputs) -> None:
-        """`outputs`: (tensor, name, shape) triples."""
-        for tensor, name, _ in outputs:
+        """`outputs`: (tensor, name, shape) triples, float32, or (tensor, name, shape, element type)."""
+        for tensor, name, *_ in outputs:
             self.nodes.append(h.make_node("Identity", [tensor], [name]))
         # DirectML compiles a fixed-shape graph whole at load and rejects one with a node nothing reads
         # ("The parameter is incorrect").
-        read = {name for node in self.nodes for name in node.input} | {name for _, name, _ in outputs}
+        read = {name for node in self.nodes for name in node.input} | {o[1] for o in outputs}
         unused = [node.output[0] for node in self.nodes if not any(o in read for o in node.output)]
         if unused:
             raise ValueError("%s: nodes whose output is never used: %s" % (os.path.basename(path), ", ".join(unused)))
-        infos = [h.make_tensor_value_info(name, T.FLOAT, shape) for _, name, shape in outputs]
+        infos = [h.make_tensor_value_info(o[1], o[3] if len(o) > 3 else T.FLOAT, o[2]) for o in outputs]
         graph = h.make_graph(self.nodes, os.path.basename(path), inputs, infos, initializer=self.inits)
         model = h.make_model(graph, opset_imports=[h.make_opsetid("", 17)])
         model.ir_version = 8

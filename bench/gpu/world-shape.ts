@@ -9,13 +9,13 @@ export const WORLD_FRAME_MS = 5;
 /** The highest f0 the graphs' smoothing reaches (Harvest's ceiling is 800 Hz). */
 export const WORLD_F0_CAP = 1000;
 /** Pulses per synthesis run. */
-export const WORLD_PULSES = 4096;
+export const WORLD_PULSES = 2048;
 /**
  * Pulses per run of the small synthesis graph, which takes a signal's last
- * (or only) run when that many are left: two thirds of the bench's shifts
- * have no more pulses, and a run's time goes with its pulse count.
+ * (or only) run when that many are left: a run's time goes with its pulse
+ * count.
  */
-export const WORLD_PULSES_SMALL = 2048;
+export const WORLD_PULSES_SMALL = 1024;
 /**
  * Classes of the overlap-add: pulse p goes to class p mod WORLD_CLASSES, and
  * the responses of one class must not overlap.
