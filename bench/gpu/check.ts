@@ -58,9 +58,9 @@ for (const corpus of corpora) {
     cpuMs += performance.now() - t0;
 
     t0 = performance.now();
-    const [gpuIn] = await gpu.analyse(x, 1, sr);
     const ref = await gpu.reference(x, sr);
-    const [analysis, env, lsd] = await Promise.all([gpu.analyse(ys, rows, sr), gpu.envelope(ref, ys, rows), gpu.lsd(ref, ys, rows)]);
+    const [gpuIn] = await gpu.analyse(ref, x, 1);
+    const [analysis, lsd] = await Promise.all([gpu.analyse(ref, ys, rows), gpu.lsd(ref, ys, rows)]);
     gpuMs += performance.now() - t0;
 
     const diff = (a: number, b: number): number => (Number.isNaN(a) && Number.isNaN(b) ? 0 : Math.abs(a - b));
@@ -79,7 +79,7 @@ for (const corpus of corpora) {
       worst.gpe = Math.max(worst.gpe, diff(a.grossPitchErrorPct, g.grossPitchErrorPct));
       worst.vuv = Math.max(worst.vuv, diff(a.vuvErrorPct, g.vuvErrorPct));
       worst.hnr = Math.max(worst.hnr, diff(cpu[b].hnr, analysis[b].hnr));
-      worst.env = Math.max(worst.env, diff(cpu[b].env, env[b]));
+      worst.env = Math.max(worst.env, diff(cpu[b].env, analysis[b].envelope));
       worst.lsd = Math.max(worst.lsd, diff(cpu[b].lsd, lsd[b]));
     });
   }

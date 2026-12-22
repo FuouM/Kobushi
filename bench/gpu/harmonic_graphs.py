@@ -7,7 +7,7 @@ Writes, per sample rate, the graphs bench/gpu/harmonic.ts runs on DirectML.
 Shapes are fixed, as in graphs.py: N samples (the bench's longest clip), T
 samples per hop. A frame's DFT size follows its f0, so the analysis graphs
 come in classes: one graph per DFT size, each of as many frames (rows) as
-make 2^18 points, and bench/gpu/harmonic.ts runs a class as often as a
+make the tables' points per run, and bench/gpu/harmonic.ts runs a class as often as a
 signal has frames of it.
 
   whisp_coarse_<sr>.onnx       x [1, N], rows [F, 4] -> eps [F]: whisp.ts
@@ -31,15 +31,14 @@ signal has frames of it.
                                own DFT size), N / n, n / (2 half + 1), and
                                the last harmonic under the frequency cap.
   harmonic_bank_<sr>.onnx      phi [segments, T], blocks [NB], harm
-                               [NB, KB, 5] -> y [NB, T]: the additive
+                               [NB, KB, 5] -> y [segments, T]: the additive
                                synthesis of both methods. A block is KB
                                harmonics of one hop: harmonic k, phase offset
                                and its slope per sample, amplitude and its
                                slope per sample; the block's hop reads row
                                blocks[b] of phi, the fundamental phase per
-                               sample. The blocks of a hop are added up on
-                               the CPU.
-  hnm_retime_<sr>.onnx         res [N], first [N], marks [P + J, 3],
+                               sample, and adds to row blocks[b] of y.
+  hnm_retime_<J>_<sr>.onnx     res [N], first [N], marks [P + 16, 3],
                                weight [N], length [] -> y [N]: retime.ts
                                retimeResidual's overlap-add and its
                                normalisation, then the cross-fade with the
@@ -330,17 +329,19 @@ def bank(sr: int, hw: dict, out: str) -> None:
     g = Graph()
     t = np.arange(hop, dtype=np.float64)
     phase = g.op("Unsqueeze", [g.op("Gather", ["phi", g.cast("blocks", T.INT32)], axis=0), g.ints(1)])
-    fixed = g.op("Expand", [g.const(np.stack([np.ones(hop), t])[None, :, :], np.float32), g.ints(blocks, 2, hop)])
-    # k phi + offset + slope t, then the amplitude ramps: both as products with the rows 1 and t.
-    angle = g.op("MatMul", [g.slice("harm", 0, 3, 2), g.op("Concat", [phase, fixed], axis=1)])
+    # k phi + offset + slope t, then the amplitude ramps: offset and slope as one plain product with the rows 1 and t.
+    line = g.op("MatMul", [g.op("Reshape", [g.slice("harm", 1, 3, 2), g.ints(blocks * count, 2)]), g.const(np.stack([np.ones(hop), t]), np.float32)])
+    angle = g.add(g.mul(g.slice("harm", 0, 1, 2), phase), g.op("Reshape", [line, g.ints(blocks, count, hop)]))
     ramps = g.op("MatMul", [g.op("Transpose", [g.slice("harm", 3, 5, 2)], perm=[0, 2, 1]), g.op("Cos", [angle])])
     y = g.add(g.take(ramps, 0, 1), g.mul(g.take(ramps, 1, 1), g.const(t[None, :], np.float32)))
+    # The blocks of a hop added up: a product with the matrix that is 1 where a block belongs to a hop.
+    y = g.op("MatMul", [g.cast(g.op("Equal", [g.const(np.arange(segments)[:, None], np.float32), g.op("Unsqueeze", ["blocks", g.ints(0)])]), T.FLOAT), y])
     g.save(os.path.join(out, "harmonic_bank_%d.onnx" % sr),
-           [info("phi", T.FLOAT, [segments, hop]), info("blocks", T.FLOAT, [blocks]), info("harm", T.FLOAT, [blocks, count, 5])], [(y, "y", [blocks, hop])])
+           [info("phi", T.FLOAT, [segments, hop]), info("blocks", T.FLOAT, [blocks]), info("harm", T.FLOAT, [blocks, count, 5])], [(y, "y", [segments, hop])])
 
 
-def retime(sr: int, n: int, hw: dict, out: str) -> None:
-    marks, slots = hw["retime"]["marks"], hw["retime"]["slots"]
+def retime(sr: int, n: int, hw: dict, slots: int, out: str) -> None:
+    marks, most = hw["retime"]["marks"], max(hw["retime"]["slots"])
     g = Graph()
     o = g.const(np.arange(n)[:, None], np.float32)
     rows = g.op("Gather", ["marks", g.cast(g.add(g.op("Unsqueeze", ["first", g.ints(1)]), g.const(np.arange(slots)[None, :], np.float32)), T.INT32)], axis=0)
@@ -364,8 +365,8 @@ def retime(sr: int, n: int, hw: dict, out: str) -> None:
     norm = g.op("Sqrt", [g.add(closed, g.mul(group, group))])
     moved = g.op("Where", [g.op("Greater", [norm, g.scalar(1e-3)]), g.div(total, g.op("Max", [norm, g.scalar(1e-3)])), "res"])
     y = g.add(g.mul(moved, "weight"), g.mul(g.sub(g.scalar(1.0), "weight"), "res"))
-    g.save(os.path.join(out, "hnm_retime_%d.onnx" % sr),
-           [info("res", T.FLOAT, [n]), info("first", T.FLOAT, [n]), info("marks", T.FLOAT, [marks + slots, 3]), info("weight", T.FLOAT, [n]), info("length", T.INT64, [])],
+    g.save(os.path.join(out, "hnm_retime_%d_%d.onnx" % (slots, sr)),
+           [info("res", T.FLOAT, [n]), info("first", T.FLOAT, [n]), info("marks", T.FLOAT, [marks + most, 3]), info("weight", T.FLOAT, [n]), info("length", T.INT64, [])],
            [(y, "y", [n])])
 
 
@@ -379,7 +380,8 @@ def build(sr: int, out: str) -> None:
     for cls in hw["hnm"]["classes"]:
         hnm_analysis(sr, n, hw, cls, out)
     bank(sr, hw, out)
-    retime(sr, n, hw, out)
+    for slots in hw["retime"]["slots"]:
+        retime(sr, n, hw, slots, out)
 
 
 def main() -> None:

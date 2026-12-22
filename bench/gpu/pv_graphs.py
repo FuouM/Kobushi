@@ -9,7 +9,7 @@ its size in the tables (pv.sizes): n samples (the bench's longest clip), K
 frames of N samples and B = N/2 + 1 bins, S stretched samples, T resampler
 taps. A shift runs on the smallest size that holds its ratio: the cost goes
 with K, and a ratio up to 1 needs half the frames of one up to 2. A size is
-named by its largest shift: s0, s4, s7 and s12 semitones.
+named by its largest shift: s0, s7 and s12 semitones.
 
   pv_<size>_<sr>.onnx   pvShift(x, sr, ratio) with preserveFormants:
                  the stretch (pvStretchMapped with identity phase locking,
@@ -332,8 +332,16 @@ def stretch(g: Graph, n: int, p: dict) -> str:
     return synthesis(g, corrected(g, mag, p), cmul(g, u, rot), p)
 
 
+# Fractions of a sample the resampler's weights are made at; between two of them they are linear.
+PHASES = 512
+
+
 def resample(g: Graph, y: str, p: dict) -> str:
-    """resampleByStep: output m is the kernel-weighted sum of the `taps` stretched samples from base[m] + tapLo on."""
+    """resampleByStep: output m is the kernel-weighted sum of the `taps` stretched samples from base[m] + tapLo on.
+
+    The weights depend on m only through frac[m]: they are read from the kernel once per phase and tap, and a
+    sample takes two neighbouring phases' rows (reading the kernel per sample and tap is most of its time).
+    """
     taps, lo, res = p["taps"], p["tapLo"], p["kernelRes"]
     table = np.asarray(p["kernel"], dtype=np.float32)
     # The table ends in zeros, which every tap past the kernel's reach reads.
@@ -343,11 +351,16 @@ def resample(g: Graph, y: str, p: dict) -> str:
     j = np.arange(lo, lo + taps)
     padded = g.op("Pad", [y, g.ints(-lo, taps + lo)])
     seg = g.op("Gather", [padded, g.add(g.op("Unsqueeze", ["base", g.ints(1)]), g.const(j[None, :] - lo, np.int32))], axis=0)
-    v = g.mul(g.op("Abs", [g.sub(g.op("Unsqueeze", ["frac", g.ints(1)]), g.const(j[None, :], np.float32))]), g.mul("fc", g.scalar(float(res))))
+    v = g.mul(g.const(np.abs(np.arange(PHASES + 1)[:, None] / PHASES - j[None, :]), np.float32), g.mul("fc", g.scalar(float(res))))
     whole = g.op("Min", [g.op("Floor", [v]), g.scalar(float(end))])
     at_whole = g.cast(whole, T.INT32)
-    weight = g.add(g.op("Gather", [g.const(table, np.float32), at_whole], axis=0),
-                   g.mul(g.sub(v, whole), g.op("Gather", [g.const(table[1:].astype(np.float64) - table[:-1], np.float32), at_whole], axis=0)))
+    weights = g.add(g.op("Gather", [g.const(table, np.float32), at_whole], axis=0),
+                    g.mul(g.sub(v, whole), g.op("Gather", [g.const(table[1:].astype(np.float64) - table[:-1], np.float32), at_whole], axis=0)))
+    steps = g.sub(g.slice(weights, 1, PHASES + 1, 0), g.slice(weights, 0, PHASES, 0))
+    at = g.mul(g.op("Unsqueeze", ["frac", g.ints(1)]), g.scalar(float(PHASES)))
+    row = g.op("Min", [g.op("Floor", [at]), g.scalar(float(PHASES - 1))])
+    row_index = g.op("Squeeze", [g.cast(row, T.INT32), g.ints(1)])
+    weight = g.add(g.op("Gather", [weights, row_index], axis=0), g.mul(g.sub(at, row), g.op("Gather", [steps, row_index], axis=0)))
     return g.mul(g.op("ReduceSum", [g.mul(seg, weight), g.ints(1)], keepdims=0), "fc")
 
 

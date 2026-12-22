@@ -2,10 +2,9 @@
  * dsp.ts — the benchmark's signal analysis on the GPU (ONNX Runtime, DirectML).
  *
  *   const gpu = await loadGpuDsp();                       // graphs from bench/gpu/graphs.py
- *   const [a] = await gpu.analyse(y, 1, 48000);           // a.track, a.hnr
  *   const [track] = await gpu.shs(y, 1, 48000);           // src/shs.ts shsPitch
  *   const ref = await gpu.reference(x, 48000);            // the input's side of the distances
- *   const env = await gpu.envelope(ref, ys, rows);        // one distance per row of ys
+ *   const [a] = await gpu.analyse(ref, ys, rows);         // per row of ys: a.track, a.hnr, a.envelope
  *
  * Each call takes `rows` signals of equal length, row after row in one
  * Float32Array (the outputs of one clip). The graphs have one fixed shape
@@ -31,18 +30,18 @@ import { fileURLToPath } from 'node:url';
 import * as ort from 'onnxruntime-node';
 import { smoothF0, yinFromPicks, yinLayout, type F0Track } from '../../src/yin.ts';
 import { periodicity, shsGrid, shsTrack, type ShsCandidate } from '../../src/shs.ts';
-import { POWER_FRAME, POWER_HOP, hnrFromPeaks, hnrLayout, meanOverActive } from '../metrics.ts';
+import { F0_RANGE, POWER_FRAME, POWER_HOP, hnrFromPeaks, hnrLayout, meanOverActive } from '../metrics.ts';
 import { gpuSession, runOnDevice, type GpuSession } from './device.ts';
 
 export const DEFAULT_GRAPH_DIR = fileURLToPath(new URL('../../.scratch/models/gpu-dsp/', import.meta.url));
-/** The options of bench/metrics.ts f0Track. */
-const YIN = { fmin: 40, fmax: 1000 };
 
 export interface GpuAnalysis {
   /** bench/metrics.ts f0Track of the signal. */
   track: F0Track;
   /** bench/metrics.ts harmonicsToNoise of the signal. */
   hnr: number;
+  /** bench/metrics.ts envelopeDistance of the reference's input and the signal. */
+  envelope: number;
 }
 
 /** The analysis graph's outputs, per row, before the CPU-side smoothing and gating (`analysisOf`). */
@@ -54,19 +53,22 @@ export interface RawAnalysis {
   /** Peak normalised autocorrelation per 40 ms frame, and the frame's energy. */
   peak: Float32Array[];
   e0: Float32Array[];
+  /** envelopeDistance from the reference's input. */
+  envelope: Float32Array;
 }
 
 /** f0 track and harmonics-to-noise ratio of row `b`: the refinement, smoothing and gating the CPU path does. */
 export function analysisOf(raw: RawAnalysis, b: number, sampleRate: number): GpuAnalysis {
   return {
-    track: smoothF0(yinFromPicks(raw.picks[b], raw.rms[b], sampleRate, YIN)),
+    track: smoothF0(yinFromPicks(raw.picks[b], raw.rms[b], sampleRate, F0_RANGE)),
     hnr: hnrFromPeaks(raw.peak[b], raw.e0[b], sampleRate),
+    envelope: raw.envelope[b],
   };
 }
 
 /** The SHS graph's outputs, per row, before the Viterbi path (`shsTrackOf`). */
 export interface RawShs {
-  /** Candidate frequency per frame and axis point (frames × points), 0 where there is none. */
+  /** Candidate frequency per frame and slot (two neighbouring axis points: at most one is a candidate), 0 where there is none. */
   f: Float32Array[];
   /** The candidate's subharmonic sum relative to the frame's best. */
   rel: Float32Array[];
@@ -86,12 +88,12 @@ export interface RawShs {
 export function shsTrackOf(raw: RawShs, b: number, y: Float32Array, sampleRate: number): F0Track {
   const { hop, corrLen } = shsGrid(sampleRate);
   const levels = raw.levels[b];
-  const points = raw.f[b].length / levels.length;
+  const slots = raw.f[b].length / levels.length;
   const candidates: ShsCandidate[][] = [];
   for (let fi = 0; fi < levels.length; fi++) {
     const start = fi * hop - (corrLen >> 1);
     const list: ShsCandidate[] = [];
-    for (let c = fi * points; c < (fi + 1) * points; c++) {
+    for (let c = fi * slots; c < (fi + 1) * slots; c++) {
       const f = raw.f[b][c];
       if (!(f > 0)) continue;
       const lag = Math.round(sampleRate / f);
@@ -119,14 +121,12 @@ export interface GpuDsp {
   shsRaw(y: Float32Array, rows: number, sampleRate: number): Promise<RawShs>;
   /** src/shs.ts shsPitch of each row of `y`. */
   shs(y: Float32Array, rows: number, sampleRate: number): Promise<F0Track[]>;
-  /** The analysis graph on each row of `y`; `analysisOf` turns a row into a track and an HNR. */
-  analyseRaw(y: Float32Array, rows: number, sampleRate: number): Promise<RawAnalysis>;
-  /** f0 track and harmonics-to-noise ratio of each row of `y`. */
-  analyse(y: Float32Array, rows: number, sampleRate: number): Promise<GpuAnalysis[]>;
-  /** The input `x`'s side of the distances, for `envelope` and `lsd` against it. */
+  /** The input `x`'s side of the distances, for `analyse` and `lsd` against it. */
   reference(x: Float32Array, sampleRate: number): Promise<Reference>;
-  /** envelopeDistance(x, row) for each row of `y`, `ref` x's reference; the rows have x's length. */
-  envelope(ref: Reference, y: Float32Array, rows: number): Promise<Float32Array>;
+  /** The analysis graph on each row of `y` (as long as `ref`'s input x, or x itself); `analysisOf` turns a row into its numbers. */
+  analyseRaw(ref: Reference, y: Float32Array, rows: number): Promise<RawAnalysis>;
+  /** f0 track, harmonics-to-noise ratio and envelope distance to x of each row of `y`. */
+  analyse(ref: Reference, y: Float32Array, rows: number): Promise<GpuAnalysis[]>;
   /** logSpectralDistance(x, row) for each row of `y`, `ref` x's reference; the rows have x's length. */
   lsd(ref: Reference, y: Float32Array, rows: number): Promise<Float32Array>;
   /** Release the sessions and their GPU memory (the graphs of a sample rate hold about 3 GB). */
@@ -199,18 +199,28 @@ export async function loadGpuDsp(dir: string = DEFAULT_GRAPH_DIR): Promise<GpuDs
     return data.subarray(r * perRow, r * perRow + keep * perFrame);
   };
 
-  const analyseRaw = async (y: Float32Array, rows: number, sampleRate: number): Promise<RawAnalysis> => {
+  /** The energy of the reference's frames that exist at the true length: the distances are means over the active ones. */
+  const energyOf = (ref: Reference, y: Float32Array, rows: number): Float32Array => {
     const n = y.length / rows;
-    const frames = Math.floor(n / yinLayout(sampleRate, YIN).hop) + 1;
+    if (n !== ref.length) throw new Error(`rows of ${n} samples against a reference of ${ref.length}`);
+    return ref.energy.subarray(0, Math.max(0, Math.floor((n - POWER_FRAME) / POWER_HOP) + 1));
+  };
+
+  const analyseRaw = async (ref: Reference, y: Float32Array, rows: number): Promise<RawAnalysis> => {
+    const { sampleRate } = ref;
+    const energy = energyOf(ref, y, rows);
+    const n = y.length / rows;
+    const frames = Math.floor(n / yinLayout(sampleRate, F0_RANGE).hop) + 1;
     const h = hnrLayout(sampleRate);
     const hnrFrames = Math.max(0, Math.floor((n - h.segment) / h.step) + 1);
-    const raw: RawAnalysis = { picks: [], rms: [], peak: [], e0: [] };
-    await each('analysis', y, rows, sampleRate, {}, (out, count) => {
+    const raw: RawAnalysis = { picks: [], rms: [], peak: [], e0: [], envelope: new Float32Array(rows) };
+    await each('analysis', y, rows, sampleRate, { ref: ref.envelope }, (out, count, first) => {
       for (let r = 0; r < count; r++) {
         raw.picks.push(rowOf(out.picks, r, frames));
         raw.rms.push(rowOf(out.rms, r, frames));
         raw.peak.push(rowOf(out.hnr, r, hnrFrames));
         raw.e0.push(rowOf(out.e0, r, hnrFrames));
+        raw.envelope[first + r] = meanOverActive(rowOf(out.envelope, r, energy.length), energy);
       }
     });
     return raw;
@@ -232,15 +242,11 @@ export async function loadGpuDsp(dir: string = DEFAULT_GRAPH_DIR): Promise<GpuDs
     return raw;
   };
 
-  /** The mean over the reference's active frames, of the frames that exist at the true length. */
-  const distance = async (kind: 'envelope' | 'lsd', ref: Reference, y: Float32Array, rows: number): Promise<Float32Array> => {
-    const n = y.length / rows;
-    if (n !== ref.length) throw new Error(`${kind}: rows of ${n} samples against a reference of ${ref.length}`);
-    const frames = Math.max(0, Math.floor((n - POWER_FRAME) / POWER_HOP) + 1);
-    const energy = ref.energy.subarray(0, frames);
+  const lsd = async (ref: Reference, y: Float32Array, rows: number): Promise<Float32Array> => {
+    const energy = energyOf(ref, y, rows);
     const result = new Float32Array(rows);
-    await each(kind, y, rows, ref.sampleRate, { ref: ref[kind] }, (out, count, first) => {
-      for (let r = 0; r < count; r++) result[first + r] = meanOverActive(rowOf(out.diff, r, frames), energy);
+    await each('lsd', y, rows, ref.sampleRate, { ref: ref.lsd }, (out, count, first) => {
+      for (let r = 0; r < count; r++) result[first + r] = meanOverActive(rowOf(out.diff, r, energy.length), energy);
     });
     return result;
   };
@@ -260,13 +266,12 @@ export async function loadGpuDsp(dir: string = DEFAULT_GRAPH_DIR): Promise<GpuDs
       return Array.from({ length: rows }, (_, b) => shsTrackOf(raw, b, y.subarray(b * n, (b + 1) * n), sampleRate));
     },
     analyseRaw,
-    async analyse(y, rows, sampleRate) {
-      const raw = await analyseRaw(y, rows, sampleRate);
-      return Array.from({ length: rows }, (_, b) => analysisOf(raw, b, sampleRate));
+    async analyse(ref, y, rows) {
+      const raw = await analyseRaw(ref, y, rows);
+      return Array.from({ length: rows }, (_, b) => analysisOf(raw, b, ref.sampleRate));
     },
     reference,
-    envelope: (ref, y, rows) => distance('envelope', ref, y, rows),
-    lsd: (ref, y, rows) => distance('lsd', ref, y, rows),
+    lsd,
     async close() {
       for (const s of sessions.values()) await (await s).release();
       sessions.clear();

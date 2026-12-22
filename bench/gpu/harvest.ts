@@ -9,8 +9,9 @@
  * Two halves, so that the bench's workers do the CPU stages and the thread
  * that owns the device does only the runs:
  *
- *   loadHarvestDevice   the two graphs' sessions. `bank` runs once per channel group;
- *                       `refine` takes any number of windows and runs them
+ *   loadHarvestDevice   the graphs' sessions. `bank` runs once per channel group;
+ *                       `refine` takes any number of windows and runs each on
+ *                       the graph of the narrowest width that holds it, its
  *                       `slots` rows at a time. Arguments and results are
  *                       Float32Arrays and numbers, so a worker can reach
  *                       them over a MessagePort.
@@ -53,6 +54,8 @@ export const ROW_WIDTH = 3 + HARMONICS;
 export const OUT_WIDTH = 1 + HARMONICS;
 /** Candidates a frame holds per detected one: its own and those of the three frames either side. */
 const OVERLAP = 7;
+/** Rows a refinement plan starts with; it doubles as it fills. */
+const PLAN_ROWS = 1 << 16;
 /** A row that evaluates nothing: a window of one sample. */
 const UNUSED_ROW = [0, 1, 0, 1, 0, 0, 0, 0, 0];
 
@@ -69,8 +72,8 @@ interface HarvestShape {
   channels: number;
   /** Runs of the bank graph per signal, each over channels / groups of them. */
   groups: number;
-  /** Windows per refinement run. */
-  slots: number;
+  /** The refinement graphs, narrowest first: the longest window (samples) and the windows per run of each. */
+  refine: { window: number; slots: number }[];
   /** The longest refinement window, samples. */
   window: number;
   /** Points of the refinement graph's twiddle table. */
@@ -80,7 +83,7 @@ interface HarvestShape {
 export interface HarvestDevice {
   /** Stage 2 of the decimated signal `y` (shape.samples long, zero-padded), true length `length`: channels x frames values. */
   bank(y: Float32Array, length: number, sampleRate: number): Promise<Float32Array>;
-  /** refinedF0's sums for `plan` (windows x ROW_WIDTH, any number of windows): windows x OUT_WIDTH values. Runs `slots` rows at a time. */
+  /** refinedF0's sums for `plan` (windows x ROW_WIDTH, any number of windows): windows x OUT_WIDTH values. */
   refine(y: Float32Array, length: number, plan: Float32Array, sampleRate: number): Promise<Float32Array>;
   /** Release the sessions and their GPU memory. */
   close(): Promise<void>;
@@ -97,7 +100,7 @@ function shapeReader(dir: string): (sampleRate: number) => HarvestShape {
       const t = JSON.parse(readFileSync(file, 'utf8')) as { maxSamples: number; harvest?: Omit<HarvestShape, 'maxSamples' | 'channels'> & { boundaries: number[] } };
       if (!t.harvest) throw new Error(`${file} has no Harvest tables: run bench/gpu/tables.ts and bench/gpu/harvest_graphs.py with --rates ${sampleRate}`);
       const h = t.harvest;
-      s = { maxSamples: t.maxSamples, decimation: h.decimation, fs: h.fs, samples: h.samples, frames: h.frames, channels: h.boundaries.length, groups: h.groups, slots: h.slots, window: h.window, circle: h.circle };
+      s = { maxSamples: t.maxSamples, decimation: h.decimation, fs: h.fs, samples: h.samples, frames: h.frames, channels: h.boundaries.length, groups: h.groups, refine: h.refine, window: h.window, circle: h.circle };
       shapes.set(sampleRate, s);
     }
     return s;
@@ -160,14 +163,31 @@ export async function loadHarvestDevice(dir: string = DEFAULT_GRAPH_DIR): Promis
       const windows = plan.length / ROW_WIDTH;
       if (!Number.isInteger(windows)) throw new Error(`a Harvest refinement plan has ${ROW_WIDTH} values per window, got ${plan.length} values`);
       const sums = new Float32Array(windows * OUT_WIDTH);
-      for (let first = 0; first < windows; first += shape.slots) {
-        const count = Math.min(shape.slots, windows - first);
-        const rows = new Float32Array(shape.slots * ROW_WIDTH);
-        rows.set(plan.subarray(first * ROW_WIDTH, (first + count) * ROW_WIDTH));
-        for (let r = count; r < shape.slots; r++) rows.set(UNUSED_ROW, r * ROW_WIDTH);
-        const run = { ...feeds, rows: new ort.Tensor('float32', rows, [shape.slots, ROW_WIDTH]) };
-        const out = (await runOnDevice('harvest_refine', session('refine', sampleRate), run)).out.data as Float32Array;
-        sums.set(out.subarray(0, count * OUT_WIDTH), first * OUT_WIDTH);
+      let shortest = 0;
+      for (const { window, slots } of shape.refine) {
+        /** The windows this width takes: their rows in `plan`. */
+        const mine: number[] = [];
+        for (let r = 0; r < windows; r++) {
+          const length = plan[r * ROW_WIDTH + 1];
+          if (length > shortest && length <= window) mine.push(r);
+        }
+        shortest = window;
+        const kind = `refine_${window}`;
+        for (let first = 0; first < mine.length; first += slots) {
+          const count = Math.min(slots, mine.length - first);
+          const rows = new Float32Array(slots * ROW_WIDTH);
+          for (let r = 0; r < count; r++) {
+            const from = mine[first + r] * ROW_WIDTH;
+            for (let c = 0; c < ROW_WIDTH; c++) rows[r * ROW_WIDTH + c] = plan[from + c];
+          }
+          for (let r = count; r < slots; r++) rows.set(UNUSED_ROW, r * ROW_WIDTH);
+          const run = { ...feeds, rows: new ort.Tensor('float32', rows, [slots, ROW_WIDTH]) };
+          const out = (await runOnDevice(`harvest_${kind}`, session(kind, sampleRate), run)).out.data as Float32Array;
+          for (let r = 0; r < count; r++) {
+            const to = mine[first + r] * OUT_WIDTH;
+            for (let c = 0; c < OUT_WIDTH; c++) sums[to + c] = out[r * OUT_WIDTH + c];
+          }
+        }
       }
       return sums;
     },
@@ -205,9 +225,9 @@ export function harvestOn(device: Pick<HarvestDevice, 'bank' | 'refine'>, dir: s
     overlapCandidates(f0Length, detected, cands);
 
     // Stage 4: the distinct windows of the candidates above zero (a frame's are adjacent in `plan`).
-    let plan = new Float32Array(shape.slots * ROW_WIDTH);
+    let plan = new Float32Array(PLAN_ROWS * ROW_WIDTH);
     /** Three of a row's bins in one number: rows that differ here are told apart without comparing them whole. */
-    let keys = new Float64Array(shape.slots);
+    let keys = new Float64Array(PLAN_ROWS);
     let windows = 0;
     /** Frame, candidate and row in `plan` of every candidate to refine. */
     const targets: number[] = [];

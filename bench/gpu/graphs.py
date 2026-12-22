@@ -21,22 +21,23 @@ device on the next run.
                        difference function back costs more than computing
                        it) and window RMS; hnr [B, Fh], e0 [B, Fh]: the peak
                        normalised autocorrelation and energy per 40 ms frame
-                       of bench/metrics.ts harmonicsToNoise
+                       of bench/metrics.ts harmonicsToNoise; envelope [B, Fs]:
+                       bench/metrics.ts envelopeDistance per frame against the
+                       clip's input, whose liftered spectra come in as ref
+                       [1, Fs, Ke] (reference's envelope): the RMS dB
+                       difference; the mean over the reference's active frames
+                       is taken on the CPU, over the frames of the true length
   reference_<sr>.onnx  x [1, N] -> envelope [1, Fs, Ke], lsd [1, Fs, Kl],
                        energy [1, Fs]: the input's side of the two distances,
                        once per clip: its liftered and plain dB spectra over
                        the bins each compares (1..Ke, 1..Kl), and its frames'
                        energy
-  envelope_<sr>.onnx   ref [1, Fs, Ke] (reference's envelope), y [B, N] ->
-                       diff [B, Fs]: bench/metrics.ts envelopeDistance per
-                       frame (the RMS dB difference of the liftered spectra);
-                       the mean over the reference's active frames is taken on
-                       the CPU, over the frames of the true length
-  lsd_<sr>.onnx        the same for logSpectralDistance (ref: reference's
-                       lsd; no lifter, 0-8 kHz)
+  lsd_<sr>.onnx        ref [1, Fs, Kl] (reference's lsd), y [B, N] -> diff
+                       [B, Fs]: the same for logSpectralDistance (no lifter,
+                       0-8 kHz)
   shs_<sr>.onnx        y [B, N], length [] -> f, rel, nc [B, F, C], levels
                        [B, F]: src/shs.ts shsPitch up to its candidates. Per
-                       frame and point of the log-frequency axis: the
+                       frame and pair of points of the log-frequency axis: the
                        candidate's frequency (0 where there is none), its
                        subharmonic sum relative to the frame's best, and the
                        normalised cross-correlation one period later; and the
@@ -236,7 +237,7 @@ class Graph:
         print("wrote %s (%d nodes, %.2f MB)" % (path, len(self.nodes), os.path.getsize(path) / 1e6))
 
 
-def yin(g: Graph, y: str, sr: int, n: int, fmin: float = 40, fmax: float = 1000):
+def yin(g: Graph, y: str, sr: int, n: int, fmin: float, fmax: float):
     """src/yin.ts yin() up to its parabolic step, with the options bench/metrics.ts f0Track uses -> picks, rms, frames."""
     window = js_round(0.025 * sr)
     hop = max(1, js_round(0.005 * sr))
@@ -308,7 +309,10 @@ def hnr(g: Graph, y: str, sr: int, n: int):
 
 
 def shs(g: Graph, y: str, length: str, sr: int, n: int, tables: dict):
-    """src/shs.ts shsPitch up to the candidates -> f, rel, nc [B, F, C], levels [B, F], F, C."""
+    """src/shs.ts shsPitch up to the candidates -> f, rel, nc [B, F, C], levels [B, F], F, C.
+
+    Neighbouring axis points are never both local maxima, so a slot holds two points: half as much to read back.
+    """
     grid = tables["grid"]
     rs = tables["resample"]
     hop, frame_len, nfft, corr = grid["hop"], grid["frameLen"], grid["nfft"], grid["corrLen"]
@@ -371,7 +375,16 @@ def shs(g: Graph, y: str, length: str, sr: int, n: int, tables: dict):
     nc = g.op("Where", [live, g.op("Relu", [g.div(xy, g.op("Sqrt", [g.op("Max", [g.mul(xx, energy), g.scalar(1e-37)])]))]), g.scalar(0.0)])
     lag = g.op("Floor", [g.add(g.div(g.scalar(float(sr)), f), g.scalar(0.5))])
     lag = g.cast(g.op("Clip", [lag, g.scalar(0.0), g.scalar(float(max_lag))]), T.INT64)
-    return g.mul(f, g.cast(is_cand, T.FLOAT)), rel, g.op("GatherElements", [nc, lag], axis=2), levels, count, rows - 2
+    chosen = g.cast(is_cand, T.FLOAT)
+    points, slots = rows - 2, -(-(rows - 2) // 2)
+
+    def paired(values: str) -> str:
+        kept = g.mul(values, chosen)
+        if points % 2:
+            kept = g.op("Pad", [kept, g.ints(0, 0, 0, 0, 0, 1)])
+        return g.op("ReduceSum", [g.op("Reshape", [kept, g.ints(0, 0, slots, 2)]), g.ints(3)], keepdims=0)
+
+    return paired(f), paired(rel), paired(g.op("GatherElements", [nc, lag], axis=2)), levels, count, slots
 
 
 SIZE = 2048
@@ -405,8 +418,9 @@ def compared(g: Graph, db: str, sr: int, lifter, max_hz: float) -> str:
     return g.slice(db, 1, k + 1, 2) if lifter is None else g.op("MatMul", [db, g.const(lifter_matrix(sr, lifter)[:, 1:k + 1], np.float32)])
 
 
-# The two distances: name, lifter (s), highest frequency (Hz).
-DISTANCES = (("envelope", 0.0015, 5000), ("lsd", None, 8000))
+# The two distances: lifter (s), highest frequency (Hz).
+ENVELOPE = (0.0015, 5000)
+LSD = (None, 8000)
 
 
 def lifter_matrix(sr: int, lifter_seconds: float) -> np.ndarray:
@@ -434,25 +448,31 @@ def build(sr: int, out: str) -> None:
     x_info = h.make_tensor_value_info("x", T.FLOAT, [1, n])
 
     g = Graph()
-    picks, rms, frames = yin(g, "y", sr, n)
+    picks, rms, frames = yin(g, "y", sr, n, tables["yin"]["fmin"], tables["yin"]["fmax"])
     peak, e0, hnr_frames = hnr(g, "y", sr, n)
-    g.save(os.path.join(out, "analysis_%d.onnx" % sr), [y_info],
-           [(picks, "picks", [batch, frames, 5]), (rms, "rms", [batch, frames]), (peak, "hnr", [batch, hnr_frames]), (e0, "e0", [batch, hnr_frames])])
+    # The envelope distance to the clip's input rides along: a graph of its own would upload the signal again.
+    lifter, max_hz = ENVELOPE
+    seg, power_count = power_frames(g, "y", n)
+    diff = frame_distance(g, "ref", compared(g, power_db(g, seg), sr, lifter, max_hz), k_max(sr, max_hz))
+    ref_info = h.make_tensor_value_info("ref", T.FLOAT, [1, power_count, k_max(sr, max_hz)])
+    g.save(os.path.join(out, "analysis_%d.onnx" % sr), [y_info, ref_info],
+           [(picks, "picks", [batch, frames, 5]), (rms, "rms", [batch, frames]), (peak, "hnr", [batch, hnr_frames]), (e0, "e0", [batch, hnr_frames]),
+            (diff, "envelope", [batch, power_count])])
 
     # The input's side of both distances, once per clip: its spectra over the bins compared, and its frames' energy.
     g = Graph()
     seg, frames = power_frames(g, "x", n)
     db = power_db(g, seg)
-    outputs = [(compared(g, db, sr, lifter, max_hz), name, [1, frames, k_max(sr, max_hz)]) for name, lifter, max_hz in DISTANCES]
+    outputs = [(compared(g, db, sr, lifter, max_hz), name, [1, frames, k_max(sr, max_hz)]) for name, (lifter, max_hz) in (("envelope", ENVELOPE), ("lsd", LSD))]
     outputs.append((g.op("ReduceSum", [g.mul(seg, seg), g.ints(2)], keepdims=0), "energy", [1, frames]))
     g.save(os.path.join(out, "reference_%d.onnx" % sr), [x_info], outputs)
 
-    for name, lifter, max_hz in DISTANCES:
-        g = Graph()
-        seg, frames = power_frames(g, "y", n)
-        ref_info = h.make_tensor_value_info("ref", T.FLOAT, [1, frames, k_max(sr, max_hz)])
-        g.save(os.path.join(out, "%s_%d.onnx" % (name, sr)), [ref_info, y_info],
-               [(frame_distance(g, "ref", compared(g, power_db(g, seg), sr, lifter, max_hz), k_max(sr, max_hz)), "diff", [batch, frames])])
+    g = Graph()
+    lifter, max_hz = LSD
+    seg, frames = power_frames(g, "y", n)
+    ref_info = h.make_tensor_value_info("ref", T.FLOAT, [1, frames, k_max(sr, max_hz)])
+    g.save(os.path.join(out, "lsd_%d.onnx" % sr), [ref_info, y_info],
+           [(frame_distance(g, "ref", compared(g, power_db(g, seg), sr, lifter, max_hz), k_max(sr, max_hz)), "diff", [batch, frames])])
 
     g = Graph()
     f, rel, nc, levels, frames, points = shs(g, "y", "length", sr, n, tables["shs"])

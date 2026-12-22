@@ -16,7 +16,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as ort from 'onnxruntime-node';
 import { semitonesToRatio, type F0Track } from '../../src/index.ts';
-import { signalsmithPredict, type SignalsmithBlock } from '../../src/signalsmith.ts';
+import { SIGNALSMITH_NOISE_FLOOR, signalsmithPredict, type SignalsmithBlock } from '../../src/signalsmith.ts';
 import { gpuSession, runOnDevice, type GpuSession } from './device.ts';
 import { DEFAULT_GRAPH_DIR } from './dsp.ts';
 
@@ -39,7 +39,7 @@ export interface SignalsmithPlan {
 }
 
 export interface SignalsmithDevice {
-  /** Every block's SignalsmithBlock fields, field after field, each [blocks, bands]. */
+  /** Every block's SignalsmithBlock fields but `norm`, field after field, each [blocks, bands]. */
   analyse(x: Float32Array, sampleRate: number, plan: SignalsmithPlan): Promise<Float32Array>;
   /** The output from every block's spectrum ([blocks, bands] each): `length` samples. */
   synthesise(re: Float32Array, im: Float32Array, sampleRate: number, length: number): Promise<Float32Array>;
@@ -137,25 +137,15 @@ export function signalsmithOn(
     }
     const fields = await device.analyse(x, sampleRate, plan);
     const size = J * bands;
-    /** Block j's SignalsmithBlock: the analysis graph's fields, in the interface's order. */
+    const norm = new Float32Array(bands);
+    let prevEnergy: Float32Array = new Float32Array(bands);
+    /** Block j's SignalsmithBlock: the analysis graph's fields, and `norm` from this and the previous block's energy. Called block after block. */
     const block = (j: number): SignalsmithBlock => {
       const f = (i: number) => fields.subarray(i * size + j * bands, i * size + (j + 1) * bands);
-      return {
-        predRe: f(0),
-        predIm: f(1),
-        predEnergy: f(2),
-        twistRe: f(3),
-        twistIm: f(4),
-        norm: f(5),
-        downRe: f(6),
-        downIm: f(7),
-        downLongRe: f(8),
-        downLongIm: f(9),
-        upRe: f(10),
-        upIm: f(11),
-        upLongRe: f(12),
-        upLongIm: f(13),
-      };
+      const predEnergy = f(2);
+      for (let b = 0; b < bands; b++) norm[b] = Math.max(prevEnergy[b], predEnergy[b]) + SIGNALSMITH_NOISE_FLOOR;
+      prevEnergy = predEnergy;
+      return { predRe: f(0), predIm: f(1), predEnergy, twistRe: f(3), twistIm: f(4), norm, downRe: f(5), downIm: f(6), downLongRe: f(7), downLongIm: f(8) };
     };
     const advanceCos = new Float64Array(bands);
     const advanceSin = new Float64Array(bands);

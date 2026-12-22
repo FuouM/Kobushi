@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hann, resampleByStep } from '../../src/index.ts';
 import { MAX_SECONDS } from '../corpora/prepare.ts';
+import { F0_RANGE } from '../metrics.ts';
 import { frameSizes, PGHI_TOLERANCE } from '../../src/phaseVocoder.ts';
 import { lpcLayout } from '../../src/lpc.ts';
 import { PghiIntegrator } from '../../src/pghi.ts';
@@ -120,8 +121,10 @@ function worldTables(sampleRate: number, maxSamples: number) {
 
 /** Candidate evaluations per run of the Harvest refinement graph (bench/gpu/harvest.ts makes as many runs as a signal needs). */
 const HARVEST_SLOTS = 8192;
+/** Window widths the Harvest refinement graphs split the widest one into: a graph for windows up to width / part, with part times the rows. */
+const HARVEST_PARTS = [2, 1];
 /** Runs of the Harvest bank graph per signal, each over as many of the channels: the graph's GPU memory goes with its channel count. */
-const HARVEST_GROUPS = 4;
+const HARVEST_GROUPS = 2;
 
 /**
  * Harvest's layout (src/world/harvest.ts harvestGeneralBody with harvestRaw's
@@ -150,7 +153,8 @@ function harvestTables(sampleRate: number, maxSamples: number) {
     halves: boundaries.map((b) => matlabRound((fs / b) * 2)),
     /** Frame positions in decimated samples. */
     positions: Array.from({ length: frames }, (_, i) => (i / 1000) * fs),
-    slots: HARVEST_SLOTS,
+    /** The refinement graphs, narrowest first: the longest window (samples) and the rows of each. */
+    refine: HARVEST_PARTS.map((part) => ({ window: Math.ceil(window / part), slots: HARVEST_SLOTS * part })),
     groups: HARVEST_GROUPS,
     window,
     /** refinedF0's largest DFT size: its twiddles for every size come from one table of this many points. */
@@ -164,7 +168,7 @@ function harvestTables(sampleRate: number, maxSamples: number) {
  * ratio of all). A graph's cost goes with its frames, and a ratio up to 1
  * stretches no further than the signal.
  */
-const PV_MAX_SEMITONES = [0, 4, 7, 12];
+const PV_MAX_SEMITONES = [0, 7, 12];
 /** The highest f0 the harmonic envelope's peak search reaches (the SHS tracker's ceiling is 1000 Hz). */
 const PV_F0_CAP = 1200;
 
@@ -286,13 +290,13 @@ function pghiRandomPhases(N: number, Hs: number, count: number): Float32Array {
 /** Samples either side of the signal the harmonic graphs can read (zeros): past the widest whisp frame at its steepest chirp. */
 const HARMONIC_PAD = 8192;
 /** Points (DFT size times frames) per run of a harmonic analysis graph. */
-const HARMONIC_POINTS = 1 << 17;
+const HARMONIC_POINTS = 1 << 18;
 /** The oscillator bank: blocks per run, harmonics per block. */
 const BANK_BLOCKS = 2048;
 const BANK_HARMONICS = 16;
-/** hnm's residual re-timing: grains per signal, and grains that can cover one sample. */
+/** hnm's residual re-timing: grains per signal, and the grains one sample can take in each of its graphs (a signal runs on the smallest that holds it). */
 const RETIME_MARKS = 16384;
-const RETIME_SLOTS = 16;
+const RETIME_SLOTS = [4, 16];
 
 /**
  * The layout of the whisp and hnm graphs (src/whisp.ts, src/hnm.ts at their
@@ -353,6 +357,7 @@ for (const sampleRate of opt('--rates', '44100,48000').split(',').map(Number)) {
     sampleRate,
     maxSamples,
     batch: BATCH,
+    yin: F0_RANGE,
     shs: shsTables(sampleRate, maxSamples),
     world: worldTables(sampleRate, maxSamples),
     harvest: harvestTables(sampleRate, maxSamples),

@@ -15,8 +15,11 @@ import { rfft, hann, getFFT, nextPowerOfTwo } from '../src/fft.ts';
 
 const LOG10 = Math.log(10);
 
-export function f0Track(x: Float32Array, sampleRate: number): F0Track {
-  return smoothF0(yin(x, sampleRate, { fmin: 40, fmax: 1000 }));
+/** The f0 range the outputs are measured over, Hz: the ceiling holds a 1 kHz voice shifted up an octave. */
+export const F0_RANGE = { fmin: 40, fmax: 2000 };
+
+export function f0Track(x: Float32Array, sampleRate: number, range: { fmin: number; fmax: number } = F0_RANGE): F0Track {
+  return smoothF0(yin(x, sampleRate, range));
 }
 
 /** Resample a per-sample reference f0 (0 = unvoiced) onto a YIN frame grid. */

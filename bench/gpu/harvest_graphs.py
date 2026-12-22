@@ -3,10 +3,10 @@
     node --experimental-strip-types --no-warnings bench/gpu/tables.ts   # first: the library's tables
     <python> bench/gpu/harvest_graphs.py [--out .scratch/models/gpu-dsp] [--rates 44100,48000]
 
-Writes, per sample rate, the two graphs bench/gpu/harvest.ts runs on
+Writes, per sample rate, the graphs bench/gpu/harvest.ts runs on
 DirectML. Shapes are fixed, as in graphs.py: L samples of the decimated
 signal (the bench's longest clip), F frames of 1 ms, 152 channels, M
-candidate evaluations per refinement run.
+candidate evaluations per refinement run of windows up to W samples.
 
   harvest_bank_<sr>.onnx     y [1, L], length [], group [] -> raw
                              [channels / groups, F]: getFilteredSignal,
@@ -19,7 +19,8 @@ candidate evaluations per refinement run.
                              the decimator is a recursive filter), zeros
                              after `length` samples. raw is 0 where a
                              channel has no f0.
-  harvest_refine_<sr>.onnx   y [1, L], length [], rows [M, 9] -> out [M, 7]:
+  harvest_refine_<W>_<sr>.onnx   y [1, L], length [], rows [M, 9] -> out [M, 7]
+                             (one per width of the tables' `refine`):
                              refinedF0's sums for M windows: the refined f0
                              and the instantaneous frequency at each of the 6
                              harmonics (from which bench/gpu/harvest.ts takes
@@ -170,9 +171,9 @@ def bank(g: Graph, y: str, length: str, group: str, t: dict) -> str:
     return g.op("Where", [keep, mean, g.scalar(0.0)])
 
 
-def refine(g: Graph, y: str, length: str, rows: str, t: dict) -> str:
-    """refinedF0 up to the harmonics' frequencies, for the windows of `rows` [M, 9] -> [M, 7]: refined f0, 6 instantaneous frequencies."""
-    fs, L, width, circle = t["fs"], t["samples"], t["window"], t["circle"]
+def refine(g: Graph, y: str, length: str, rows: str, t: dict, width: int) -> str:
+    """refinedF0 up to the harmonics' frequencies, for the windows of `rows` [M, 9], up to `width` samples each -> [M, 7]: refined f0, 6 instantaneous frequencies."""
+    fs, L, circle = t["fs"], t["samples"], t["circle"]
     column = lambda a, b: g.slice(rows, a, b, 1)
     start, base, phase, bins = column(0, 1), column(1, 2), column(2, 3), column(3, 3 + HARMONICS)
     i = g.const(np.arange(width)[None, :], np.float32)
@@ -215,7 +216,7 @@ def refine(g: Graph, y: str, length: str, rows: str, t: dict) -> str:
 def build(sr: int, out: str) -> None:
     with open(os.path.join(out, "tables_%d.json" % sr), encoding="ascii") as file:
         t = json.load(file)["harvest"]
-    L, slots = t["samples"], t["slots"]
+    L = t["samples"]
     info = lambda name, kind, shape: h.make_tensor_value_info(name, kind, shape)
 
     g = Graph()
@@ -224,11 +225,13 @@ def build(sr: int, out: str) -> None:
            [info("y", T.FLOAT, [1, L]), info("length", T.INT64, []), info("group", T.INT64, [])],
            [(raw, "raw", [len(t["boundaries"]) // t["groups"], t["frames"]])])
 
-    g = Graph()
-    refined = refine(g, "y", "length", "rows", t)
-    g.save(os.path.join(out, "harvest_refine_%d.onnx" % sr),
-           [info("y", T.FLOAT, [1, L]), info("length", T.INT64, []), info("rows", T.FLOAT, [slots, 3 + HARMONICS])],
-           [(refined, "out", [slots, 1 + HARMONICS])])
+    for size in t["refine"]:
+        width, slots = size["window"], size["slots"]
+        g = Graph()
+        refined = refine(g, "y", "length", "rows", t, width)
+        g.save(os.path.join(out, "harvest_refine_%d_%d.onnx" % (width, sr)),
+               [info("y", T.FLOAT, [1, L]), info("length", T.INT64, []), info("rows", T.FLOAT, [slots, 3 + HARMONICS])],
+               [(refined, "out", [slots, 1 + HARMONICS])])
 
 
 def main() -> None:

@@ -33,7 +33,9 @@
  *              workers were on. The settings must match the stopped run's.
  * Logging: progress (tasks done, share of the estimated work, elapsed, time
  *              left) every 15 s on stderr, errors as they happen; <out>/run.log
- *              gets the same plus one line per finished task (clip, method, seconds).
+ *              gets the same plus one line per finished task (clip, method, seconds)
+ *              and the error that ended a failed run (a process killed from
+ *              outside leaves neither an error nor the closing "wall time" line).
  * --external   JSON list of extra shifters (see shifters.ts): command-line tools,
  *              [{"id":"rubberband-r3","command":["rubberband","-3","-F","-p","{st}","{in}","{out}"],
  *                "license":"GPL-2.0+","preservesFormants":true}]
@@ -49,6 +51,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFil
 import { availableParallelism } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inspect } from 'node:util';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import type { Clip, Measurement, PitchShifter } from './types.ts';
 import { builtinShifters, externalShifter, type CommandShifterSpec, type VariantShifterSpec } from './shifters.ts';
@@ -279,6 +282,9 @@ async function main(): Promise<void> {
   const resume = argv.includes('--resume');
   if (!resume) writeFileSync(join(outDir, 'run.log'), '');
   const log = logger(join(outDir, 'run.log'));
+  // Whatever ends the run uncaught (main() rejecting, a worker's error rethrown by runPool): Node prints it to
+  // stderr and exits non-zero as before; the monitor only adds it to run.log.
+  process.on('uncaughtExceptionMonitor', (e) => log(`run failed: ${inspect(e)}`, true));
   const previous: Extract<ProgressLine, { kind: 'task' }>[] = [];
   let session = 0;
   if (resume) {

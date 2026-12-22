@@ -81,7 +81,7 @@ export const METRICS: MetricSpec[] = [
     better: 'higher',
     tolerance: 0.1,
     digits: 2,
-    note: 'UTMOS of the output minus that of the input (`--mos` runs only)',
+    note: 'UTMOS of the output minus that of the input (`--mos` runs only). Compare methods only where the input scores well above 1.5: near the bottom of the scale none can lose anything',
   },
   {
     key: 'msPerSecond',
@@ -263,7 +263,9 @@ export function renderReport(inp: ReportInput): string {
     lines.push(table(['method', ...corpora], methods.map((method) => [method, ...corpora.map((c) => fmt(byMethod[c][method]?.[key] ?? NaN, m.digits))])), '');
   }
   for (const c of corpora) {
-    lines.push(`## ${c}`, '', `${inp.corpusInfo[c] ?? c}. ${s.clips[c]} clips.`, '');
+    // The loss a method can show depends on the input's own score: near the bottom of the scale every method loses nothing.
+    const inputMos = s.mos ? ` Input UTMOS ${fmt(median(inp.rows.filter((r) => r.corpus === c).map((r) => r.extra.utmos - r.extra.utmosDelta)), 2)}.` : '';
+    lines.push(`## ${c}`, '', `${inp.corpusInfo[c] ?? c}. ${s.clips[c]} clips.${inputMos}`, '');
     lines.push(methodTable(byMethod[c], metrics, base?.[c]), '');
     lines.push('<details><summary>per shift</summary>', '');
     const rows: string[][] = [];

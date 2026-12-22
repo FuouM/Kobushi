@@ -8,7 +8,7 @@
  *   worker                                   main (one run at a time on the device)
  *   input(clip)       ── 'input' ──────────▶ analysis graph, picking, UTMOS; kept per clip key, with
  *                                            the input's side of the distances (reference graph)
- *   outputs(clip, ys) ── 'outputs' ────────▶ analysis + envelope graphs, UTMOS, as one batch
+ *   outputs(clip, ys) ── 'outputs' ────────▶ analysis graph, UTMOS, as one batch
  *                     ◀── raw tensors ─────
  *     picks periods, smooths, gates (src/yin.ts, bench/metrics.ts) in the worker
  *   roundTrips(...)   ── 'lsd' ────────────▶ log-spectral distance graph
@@ -44,6 +44,8 @@ import { loadWsolaDevice, wsolaOn, type WsolaDevice } from './wsola.ts';
 export interface Devices {
   harvest: HarvestDevice;
   pv: PvDevice;
+  /** The phase vocoder's device again, for pghi's graphs alone: so they are released when pghi is done. */
+  pghi: PvDevice;
   harmonic: HarmonicDevice;
   wsola: WsolaDevice;
   psola: PsolaDevice;
@@ -54,7 +56,8 @@ export interface Devices {
 /** The bench methods whose GPU ports run on each device half (bench/run.ts releases a half's sessions once none has tasks left). */
 export const DEVICE_USERS: Record<keyof Devices, readonly string[]> = {
   harvest: ['world'],
-  pv: ['pv', 'pv-formant', 'pghi'],
+  pv: ['pv', 'pv-formant'],
+  pghi: ['pghi'],
   harmonic: ['whisp', 'hnm'],
   wsola: ['wsola'],
   psola: ['psola', 'lpc'],
@@ -65,6 +68,7 @@ export const DEVICE_USERS: Record<keyof Devices, readonly string[]> = {
 export const loadDevices = async (): Promise<Devices> => ({
   harvest: await loadHarvestDevice(),
   pv: await loadPvDevice(),
+  pghi: await loadPvDevice(),
   harmonic: await loadHarmonicDevice(),
   wsola: await loadWsolaDevice(),
   psola: await loadPsolaDevice(),
@@ -144,7 +148,6 @@ interface InputResult {
 
 interface OutputsResult {
   raw: RawAnalysis;
-  envelope: Float32Array;
   ssl?: Ssl;
 }
 
@@ -194,16 +197,16 @@ export function gpuService(
     if (r.kind === 'shs') return dsp.shsRaw(r.ys, r.rows, r.sampleRate);
     if (r.kind === 'outputs') {
       return (async () => {
-        const raw = await dsp.analyseRaw(r.ys, r.rows, r.sampleRate);
-        const envelope = await dsp.envelope(await referenceOf(r.key), r.ys, r.rows);
-        return { raw, envelope, ssl: r.waves16 ? await encoder!.encode(r.waves16, r.rows) : undefined };
+        const raw = await dsp.analyseRaw(await referenceOf(r.key), r.ys, r.rows);
+        return { raw, ssl: r.waves16 ? await encoder!.encode(r.waves16, r.rows) : undefined };
       })();
     }
     let input = inputs.get(r.key);
     if (!input) {
-      references.set(r.key, dsp.reference(r.x, r.sampleRate));
+      const reference = dsp.reference(r.x, r.sampleRate);
+      references.set(r.key, reference);
       input = (async () => {
-        const [a] = await dsp.analyse(r.x, 1, r.sampleRate);
+        const [a] = await dsp.analyse(await reference, r.x, 1);
         const t0 = performance.now();
         const [shs] = await dsp.shs(r.x, 1, r.sampleRate);
         const shsMs = performance.now() - t0;
@@ -299,7 +302,7 @@ export function gpuScoring(
       const moved = waves16 ? [flat.buffer as ArrayBuffer, waves16.buffer as ArrayBuffer] : [flat.buffer as ArrayBuffer];
       const r = await ask<OutputsResult>({ kind: 'outputs', key, sampleRate, rows: ys.length, ys: flat, waves16 }, moved);
       const mosOf = await scores(r.ssl, ys.length);
-      return ys.map((_, b) => ({ ...analysisOf(r.raw, b, sampleRate), envelope: r.envelope[b], mos: mosOf[b] }));
+      return ys.map((_, b) => ({ ...analysisOf(r.raw, b, sampleRate), mos: mosOf[b] }));
     },
     async roundTrips(clip, key, backs) {
       const flat = concat(backs);
@@ -322,6 +325,7 @@ export function gpuScoring(
     return ask<Float32Array>({ kind: 'world', sampleRate, signal: s.signal, x, plan: worldPlan(x, sampleRate, await s.f0, Math.pow(2, semitones / 12)) });
   };
   const pv = pvOn(remote('pv'));
+  const pghi = pvOn(remote('pghi'));
   const harmonic = harmonicOn(remote('harmonic'));
   const wsola = wsolaOn(remote('wsola'));
   const psola = psolaOn(remote('psola'));
@@ -336,7 +340,7 @@ export function gpuScoring(
     world: worldShift,
     pv: (x, sampleRate, semitones) => pv(x, sampleRate, semitones, 'pv'),
     'pv-formant': (x, sampleRate, semitones, f0) => pv(x, sampleRate, semitones, 'pv-formant', f0),
-    pghi: (x, sampleRate, semitones, f0) => pv(x, sampleRate, semitones, 'pghi', f0),
+    pghi: (x, sampleRate, semitones, f0) => pghi(x, sampleRate, semitones, 'pghi', f0),
     wsola,
     psola: (x, sampleRate, semitones, f0) => psola(x, sampleRate, semitones, tracked('psola', f0)),
     lpc: (x, sampleRate, semitones, f0) => lpc(x, sampleRate, semitones, tracked('lpc', f0)),

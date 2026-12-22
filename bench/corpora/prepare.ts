@@ -154,7 +154,8 @@ export function cutClip(input: CutInput, maxSeconds = MAX_SECONDS): { signal: Fl
   const { signal, sampleRate: sr } = input;
   let track = input.ref;
   if (!track) {
-    const t = f0Track(signal, sr);
+    // The range the published excerpts were chosen with: another one would choose other clips.
+    const t = f0Track(signal, sr, { fmin: 40, fmax: 1000 });
     track = { hop: t.hop, f0: Array.from(t.f0, (v, k) => (t.voiced[k] ? v : 0)) };
   }
   const maxLen = Math.min(signal.length, Math.floor(maxSeconds * sr));

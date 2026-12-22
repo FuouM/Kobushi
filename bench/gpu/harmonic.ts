@@ -60,7 +60,8 @@ interface HarmonicShape {
   whisp: { periods: number; frames: number; coarse: number; classes: { size: number; rows: number }[] };
   hnm: { classes: { size: number; rows: number; harmonics: number }[] };
   bank: { blocks: number; harmonics: number };
-  retime: { marks: number; slots: number };
+  /** `slots`: the grains per sample of each re-timing graph, smallest first. */
+  retime: { marks: number; slots: number[] };
 }
 
 interface Shape extends HarmonicShape {
@@ -114,6 +115,8 @@ export interface BankInput {
 
 /** hnm's re-timing, all per sample but `marks` (3 values per grain): the residual, the first grain over each sample, the cross-fade weight. */
 export interface RetimeInput {
+  /** Grains per sample of the graph to run (one of the shape's). */
+  slots: number;
   res: Float32Array;
   first: Float32Array;
   marks: Float32Array;
@@ -124,7 +127,7 @@ export interface RetimeInput {
 export interface HarmonicDevice {
   /** The runs' outputs, in each graph's order (eps; re, im, gain; re, im, count). */
   analyse(x: Float32Array, sampleRate: number, runs: AnalysisRun[]): Promise<Float32Array[][]>;
-  /** Per bank, `hop` samples per block; and the re-timed residual, when asked for. */
+  /** Per bank, its signal (as long as its `phi`); and the re-timed residual, when asked for. */
   synthesise(sampleRate: number, banks: BankInput[], retime?: RetimeInput): Promise<{ banks: Float32Array[]; moved?: Float32Array }>;
   /** Release the sessions and their GPU memory. */
   close(): Promise<void>;
@@ -194,7 +197,7 @@ export async function loadHarmonicDevice(dir: string = DEFAULT_GRAPH_DIR): Promi
       const outputs: Float32Array[] = [];
       for (const bank of banks) {
         const count = bank.blocks.length;
-        const y = new Float32Array(count * hop);
+        const y = new Float32Array(bank.phi.length);
         const phi = new ort.Tensor('float32', fitted(bank.phi, segments * hop), [segments, hop]);
         for (let first = 0; first < count; first += blocks) {
           const feeds = {
@@ -203,25 +206,26 @@ export async function loadHarmonicDevice(dir: string = DEFAULT_GRAPH_DIR): Promi
             harm: new ort.Tensor('float32', fitted(bank.harm.subarray(first * width, (first + blocks) * width), blocks * width), [blocks, harmonics, 5]),
           };
           const [part] = await run('harmonic_bank', sampleRate, feeds);
-          y.set(part.subarray(0, Math.min(blocks, count - first) * hop), first * hop);
+          for (let s = 0; s < y.length; s++) y[s] += part[s];
         }
         outputs.push(y);
       }
       if (!retime) return { banks: outputs };
       const { marks: capacity, slots } = shape.retime;
+      const total = capacity + slots[slots.length - 1];
       // Unused mark rows cover nothing, and samples past the signal start at them.
-      const rows = new Float32Array((capacity + slots) * 3);
+      const rows = new Float32Array(total * 3);
       if (retime.marks.length > capacity * 3) throw new Error(`the hnm re-timing graph takes ${capacity} pitch marks, got ${retime.marks.length / 3}`);
-      for (let p = retime.marks.length / 3; p < capacity + slots; p++) rows.set([-1e7, 0, 1], p * 3);
+      for (let p = retime.marks.length / 3; p < total; p++) rows.set([-1e7, 0, 1], p * 3);
       rows.set(retime.marks);
       const feeds = {
         res: new ort.Tensor('float32', fitted(retime.res, maxSamples), [maxSamples]),
         first: new ort.Tensor('float32', fitted(retime.first, maxSamples, capacity), [maxSamples]),
-        marks: new ort.Tensor('float32', rows, [capacity + slots, 3]),
+        marks: new ort.Tensor('float32', rows, [total, 3]),
         weight: new ort.Tensor('float32', fitted(retime.weight, maxSamples), [maxSamples]),
         length: new ort.Tensor('int64', BigInt64Array.of(BigInt(retime.res.length)), []),
       };
-      const [moved] = await run('hnm_retime', sampleRate, feeds);
+      const [moved] = await run(`hnm_retime_${retime.slots}`, sampleRate, feeds);
       return { banks: outputs, moved: moved.slice(0, retime.res.length) };
     },
     async close() {
@@ -281,17 +285,6 @@ export function harmonicOn(device: Pick<HarmonicDevice, 'analyse' | 'synthesise'
       }
     }
     return { phi: wrapped, blocks, harm };
-  };
-  /** The bank's output for `pack`'s blocks, added up per hop. */
-  const unpack = (shape: Shape, y: Float32Array, bank: BankInput, n: number): Float32Array => {
-    const { hop } = shape;
-    const out = new Float32Array(n);
-    for (let b = 0; b < bank.blocks.length; b++) {
-      const start = bank.blocks[b] * hop;
-      const length = Math.min(hop, n - start);
-      for (let t = 0; t < length; t++) out[start + t] += y[b * hop + t];
-    }
-    return out;
   };
 
   // ── whisp ────────────────────────────────────────────────────────────────
@@ -450,16 +443,16 @@ export function harmonicOn(device: Pick<HarmonicDevice, 'analyse' | 'synthesise'
     let residual = model.residual;
     let out: Float32Array;
     if (residual) {
-      out = unpack(shape, (await device.synthesise(sr, [shifted])).banks[0], shifted, n);
+      [out] = (await device.synthesise(sr, [shifted])).banks;
     } else {
       const both = device.synthesise(sr, [model.original, shifted]);
       model.residual = residual = both.then(({ banks }) => {
-        const r = unpack(shape, banks[0], model.original, n);
+        const [r] = banks;
         for (let s = 0; s < n; s++) r[s] = x[s] - r[s];
         return r;
       });
       residual.catch(() => (model.residual = undefined));
-      out = unpack(shape, (await both).banks[1], shifted, n);
+      [, out] = (await both).banks;
     }
     const rest = await residual;
     for (let s = 0; s < n; s++) out[s] += rest[s];
@@ -589,16 +582,17 @@ export function harmonicOn(device: Pick<HarmonicDevice, 'analyse' | 'synthesise'
       return o;
     });
     const original = pack(shape, phi, frames.map((fr, i): Partials => ({ amp: fr.amp, rel: offsets[i] })), L);
-    const noise = unpack(shape, (await device.synthesise(sr, [original])).banks[0], original, L);
+    const [noise] = (await device.synthesise(sr, [original])).banks;
     for (let s = 0; s < L; s++) noise[s] = x[s] - noise[s];
     return { frames, cubic, offsets, noise };
   };
 
   /**
-   * retime.ts retimeResidual's marks, and each grain's source and length;
-   * undefined when no grain lands anywhere (the residual is kept).
+   * retime.ts retimeResidual's marks, each grain's source and length, and the
+   * graph that holds the most grains over one sample; undefined when no grain
+   * lands anywhere (the residual is kept).
    */
-  const grains = (shape: Shape, phiA: Float64Array, phiS: Float64Array, active: Uint8Array, n: number): { first: Float32Array; marks: Float32Array } | undefined => {
+  const grains = (shape: Shape, phiA: Float64Array, phiS: Float64Array, active: Uint8Array, n: number): Pick<RetimeInput, 'first' | 'marks' | 'slots'> | undefined => {
     const { marks: capacity, slots } = shape.retime;
     const marks = (phi: Float64Array): number[] => {
       const m: number[] = [];
@@ -629,12 +623,11 @@ export function harmonicOn(device: Pick<HarmonicDevice, 'analyse' | 'synthesise'
         last[o] = p;
       }
     }
-    for (let o = 0; o < n; o++) {
-      if (first[o] !== capacity && last[o] - first[o] >= slots) {
-        throw new Error(`the hnm re-timing graph takes ${slots} grains over one sample, sample ${o} lies within grains ${first[o]} to ${last[o]}`);
-      }
-    }
-    return { first, marks: rows };
+    let most = 1;
+    for (let o = 0; o < n; o++) if (first[o] !== capacity) most = Math.max(most, last[o] - first[o] + 1);
+    const enough = slots.find((s) => s >= most);
+    if (enough === undefined) throw new Error(`the hnm re-timing graphs take up to ${slots[slots.length - 1]} grains over one sample, the shifted signal has ${most}`);
+    return { first, marks: rows, slots: enough };
   };
 
   const hnmKept = new WeakMap<Float32Array, Kept<HnmModel>>();
@@ -713,7 +706,7 @@ export function harmonicOn(device: Pick<HarmonicDevice, 'analyse' | 'synthesise'
     }
     const marked = grains(shape, phiA, phiM, active, L);
     const result = await device.synthesise(sr, [shifted], marked && { res: noise, weight, ...marked });
-    const y = unpack(shape, result.banks[0], shifted, L);
+    const [y] = result.banks;
     const moved = result.moved ?? noise;
     for (let s = 0; s < L; s++) y[s] += moved[s];
     return y;

@@ -20,8 +20,9 @@ and the graphs compute that and the synthesis:
                  transpose factor), limit [J] (the tonality limit, cycles per
                  sample), base [J] (the formant base frequency in bands; 0:
                  the library's estimate from the spectrum, a running average
-                 over such blocks). Output: blocks [14, J, bands], the
-                 SignalsmithBlock fields in its order.
+                 over such blocks). Output: blocks [9, J, bands], the
+                 SignalsmithBlock fields in its order without norm (the CPU
+                 has it from the energies: less to read back).
   signalsmith_synthesis_<sr>.onnx  the output spectra to time, the half-bin
                  shift undone, windowed and overlap-added.
                  Inputs: re, im [J, bands]. Output: y [n].
@@ -31,8 +32,8 @@ H)); blocks past a signal's last are computed and land past its end.
 
 Differences from the TypeScript: float32 (a peak whose energy is within
 float32's resolution of the smoothed energy can start or end a bin
-earlier), the smoothing and the formant envelope's peak-hold as doubling
-scans instead of sweeps, atan-free (no phases are taken).
+earlier), the smoothing's sweeps as one banded matrix, the formant
+envelope's peak-hold as doubling scans, atan-free (no phases are taken).
 """
 
 import argparse
@@ -47,7 +48,9 @@ from onnx import helper as h
 from graphs import RUN_BLOCK, Graph
 
 BIG = 3e38
-NOISE_FLOOR = 1e-15
+# The smoothing matrix: bands per block, and how far from a band it reads (its weights fall by 1 - slew, about 0.75, a band).
+SMOOTH_BLOCK = 64
+SMOOTH_REACH = 192
 
 
 def along(g: Graph, x: str, d: int, size: int, fill) -> str:
@@ -57,51 +60,54 @@ def along(g: Graph, x: str, d: int, size: int, fill) -> str:
     return g.op("Pad", [g.slice(x, -d, size, 1), g.ints(0, 0, 0, -d), g.scalar(fill)])
 
 
-def sweep(g: Graph, s: str, bands: int, alpha: float, slew: float, carry: str, down: bool):
-    """The smoothing sweep e += (s[b] - e) slew over the bands, downward or upward, from e = carry [J, 1] -> (the smoothed bands, the last e on demand)."""
-    y = g.mul(s, g.scalar(slew))
-    d = 1
-    while d < bands:
-        y = g.add(y, g.mul(along(g, y, -d if down else d, bands, 0.0), g.scalar(alpha ** d)))
-        d *= 2
-    steps = (bands - np.arange(bands)) if down else (np.arange(bands) + 1)
-    y = g.add(y, g.mul(carry, g.const((alpha ** steps.astype(np.float64))[None, :], np.float32)))
-    end = 0 if down else bands - 1
-    return y, (lambda: g.slice(y, end, end + 1, 1))
+def smoothed_energy(g: Graph, energy: str, bands: int, slew: float) -> str:
+    """The energy smoothed by two passes of a downward and an upward sweep e += (s[b] - e) slew, e carried throughout.
+
+    The sweeps are linear: together a matrix, made in doubles by sweeping the unit spectra, whose weights are
+    gone SMOOTH_REACH bands from the diagonal. Each block of SMOOTH_BLOCK bands is a product with its part of it.
+    """
+    matrix = np.eye(bands)
+    e = np.zeros(bands)
+    for order in (range(bands - 1, -1, -1), range(bands)) * 2:
+        for b in order:
+            e = e + (matrix[:, b] - e) * slew
+            matrix[:, b] = e
+    if bands % SMOOTH_BLOCK:
+        raise ValueError("the smoothing takes a multiple of %d bands, got %d" % (SMOOTH_BLOCK, bands))
+    count, width = bands // SMOOTH_BLOCK, SMOOTH_BLOCK + 2 * SMOOTH_REACH
+    matrix = np.pad(matrix, ((SMOOTH_REACH, SMOOTH_REACH), (0, 0)))
+    parts = np.stack([matrix[i * SMOOTH_BLOCK:i * SMOOTH_BLOCK + width, i * SMOOTH_BLOCK:(i + 1) * SMOOTH_BLOCK] for i in range(count)])
+    padded = g.op("Pad", [energy, g.ints(0, SMOOTH_REACH, 0, SMOOTH_REACH)])
+    index = np.arange(count)[:, None] * SMOOTH_BLOCK + np.arange(width)
+    blocks = g.op("Transpose", [g.op("Gather", [padded, g.const(index, np.int32)], axis=1)], perm=[1, 0, 2])
+    out = g.op("Transpose", [g.op("MatMul", [blocks, g.const(parts, np.float32)])], perm=[1, 0, 2])
+    return g.op("Reshape", [out, g.ints(-1, bands)])
 
 
 def hold(g: Graph, m: str, bands: int, factor: str, kind: str) -> str:
-    """m[b] = kind(m[b], m[b +/- k] factor^k) over all k: the library's sweeps of m[b] = kind(m[b], e factor), both ways."""
-    for down in (True, False):
-        d = 1
-        while d < bands:
-            power = g.op("Pow", [factor, g.scalar(float(d))])
-            fill = 0.0 if kind == "Max" else BIG
-            other = g.mul(along(g, m, -d if down else d, bands, fill), power)
-            if kind == "Min":
-                # 0 times an infinite factor (a zero estimate) is NaN in the library, which keeps the value.
-                other = g.op("Where", [g.op("IsNaN", [other]), g.scalar(BIG), other])
-            m = g.op(kind, [m, other])
-            d *= 2
+    """m[b] = kind(m[b], m[b +/- k] factor^k) over all k: the library's sweeps of m[b] = kind(m[b], e factor), both ways.
+    Both ways at once: a path that turns back only passes its value on weaker than the direct one."""
+    fill = 0.0 if kind == "Max" else BIG
+    d = 1
+    while d < bands:
+        power = g.op("Pow", [factor, g.scalar(float(d))])
+        others = [g.mul(along(g, m, way, bands, fill), power) for way in (-d, d)]
+        if kind == "Min":
+            # 0 times an infinite factor (a zero estimate) is NaN in the library, which keeps the value.
+            others = [g.op("Where", [g.op("IsNaN", [o]), g.scalar(BIG), o]) for o in others]
+        m = g.op(kind, [m] + others)
+        d *= 2
     return m
 
 
-def segment_sum(g: Graph, v: str, run: str, bands: int) -> str:
-    """The running sum of v within each run (run [J, bands] its number, 0 outside runs)."""
+def segment_sums(g: Graph, values, run: str, bands: int):
+    """The running sums of each of `values` within each run (run [J, bands] its number, 0 outside runs)."""
     d = 1
     while d < bands:
         same = g.op("Equal", [run, along(g, run, d, bands, -1.0)])
-        v = g.add(v, g.op("Where", [same, along(g, v, d, bands, 0.0), g.scalar(0.0)]))
+        values = [g.add(v, g.op("Where", [same, along(g, v, d, bands, 0.0), g.scalar(0.0)])) for v in values]
         d *= 2
-    return v
-
-
-def running_max(g: Graph, v: str, bands: int) -> str:
-    d = 1
-    while d < bands:
-        v = g.op("Max", [v, along(g, v, d, bands, 0.0)])
-        d *= 2
-    return v
+    return values
 
 
 def frac(g: Graph, a, pos: str, bands: int):
@@ -132,8 +138,7 @@ def analysis(g: Graph, p: dict, n: int):
     size, hop, fft, off, blocks = p["blockSize"], p["interval"], p["fftSize"], p["peak"], p["blocks"]
     bands = fft // 2
     win = np.asarray(p["window"], dtype=np.float64)
-    long_step, slew = p["longStep"], p["slew"]
-    alpha = 1 - slew
+    long_step = p["longStep"]
     b = np.arange(bands)
     bf = g.const(b[None, :], np.float32)
     col = lambda t: g.op("Reshape", [t, g.ints(blocks, 1)])
@@ -165,20 +170,13 @@ def analysis(g: Graph, p: dict, n: int):
 
     to_freq = lambda band: g.mul(g.add(band, g.scalar(0.5)), g.scalar(1.0 / fft))
     to_band = lambda f: g.sub(g.mul(f, g.scalar(float(fft))), g.scalar(0.5))
-    # The energy smoothed by two passes of a downward and an upward sweep, e carried throughout.
-    smoothed, carry = energy, g.op("Expand", [g.scalar(0.0), g.ints(blocks, 1)])
-    sweeps = (True, False, True, False)
-    for i, down in enumerate(sweeps):
-        smoothed, last = sweep(g, smoothed, bands, alpha, slew, carry, down)
-        if i + 1 < len(sweeps):
-            carry = last()
     # Peaks: runs of bands above the smoothed energy, each at its energy-weighted mean band.
-    above = g.op("Greater", [energy, smoothed])
+    above = g.op("Greater", [energy, smoothed_energy(g, energy, bands, p["slew"])])
     abovef = g.cast(above, T.FLOAT)
     starts = g.op("And", [above, g.op("Not", [g.cast(along(g, abovef, 1, bands, 0.0), T.BOOL)])])
     number = g.op("Where", [above, g.running_sum(g.cast(starts, T.FLOAT), bands, 2, RUN_BLOCK), g.scalar(0.0)])
-    band_sum = segment_sum(g, g.op("Where", [above, g.mul(energy, bf), g.scalar(0.0)]), number, bands)
-    energy_sum = segment_sum(g, g.op("Where", [above, energy, g.scalar(0.0)]), number, bands)
+    in_peaks = g.op("Where", [above, energy, g.scalar(0.0)])
+    band_sum, energy_sum = segment_sums(g, [g.mul(in_peaks, bf), in_peaks], number, bands)
     ends = g.op("And", [above, g.op("Not", [g.cast(along(g, abovef, -1, bands, 0.0), T.BOOL)])])
     count = g.op("ReduceMax", [number], axes=[1], keepdims=1)
     peak_in = g.div(band_sum, g.op("Max", [energy_sum, g.scalar(1e-38)]))
@@ -190,17 +188,16 @@ def analysis(g: Graph, p: dict, n: int):
     empty = g.op("Expand", [g.scalar(0.0), g.ints(blocks, slots + 1)])
     p_in = g.op("ScatterElements", [empty, slot, peak_in], axis=1)
     p_out = g.op("ScatterElements", [empty, slot, peak_out], axis=1)
-    # The peaks whose output band rounds up to b or below, per b: peaks of each parity are over a band apart.
+    # How many peaks' output bands round up to b or below, per b: peaks of each parity are over a band apart.
     first_band = g.op("Ceil", [p_out])
     k = g.const(np.arange(slots + 1)[None, :], np.float32)
     real = g.op("Less", [k, count])
-    marks = None
+    arrivals = []
     for parity in (0, 1):
         mine = g.op("And", [real, g.const((np.arange(slots + 1) % 2 == parity)[None, :], np.bool_)])
         where = g.cast(g.op("Where", [mine, g.op("Min", [g.op("Max", [first_band, g.scalar(0.0)]), g.scalar(float(bands))]), g.scalar(float(bands))]), T.INT32)
-        scattered = g.op("ScatterElements", [g.op("Expand", [g.scalar(0.0), g.ints(blocks, bands + 1)]), where, g.op("Where", [mine, g.add(k, g.scalar(1.0)), g.scalar(0.0)])], axis=1)
-        scattered = running_max(g, g.slice(scattered, 0, bands, 1), bands)
-        marks = scattered if marks is None else g.op("Max", [marks, scattered])
+        arrivals.append(g.op("ScatterElements", [g.op("Expand", [g.scalar(0.0), g.ints(blocks, bands + 1)]), where, g.cast(mine, T.FLOAT)], axis=1))
+    marks = g.running_sum(g.slice(g.add(*arrivals), 0, bands, 1), bands, 2, RUN_BLOCK)
     below = g.cast(g.op("Max", [g.sub(marks, g.scalar(1.0)), g.scalar(0.0)]), T.INT32)
     above_k = g.cast(g.op("Min", [marks, g.op("Max", [g.sub(count, g.scalar(1.0)), g.scalar(0.0)])]), T.INT32)
     pick = lambda table, i: g.op("GatherElements", [table, i], axis=1)
@@ -295,18 +292,11 @@ def analysis(g: Graph, p: dict, n: int):
     (pred_re, pred_im), (lo, t, idx, up, at) = frac(g, inp, map_bin, bands)
     e_lo = at(scaled_energy, idx)
     pred_energy = g.mul(g.add(e_lo, g.mul(g.sub(at(scaled_energy, up), e_lo), t)), g.op("Max", [map_grad, zero]))
-    prev_energy = g.op("Pad", [g.slice(pred_energy, 0, blocks - 1, 0), g.ints(1, 0, 0, 0)])
-    norm = g.add(g.op("Max", [prev_energy, pred_energy]), g.scalar(NOISE_FLOOR))
     pred = (pred_re, pred_im)
     tw = twist(g, pred, frac(g, prev, map_bin, bands)[0])
     down = twist(g, pred, frac(g, inp, g.sub(map_bin, g.scalar(1.0)), bands)[0])
     down_long = twist(g, pred, frac(g, inp, g.sub(map_bin, g.scalar(float(long_step))), bands)[0])
-    # up[b]: band b + 1's pred times conj(the input one bin below its mapped bin); upLong[b] likewise for b + longStep.
-    nxt = lambda x, d: along(g, x, -d, bands, 0.0)
-    up1 = twist(g, (nxt(pred_re, 1), nxt(pred_im, 1)), frac(g, inp, g.sub(nxt(map_bin, 1), g.scalar(1.0)), bands)[0])
-    up_long = twist(g, (nxt(pred_re, long_step), nxt(pred_im, long_step)),
-                    frac(g, inp, g.sub(nxt(map_bin, long_step), g.scalar(float(long_step))), bands)[0])
-    fields = [pred_re, pred_im, pred_energy, tw[0], tw[1], norm, down[0], down[1], down_long[0], down_long[1], up1[0], up1[1], up_long[0], up_long[1]]
+    fields = [pred_re, pred_im, pred_energy, tw[0], tw[1], down[0], down[1], down_long[0], down_long[1]]
     return g.op("Concat", [g.op("Unsqueeze", [f, g.ints(0)]) for f in fields], axis=0)
 
 
@@ -360,7 +350,7 @@ def build(sr: int, out: str) -> None:
     g.save(os.path.join(out, "signalsmith_analysis_%d.onnx" % sr),
            [info("x", T.FLOAT, [n]), info("centre", T.INT32, [blocks + 1]), info("mult", T.FLOAT, [blocks]), info("limit", T.FLOAT, [blocks]),
             info("base", T.FLOAT, [blocks])],
-           [(fields, "blocks", [14, blocks, bands])])
+           [(fields, "blocks", [9, blocks, bands])])
     g = Graph()
     y = synthesis(g, p, n)
     g.save(os.path.join(out, "signalsmith_synthesis_%d.onnx" % sr), [info("re", T.FLOAT, [blocks, bands]), info("im", T.FLOAT, [blocks, bands])],

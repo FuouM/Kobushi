@@ -83,7 +83,7 @@ controls from the same tables. Out-of-range values throw a `RangeError`.
 | lpc | order, frame, hop, window shape, pre-emphasis, residual shifter (psola / pv / pghi / wsola), marks, bandwidth expansion, lag window, noise floor, coefficient sub-block, formant shift | lp-psola, pv-residual, pghi-residual, wsola-residual, soft |
 | signalsmith | block, interval, tonality limit, formant compensation, loudness compensation, formant base frequency, formant shift | cheaper, no-formants, all-tonal |
 | hnm | hop, window (periods), voicing ratio, voicing misses, max voiced frequency, harmonic and noise gains, phase (measured / zero), noise timing (pitch-sync / keep), loudness compensation, voice-like fundamental, formant shift | harmonic-only, breathy, zero-phase, long-window |
-| whisp | hop, window (4 or 8 periods), harmonic phases (source / source-filter / nearest), chirp warping, f0 refinement, residual (keep / pitch-sync / remodulate), max harmonic frequency, loudness compensation, voice-like fundamental, formant shift | pitch-sync-residual, pulsing-breath, short-window, hnm-phase |
+| whisp | hop, window (4 or 8 periods), detail window (`detailPeriods`: 2, 4 or 8 periods), harmonic phases (source / source-filter / nearest), chirp warping, f0 refinement, residual (keep / pitch-sync / remodulate), max harmonic frequency, loudness compensation, voice-like fundamental, formant shift | pitch-sync-residual, pulsing-breath, short-window, short-detail, hnm-phase |
 | world | frame period, CheapTrick q1, D4C threshold, aperiodicity scale, formant shift (plus `fftSize` and the Harvest range in code) | breathy, clean, smooth-envelope |
 
 `formantShift` works for every method except wsola and pv, which move the
@@ -243,9 +243,11 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 * **whisp**: designed here, see below. Options (`whisp: {...}`): `phase`
   (`'source'` default, `'source-filter'`, `'nearest'` = hnm's rule), `warp`
   (chirp-warped analysis, default on), `refineF0` (default on), `residual`
-  (`'keep'` default, `'pitch-sync'` = hnm's rule, `'remodulate'`), `sourceTilt` (default on, see
+  (`'keep'` default, `'pitch-sync'` = hnm's rule,   `'remodulate'`), `sourceTilt` (default on, see
   [below](#other-new-algorithms)), `periods` (8 default, or 4),
-  `hopSeconds`, `maxHarmonicHz`, `loudnessCompensation`, `formantShift`.
+  `detailPeriods` (8 default, 4 or 2: the window for the harmonics' amplitudes
+  and phases only, never longer than `periods`), `hopSeconds`,
+  `maxHarmonicHz`, `loudnessCompensation`, `formantShift`.
 
 ### WHiSP, a new method
 
@@ -647,7 +649,8 @@ output: exact length, f0 accuracy (median |cents| against the input f0 × ratio,
 or against the reference f0 × ratio where the corpus has one; gross pitch
 error > 50 cents; V/UV error), cepstral-envelope distance (formant
 preservation), ΔHNR (output minus input harmonics-to-noise ratio: roughness),
-round-trip log-spectral distance and SI-SDR, and ms per second of audio.
+round-trip log-spectral distance and SI-SDR, and ms per second of audio. f0 is
+measured over 40–2000 Hz.
 
 ```sh
 npm run bench:fetch -- all        # once: download + prepare the corpora (idempotent)
@@ -670,8 +673,9 @@ the per-corpus, per-method medians (numbers only) to
 `bench/baselines/<name>.json`; `--compare <name>` adds `value (Δ)` cells and
 flags every change worse than the metric's tolerance (2 cents, 2 points of
 GPE / V/UV, 0.3 dB LSD, 1 dB ΔHNR / SI-SDR, +25 % ms/s). The full default run
-(102 clips × 10 methods × 6 shifts, round trips on) takes 16 min with 15
-workers on an 8-core / 16-thread Ryzen 7 5700X; `bench/baselines/default.json`
+(102 clips × 10 methods × 6 shifts, round trips on) takes 16 min with
+`--device cpu` and 15 workers on an 8-core / 16-thread Ryzen 7 5700X (on the
+GPU: below); `bench/baselines/default.json`
 holds its medians.
 
 Every finished task (one clip × one method, all shifts) is appended to
@@ -684,7 +688,10 @@ task and every error. `--mos` adds UTMOS (UTMOS22 strong, ported to
 TypeScript in `bench/utmos/`, within 0.0004 of the PyTorch model) and ΔUTMOS
 (output minus input) columns; it costs about 0.7 s per second of audio per
 output and about 0.5 GB of memory per worker. UTMOS was trained on English
-speech, so on singing read the Δ, not the absolute score.
+speech, so on singing read the Δ, not the absolute score. ΔUTMOS can only
+separate methods where the input itself scores well; the report prints each
+corpus's input UTMOS. vocalset's is about 1.4, so every method loses nothing
+there.
 
 ### On the GPU (default)
 
@@ -753,11 +760,12 @@ python -B bench/utmos/export_onnx.py     # UTMOS encoder + head; needs .scratch/
 Run each script with `node --experimental-strip-types --no-warnings`.
 
 The graphs have fixed shapes: clips up to 6 s, shift ratios from 0.5 to 2.
-A run takes one sample rate at a time and releases that rate's sessions
-before the next one, so they fit a 12 GB card (about 9.5 GB at most). The
-GPU runs one graph at a time, so a run takes about as long as the GPU is
+A run takes one sample rate at a time, and within it the tasks go method by
+method. A method's sessions are released once no task needs them, and all
+sessions before the next rate, so they fit a 12 GB card (about 7 GB at most).
+The GPU runs one graph at a time, so a run takes about as long as the GPU is
 busy. The end of `run.log` gives the GPU time per graph. The full default
-run with `--mos` takes about 12 min on an RTX 3060 with a Ryzen 7 5700X.
+run with `--mos` takes about 10 min on an RTX 3060 with a Ryzen 7 5700X.
 
 ### Corpora
 
@@ -818,8 +826,9 @@ that reads and writes WAV, with placeholders `{in}`, `{out}`, `{st}`,
 * pv-formant: the harmonic envelope needs a reliable f0; breathy or
   inharmonic voiced frames get a rougher envelope. The +40 dB gain clamp
   limits how much weak high harmonics can be lifted on large downward shifts.
-* LPC uses order sr/1000 + 4 and pre-emphasis 0.97, a reasonable but untuned
-  choice; strongly nasal or high-pitched voices are modelled less well.
+* LPC uses order 16 and pre-emphasis 0.97. More poles follow the envelope of
+  high singing more closely, but lock onto its single harmonics and break the
+  pitch; strongly nasal or high-pitched voices are modelled less well.
 * hnm: harmonics are measured one by one (not jointly), so closely spaced
   harmonics of low voices leak into each other; the noise residual keeps any
   harmonic energy the analysis missed at the original pitch.
