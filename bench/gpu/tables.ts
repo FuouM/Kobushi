@@ -19,6 +19,7 @@ import { hann, resampleByStep } from '../../src/index.ts';
 import { MAX_SECONDS } from '../corpora/prepare.ts';
 import { frameSizes, PGHI_TOLERANCE } from '../../src/phaseVocoder.ts';
 import { PghiIntegrator } from '../../src/pghi.ts';
+import { GRAIN_PHASES, GRAIN_TAPS, sincTable } from '../../src/psola.ts';
 import { getKernel, TABLE_RES } from '../../src/resample.ts';
 import { wsolaLayout } from '../../src/wsola.ts';
 import { shsGrid, shsSumMatrix } from '../../src/shs.ts';
@@ -213,6 +214,18 @@ function pvTables(sampleRate: number, maxSamples: number) {
   };
 }
 
+/**
+ * PSOLA's overlap-add (src/psola.ts psolaRender, Hann grains, formants
+ * kept): grains go to classes in turn, the grains of a class must not
+ * overlap. Voiced grains reach about two periods and follow each other at a
+ * period / ratio or more (ratios up to 2), unvoiced ones a hop apart.
+ */
+const PSOLA_LAYOUT = { voicedClasses: 8, voicedGrains: 2048, unvoicedClasses: 4, unvoicedGrains: 512 };
+
+function psolaTables() {
+  return { ...PSOLA_LAYOUT, taps: GRAIN_TAPS, phases: GRAIN_PHASES, interpolator: Array.from(sincTable()) };
+}
+
 /** Frames per run of the WSOLA coarse-search graph. */
 const WSOLA_CHUNK = 32;
 
@@ -337,6 +350,7 @@ for (const sampleRate of opt('--rates', '44100,48000').split(',').map(Number)) {
     harvest: harvestTables(sampleRate, maxSamples),
     pv: pvLayout,
     wsola: wsolaTables(sampleRate, maxSamples, pvLayout.sizes),
+    psola: psolaTables(),
     harmonic: harmonicTables(sampleRate, maxSamples),
   };
   writeFileSync(file, JSON.stringify(tables));

@@ -33,6 +33,7 @@ import { loadUtmosHead, type Ssl, type UtmosEncoder } from '../utmos/gpu.ts';
 import { analysisOf, shsTrackOf, type GpuDsp, type RawAnalysis, type RawShs, type Reference } from './dsp.ts';
 import { harmonicOn, loadHarmonicDevice, type HarmonicDevice } from './harmonic.ts';
 import { harvestOn, loadHarvestDevice, type HarvestDevice } from './harvest.ts';
+import { loadPsolaDevice, psolaOn, type PsolaDevice } from './psola.ts';
 import { loadPvDevice, pvOn, type PvDevice } from './pv.ts';
 import { worldPlan, type GpuWorld, type WorldAnalysis, type WorldPlan } from './world.ts';
 import { loadWsolaDevice, wsolaOn, type WsolaDevice } from './wsola.ts';
@@ -43,6 +44,7 @@ export interface Devices {
   pv: PvDevice;
   harmonic: HarmonicDevice;
   wsola: WsolaDevice;
+  psola: PsolaDevice;
 }
 
 export const loadDevices = async (): Promise<Devices> => ({
@@ -50,6 +52,7 @@ export const loadDevices = async (): Promise<Devices> => ({
   pv: await loadPvDevice(),
   harmonic: await loadHarmonicDevice(),
   wsola: await loadWsolaDevice(),
+  psola: await loadPsolaDevice(),
 });
 
 interface InputRequest {
@@ -289,6 +292,7 @@ export function gpuScoring(
   const pv = pvOn(remote('pv'));
   const harmonic = harmonicOn(remote('harmonic'));
   const wsola = wsolaOn(remote('wsola'));
+  const psola = psolaOn(remote('psola'));
   /** whisp and hnm track with SHS (PitchShifter.tracker): the bench's tracking hands every shift its input's track. */
   const tracked = (id: string, f0: F0Track | undefined): F0Track => {
     if (!f0) throw new Error(`${id} on the GPU takes its f0 track from the bench's tracking; none was passed`);
@@ -300,6 +304,7 @@ export function gpuScoring(
     'pv-formant': (x, sampleRate, semitones, f0) => pv(x, sampleRate, semitones, 'pv-formant', f0),
     pghi: (x, sampleRate, semitones, f0) => pv(x, sampleRate, semitones, 'pghi', f0),
     wsola,
+    psola: (x, sampleRate, semitones, f0) => psola(x, sampleRate, semitones, tracked('psola', f0)),
     whisp: (x, sampleRate, semitones, f0) => harmonic.whisp(x, sampleRate, semitones, tracked('whisp', f0)),
     hnm: (x, sampleRate, semitones, f0) => harmonic.hnm(x, sampleRate, semitones, tracked('hnm', f0)),
   };

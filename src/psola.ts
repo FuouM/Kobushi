@@ -321,6 +321,31 @@ function regularizeMarks(marks: PitchMarks, L: number): void {
 }
 
 /**
+ * One grain of the overlap-add: x around `src` (a window reaching `left`
+ * samples before it and `right` after, both > 0) times `gain`, added at
+ * `dst`. src and dst may lie between samples.
+ */
+export interface PsolaGrain {
+  src: number;
+  dst: number;
+  left: number;
+  right: number;
+  gain: number;
+}
+
+/**
+ * PSOLA's overlap-add, in order: the voiced grains (moved, resampled by
+ * `formant`), then the unvoiced ones (in place, weighted by 1 − the voiced
+ * grains' window sum).
+ */
+export interface PsolaGrains {
+  voiced: PsolaGrain[];
+  unvoiced: PsolaGrain[];
+  shape: WindowShape;
+  formant: number;
+}
+
+/**
  * TD-PSOLA pitch shift. `ratio` is a frequency ratio (2 = +12 semitones),
  * either constant or one value per input sample. Output length = input length.
  */
@@ -330,9 +355,14 @@ export function psolaShift(
   ratio: number | Float32Array,
   opts: PsolaOptions = {},
 ): Float32Array {
+  const grains = psolaGrains(x, sampleRate, ratio, opts);
+  return grains ? psolaRender(x, grains) : new Float32Array(x);
+}
+
+/** psolaShift's grains; null without pitch marks (the output is then the input). */
+export function psolaGrains(x: Float32Array, sampleRate: number, ratio: number | Float32Array, opts: PsolaOptions = {}): PsolaGrains | null {
   const L = x.length;
-  const y = new Float32Array(L);
-  if (L === 0) return y;
+  if (L === 0) return null;
   const hopU = Math.max(8, Math.round((opts.unvoicedHop ?? 0.005) * sampleRate));
   const track = opts.f0Track ?? trackF0(x, sampleRate);
   const f0s = f0PerSample(track, L);
@@ -344,10 +374,7 @@ export function psolaShift(
   const interpolate = opts.grainSelection === 'interpolate';
   const exact = opts.subSample ?? true;
   const frac = (i: number) => (exact ? (marks.fraction?.[i] ?? 0) : 0);
-  if (M === 0) {
-    y.set(x);
-    return y;
-  }
+  if (M === 0) return null;
 
   // Grain extents (left/right half-window lengths) per analysis mark.
   const left = new Float32Array(M);
@@ -368,8 +395,9 @@ export function psolaShift(
     return ratio[i];
   };
 
-  // Pass 1: lay out synthesis grains (voiced ones are added immediately).
-  const cov = new Float32Array(L); // window sum of voiced grains
+  // Pass 1: lay out the voiced synthesis grains.
+  const voiced: PsolaGrain[] = [];
+  const grain = (src: number, dst: number, i: number, gain: number) => voiced.push({ src, dst, left: left[i], right: right[i], gain });
   const uvSrc: number[] = [];
   let ts = marks.positions[0];
   let k = 0; // index of nearest analysis mark
@@ -385,11 +413,11 @@ export function psolaShift(
         const p1 = marks.positions[k0 + 1] + frac(k0 + 1);
         const t = Math.min(1, Math.max(0, (ts - p0) / Math.max(1, p1 - p0)));
         const dst = exact ? ts : Math.round(ts);
-        overlapAddGrain(x, y, p0, dst, left[k0], right[k0], cov, null, shape, formant, 1 - t);
-        overlapAddGrain(x, y, p1, dst, left[k0 + 1], right[k0 + 1], cov, null, shape, formant, t);
+        grain(p0, dst, k0, 1 - t);
+        grain(p1, dst, k0 + 1, t);
         ts += ((1 - t) * marks.period[k0] + t * marks.period[k0 + 1]) / r;
       } else {
-        overlapAddGrain(x, y, m + frac(k), exact ? ts : Math.round(ts), left[k], right[k], cov, null, shape, formant, 1);
+        grain(m + frac(k), exact ? ts : Math.round(ts), k, 1);
         ts += marks.period[k] / r;
       }
     } else {
@@ -402,10 +430,17 @@ export function psolaShift(
   // Pass 2: unvoiced grains fill in only where voiced grains leave room
   // (weight 1 − coverage), which cross-fades voiced/unvoiced boundaries and
   // avoids doubling a pulse that the voicing decision missed.
-  for (const i of uvSrc) {
-    const m = marks.positions[i];
-    overlapAddGrain(x, y, m, m, left[i], right[i], null, cov, shape, 1, 1);
-  }
+  const unvoiced = uvSrc.map((i) => ({ src: marks.positions[i], dst: marks.positions[i], left: left[i], right: right[i], gain: 1 }));
+  return { voiced, unvoiced, shape, formant };
+}
+
+/** The overlap-add of `grains` on x. */
+export function psolaRender(x: Float32Array, grains: PsolaGrains): Float32Array {
+  const y = new Float32Array(x.length);
+  const cov = new Float32Array(x.length); // window sum of voiced grains
+  const { shape, formant } = grains;
+  for (const g of grains.voiced) overlapAddGrain(x, y, g.src, g.dst, g.left, g.right, cov, null, shape, formant, g.gain);
+  for (const g of grains.unvoiced) overlapAddGrain(x, y, g.src, g.dst, g.left, g.right, null, cov, shape, 1, g.gain);
   return y;
 }
 
@@ -453,25 +488,25 @@ function overlapAddGrain(
   }
 }
 
-/** Taps of the grain interpolation: x[i − TAPS/2 + 1 .. i + TAPS/2] around position i + u. */
-const TAPS = 16;
+/** Taps of the grain interpolation: x[i − GRAIN_TAPS/2 + 1 .. i + GRAIN_TAPS/2] around position i + u. */
+export const GRAIN_TAPS = 16;
 /** Sub-sample steps of its table. */
-const PHASES = 256;
+export const GRAIN_PHASES = 256;
 let interpolator: Float64Array | undefined;
 
-/** Hann-windowed sinc, one row of TAPS per phase (each sums to 1). */
-function sincTable(): Float64Array {
+/** Hann-windowed sinc, one row of GRAIN_TAPS per phase (each sums to 1): GRAIN_PHASES + 1 rows, row p for u = p / GRAIN_PHASES. */
+export function sincTable(): Float64Array {
   if (interpolator) return interpolator;
-  const t = new Float64Array((PHASES + 1) * TAPS);
-  for (let p = 0; p <= PHASES; p++) {
+  const t = new Float64Array((GRAIN_PHASES + 1) * GRAIN_TAPS);
+  for (let p = 0; p <= GRAIN_PHASES; p++) {
     let sum = 0;
-    for (let q = 0; q < TAPS; q++) {
-      const d = q - (TAPS / 2 - 1) - p / PHASES;
-      const c = Math.abs(d) >= TAPS / 2 ? 0 : (d === 0 ? 1 : Math.sin(Math.PI * d) / (Math.PI * d)) * (0.5 + 0.5 * Math.cos((2 * Math.PI * d) / TAPS));
-      t[p * TAPS + q] = c;
+    for (let q = 0; q < GRAIN_TAPS; q++) {
+      const d = q - (GRAIN_TAPS / 2 - 1) - p / GRAIN_PHASES;
+      const c = Math.abs(d) >= GRAIN_TAPS / 2 ? 0 : (d === 0 ? 1 : Math.sin(Math.PI * d) / (Math.PI * d)) * (0.5 + 0.5 * Math.cos((2 * Math.PI * d) / GRAIN_TAPS));
+      t[p * GRAIN_TAPS + q] = c;
       sum += c;
     }
-    for (let q = 0; q < TAPS; q++) t[p * TAPS + q] /= sum;
+    for (let q = 0; q < GRAIN_TAPS; q++) t[p * GRAIN_TAPS + q] /= sum;
   }
   return (interpolator = t);
 }
@@ -498,12 +533,12 @@ function addFractionalGrain(
     const j = d - dst;
     const sp = src + j * formant;
     let i = Math.floor(sp);
-    let p = Math.round((sp - i) * PHASES) * TAPS;
+    let p = Math.round((sp - i) * GRAIN_PHASES) * GRAIN_TAPS;
     if (i < 0 || i >= L) continue;
-    i -= TAPS / 2 - 1;
+    i -= GRAIN_TAPS / 2 - 1;
     let v = 0;
-    if (i >= 0 && i + TAPS <= L) for (let q = 0; q < TAPS; q++) v += table[p++] * x[i + q];
-    else for (let q = 0; q < TAPS; q++) v += table[p++] * (x[i + q] ?? 0);
+    if (i >= 0 && i + GRAIN_TAPS <= L) for (let q = 0; q < GRAIN_TAPS; q++) v += table[p++] * x[i + q];
+    else for (let q = 0; q < GRAIN_TAPS; q++) v += table[p++] * (x[i + q] ?? 0);
     let w = gain * taper(shape, j < 0 ? (Math.PI * j) / lo : (Math.PI * j) / ro);
     if (covOut) covOut[d] += w;
     if (covIn) w *= Math.max(0, 1 - covIn[d]);
