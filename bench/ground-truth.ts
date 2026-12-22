@@ -79,6 +79,7 @@ export const WHISP_VARIANTS: { id: string; opts: PitchShiftOptions }[] = [
   { id: 'whisp phase=source-filter', opts: { method: 'whisp', whisp: { phase: 'source-filter' } } },
   { id: 'whisp warp=false', opts: { method: 'whisp', whisp: { warp: false } } },
   { id: 'whisp residual=pitch-sync', opts: { method: 'whisp', whisp: { residual: 'pitch-sync' } } },
+  { id: 'whisp residual=remodulate', opts: { method: 'whisp', whisp: { residual: 'remodulate' } } },
   { id: 'whisp refineF0=false', opts: { method: 'whisp', whisp: { refineF0: false } } },
   { id: 'whisp periods=4', opts: { method: 'whisp', whisp: { periods: 4 } } },
   { id: 'whisp sourceTilt=false', opts: { method: 'whisp', whisp: { sourceTilt: false } } },

@@ -122,10 +122,21 @@ export function shsTrack(candidates: ShsCandidate[][], levels: ArrayLike<number>
 }
 
 export function shsPitch(x: Float32Array, sampleRate: number, opts: ShsOptions = {}): F0Track {
-  return withArena((m) => track(m, x, sampleRate, opts));
+  const { candidates, levels, hop } = shsCandidates(x, sampleRate, opts);
+  return shsTrack(candidates, levels, hop, sampleRate, opts);
 }
 
-function track(m: Arena, x: Float32Array, sampleRate: number, opts: ShsOptions): F0Track {
+/** A candidate with its subharmonic sum relative to the frame's best (`v` is that times the periodicity). */
+export interface ShsScored extends ShsCandidate {
+  h: number;
+}
+
+/** Steps 1 to 4 without the path: every frame's candidates and its level (mean square). */
+export function shsCandidates(x: Float32Array, sampleRate: number, opts: ShsOptions = {}): { candidates: ShsScored[][]; levels: Float64Array; hop: number } {
+  return withArena((m) => candidatesIn(m, x, sampleRate, opts));
+}
+
+function candidatesIn(m: Arena, x: Float32Array, sampleRate: number, opts: ShsOptions): { candidates: ShsScored[][]; levels: Float64Array; hop: number } {
   const N = opts.subharmonics ?? 15;
   const h = opts.compression ?? 0.84;
   const grid = shsGrid(sampleRate, opts);
@@ -145,7 +156,7 @@ function track(m: Arena, x: Float32Array, sampleRate: number, opts: ShsOptions):
   const peaks = new Float64Array(half + 1);
   const H = new Float64Array(K);
   const levels = new Float64Array(nFrames);
-  const spectra: ShsCandidate[][] = [];
+  const candidates: ShsScored[][] = [];
 
   for (let fi = 0; fi < nFrames; fi++) {
     const centre = Math.round(((fi * hopOut) / sampleRate) * sr);
@@ -170,7 +181,7 @@ function track(m: Arena, x: Float32Array, sampleRate: number, opts: ShsOptions):
     }
     for (let b = 1; b < half; b++) mag[b] = 0.25 * peaks[b - 1] + 0.5 * peaks[b] + 0.25 * peaks[b + 1];
     const best = sum(mag, H);
-    const cands: ShsCandidate[] = [];
+    const cands: ShsScored[] = [];
     if (best > 0) {
       const frameStart = fi * hopOut - (corrLen >> 1);
       for (let k = kMin + 1; k < kMax; k++) {
@@ -179,14 +190,14 @@ function track(m: Arena, x: Float32Array, sampleRate: number, opts: ShsOptions):
           const d = den < 0 ? (0.5 * (H[k - 1] - H[k + 1])) / den : 0;
           const peak = H[k] - 0.25 * (H[k - 1] - H[k + 1]) * d;
           const f = Math.pow(2, sAt(k + d));
-          cands.push({ f, v: (peak / best) * periodicityAt(m, loaded, frameStart, corrLen, Math.round(sampleRate / f)) });
+          cands.push({ f, h: peak / best, v: (peak / best) * periodicityAt(m, loaded, frameStart, corrLen, Math.round(sampleRate / f)) });
         }
       }
     }
-    spectra.push(cands);
+    candidates.push(cands);
   }
 
-  return shsTrack(spectra, levels, hopOut, sampleRate, opts);
+  return { candidates, levels, hop: hopOut };
 }
 
 /**

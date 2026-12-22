@@ -93,6 +93,7 @@ describe('whisp', () => {
     { phase: 'source-filter' },
     { warp: false },
     { residual: 'pitch-sync' },
+    { residual: 'remodulate' },
     { refineF0: false },
     { periods: 4 },
     { loudnessCompensation: false },

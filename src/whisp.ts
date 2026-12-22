@@ -82,6 +82,7 @@
  *     ch. 13 (cepstrum, minimum phase), 2010.
  */
 
+import { remodulateBreath } from './breath.ts';
 import { getFFT, hann, nextPowerOfTwo, princArg } from './fft.ts';
 import { harmonicSum, type HarmonicFrame } from './oscillators.ts';
 import { SincReader } from './resample.ts';
@@ -114,8 +115,10 @@ export interface WhispOptions {
    * Residual handling. 'keep' (default): added back unchanged.
    * 'pitch-sync': re-timed with the new periods in voiced stretches, so
    * harmonic energy the model missed moves to the new pitch too.
+   * 'remodulate': the noise stays in place and only its pulsing at the
+   * glottal rate moves to the new pitch (breath.ts).
    */
-  residual?: 'pitch-sync' | 'keep';
+  residual?: 'pitch-sync' | 'keep' | 'remodulate';
   /**
    * Window, in pitch periods, for the harmonics' amplitudes and phases: 2, 4
    * or 8 (never longer than `periods`). The f0 refinement and the voicing
@@ -170,7 +173,7 @@ export interface Analysis {
 const EMPTY = new Float64Array(0);
 
 /** 4-point (cubic Lagrange) interpolation of x at fractional position t; 0 outside. */
-function cubicAt(x: Float32Array, t: number): number {
+export function cubicAt(x: Float32Array, t: number): number {
   const i = Math.floor(t);
   const u = t - i;
   const n = x.length;
@@ -186,7 +189,7 @@ function cubicAt(x: Float32Array, t: number): number {
 }
 
 /** Time (s, from the centre) at which the chirp phase reaches u periods. */
-function chirpTime(u: number, f0: number, alpha: number): number {
+export function chirpTime(u: number, f0: number, alpha: number): number {
   // f0·t + α·t²/2 = u, stable root.
   const disc = f0 * f0 + 2 * alpha * u;
   return (2 * u) / (f0 + Math.sqrt(Math.max(disc, 1e-6 * f0 * f0)));
@@ -633,6 +636,8 @@ export function whispShift(input: Float32Array, sampleRate: number, ratio: numbe
       resOut[s] = v * moved[s] + (1 - v) * res[s];
     }
   }
+
+  if (o.residual === 'remodulate') resOut = remodulateBreath(res, phi, phiS, active, sr);
 
   const out = new Float32Array(n);
   for (let s = 0; s < n; s++) out[s] = hNew[s] + resOut[s];
