@@ -45,6 +45,9 @@ instead; any F0Track is put on WORLD's 5 ms grid by `f0TrackToWorld`
 default: on the fixtures it is now both faster and slightly more accurate
 (`npm run bench:world-f0`).
 
+A seventh tracker, [FCPE](#fcpe-with-your-own-onnx-runtime), runs in an ONNX
+runtime you bring.
+
 Also exported: `trackF0` and the trackers (`yin`, `swiftF0`, `acPitch`,
 `shsPitch`, `harvest`), `decodeWav` / `encodeWav` / `toMono`, `synthVoice`,
 `resampleRate`, the per-method functions (`psolaShift`, `wsolaShift`, `pvShift`,
@@ -92,6 +95,37 @@ resamples each grain; pv-formant / pghi read the envelope at f/φ; lpc fits a
 new all-pole model to the model spectrum read at f/φ; signalsmith uses the
 library's formant factor; hnm, world and whisp read their envelopes at f/φ.
 
+### FCPE, with your own ONNX runtime
+
+FCPE (Luo et al. 2025) is a neural f0 tracker of 43 MB, too big to embed, so
+neither the model nor a runtime for it is part of the package. Export it once
+from the MIT-licensed `torchfcpe` package, load it with onnxruntime-node or
+onnxruntime-web, and pass the track on:
+
+```sh
+pip install torchfcpe torch onnx onnxruntime
+python scripts/export-fcpe.py .scratch/models/fcpe.onnx
+```
+
+```ts
+import * as ort from 'onnxruntime-node';
+import { fcpe, ortRunner, pitchShift } from 'kobushi';
+
+const session = await ort.InferenceSession.create('fcpe.onnx');
+const f0 = await fcpe(input, 44100, ortRunner(ort, session));
+const out = pitchShift(input, 44100, +5, { method: 'whisp', f0 });
+```
+
+`ortRunner` wraps an ONNX Runtime session; any function that maps named
+float32 tensors to named float32 tensors (`ModelRunner`) will do. On the
+fixture's sung take the pitch is within 0.002 cents of the Python package's,
+with the same voicing in every frame. It takes 10 ms frames (SwiftF0: 16 ms)
+and about 32 ms per second of audio on one CPU thread (SwiftF0 in the built-in
+interpreter: 140). It is not more accurate than SwiftF0 on the synthetic
+clips, and [SwiftF0's author's benchmark](https://github.com/lars76/pitch-benchmark)
+ranks it lower (F1 0.728 against 0.781). `bench/f0.ts --fcpe <file>` adds it
+to the tracker benchmark.
+
 ## CLI
 
 ```sh
@@ -130,7 +164,8 @@ test/      node:test suites + shared signals and measurements; fixtures/ holds t
 bench/     benchmark harnesses (corpus suite, real-voice retune, ground truth, f0) and scoring;
            corpora/ fetches and prepares the public corpora, baselines/ holds saved suite medians
 scripts/   bake-midi.ts: MIDI melody → note list JSON, aligned to a sung take;
-           embed-model.ts: ONNX model → base64 module (src/swiftf0-model.ts)
+           embed-model.ts: ONNX model → base64 module (src/swiftf0-model.ts);
+           export-fcpe.py: the FCPE model as ONNX
 demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 ```
 
@@ -156,6 +191,7 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 | `world/` | Port of WORLD (BSD-3): Harvest f0, CheapTrick envelope, D4C aperiodicity, synthesis; `shift.ts` multiplies f0 by the ratio and resynthesises | Morise 2015, 2016, 2017; Morise et al. 2016 |
 | `f0.ts` | `trackF0(x, sr, method)`: one entry point for all trackers; `DEFAULT_F0` (SHS) | — |
 | `swiftf0.ts`, `onnx-*.ts`, `swiftf0-model.ts` | SwiftF0 (MIT model, embedded): 16 kHz resampling, windowed inference, reference post-processing; a minimal ONNX protobuf reader and interpreter that runs it (matches onnxruntime within 0.02 cents) | Nieradzik 2025 |
+| `fcpe.ts`, `mel.ts`, `neural.ts` | FCPE (MIT) in the caller's ONNX runtime: log-mel spectrogram (librosa's Slaney filters), decoding, and the interface to the runtime | Luo et al. 2025; Slaney 1998 |
 | `ac-pitch.ts`, `f0-path.ts` | Autocorrelation pitch: window-corrected normalised autocorrelation, candidate strengths, Viterbi path with octave-jump and voicing costs (Praat's "To Pitch (ac)" design; default ceiling 600 Hz as in Praat) | Boersma 1993 |
 | `shs.ts` | Subharmonic summation on a 48-points-per-octave log spectrum (15 subharmonics, h = 0.84), candidates weighted by a time-domain periodicity check (not in Hermes; SHS alone calls noise voiced), Viterbi path | Hermes 1988 |
 | `contrast.ts` | Warped harmonic contrast: SHS's candidates re-scored by the energy on the harmonics against the energy between them, on frames warped along the glide; Viterbi path | New here; see [below](#other-new-algorithms) |
@@ -875,6 +911,8 @@ that reads and writes WAV, with placeholders `{in}`, `{out}`, `{st}`,
 * G. Degottex, D. Erro, "A uniform phase representation for the harmonic model in speech synthesis applications," *EURASIP J. Audio, Speech, and Music Processing* 2014:38.
 * A. V. Oppenheim, R. W. Schafer, *Discrete-Time Signal Processing*, 3rd ed., Pearson, 2010 (ch. 13, cepstrum and minimum phase).
 * L. Nieradzik, SwiftF0, https://github.com/lars76/swift-f0, 2025.
+* Y. Luo, R. Zhang, L.-C. Liu, T. Li, H. Liu, "FCPE: A fast context-based pitch estimation model," arXiv:2509.15140, 2025.
+* M. Slaney, "Auditory Toolbox, version 2," Interval Research Corp., Tech. Rep. 1998-010.
 * P. Boersma, "Accurate short-term analysis of the fundamental frequency and the harmonics-to-noise ratio of a sampled sound," *IFA Proceedings* 17:97–110, 1993.
 * D. J. Hermes, "Measurement of pitch by subharmonic summation," *J. Acoust. Soc. Am.* 83(1):257–264, 1988.
 * R. M. Bittner, K. Pasalo, J. J. Bosch, G. Meseguer-Brocal, D. Rubinstein, "vocadito: A dataset of solo vocals with f0, note, and lyric annotations," 2021.
