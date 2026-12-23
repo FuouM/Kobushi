@@ -97,10 +97,6 @@
   [data-layout^="mobile"] .kb-footer {
     order: 1;
   }
-  /* Components set display: flex/grid, which would override the hidden attribute. */
-  .kb-main [hidden] {
-    display: none;
-  }
   .kb-main.kb-dragging {
     outline: 2px dashed var(--sys-accent);
     outline-offset: 4px;
@@ -132,7 +128,7 @@
   .kb-info {
     overflow-wrap: anywhere;
   }
-  /* Choice list + details side by side when the sidebar is wide enough (TODO(soulwindow): list primitive). */
+  /* List box + details side by side when the sidebar is wide enough. */
   .kb-choice {
     display: grid;
     grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
@@ -144,46 +140,15 @@
       grid-template-columns: minmax(0, 1fr);
     }
   }
-  .kb-choice-list {
-    display: flex;
-    flex-direction: column;
-    border: 1px solid var(--sys-border-medium);
-    background: var(--sys-control-bg);
-    color: var(--sys-control-text);
-    outline: none;
-  }
-  .kb-choice-list:focus-visible {
-    outline: 2px solid var(--sys-border-focus);
-    outline-offset: 1px;
-  }
-  .kb-choice-option {
-    display: flex;
+  /* A long name puts its tag on a second line instead of being cut off. */
+  .kb-choice-list .sw-list-item {
     flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: space-between;
     column-gap: var(--sw-space-3, 8px);
-    padding: 3px var(--sw-space-3, 8px);
-    cursor: pointer;
-    line-height: 1.3;
   }
-  .kb-choice-name {
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
-  .kb-choice-option:hover {
-    background: var(--sys-hover-bg);
-  }
-  .kb-choice-option[aria-selected='true'] {
-    background: var(--sys-highlight-bg);
-    color: var(--sys-highlight-text);
-  }
-  .kb-choice-tag {
-    font-size: 0.85em;
-    color: var(--sys-text-muted);
-  }
-  .kb-choice-option[aria-selected='true'] .kb-choice-tag {
-    color: inherit;
-    opacity: 0.85;
+  .kb-choice-list .sw-list-label {
+    flex: 1 1 auto;
+    min-width: min-content;
+    white-space: normal;
   }
   .kb-choice-info {
     border: 1px solid var(--sys-border-light);
@@ -196,18 +161,6 @@
   }
   .kb-choice-info p {
     margin: 4px 0 6px;
-  }
-  .kb-choice-info dl {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    gap: 2px var(--sw-space-3, 8px);
-    margin: 0;
-  }
-  .kb-choice-info dt {
-    color: var(--sys-text-muted);
-  }
-  .kb-choice-info dd {
-    margin: 0;
   }
   .ds-settings-row-control {
     min-width: 0;

@@ -1,8 +1,6 @@
-/**
- * Single-choice list (ARIA listbox) with a details panel for the selected item.
- * TODO(soulwindow): no list primitive upstream yet; move this up when one exists.
- */
+/** SoulWindow's list box with a details panel for the selected item. */
 
+import { factList, listBox } from 'soulwindow/vanilla';
 import type { AlgorithmInfo } from './algorithms.ts';
 
 export interface ChoiceList<T extends string> {
@@ -18,77 +16,36 @@ export function choiceList<T extends string>(opts: {
   onChange: (value: T) => void;
 }): ChoiceList<T> {
   let value = opts.value;
-  const list = document.createElement('div');
-  list.className = 'kb-choice-list';
-  list.setAttribute('role', 'listbox');
-  list.setAttribute('aria-label', opts.ariaLabel);
-  list.tabIndex = 0;
 
+  const title = document.createElement('div');
+  title.className = 'kb-choice-title';
+  const summary = document.createElement('p');
+  const facts = factList({});
   const details = document.createElement('div');
   details.className = 'kb-choice-info';
   details.setAttribute('aria-live', 'polite');
-
-  const options = opts.items.map((item) => {
-    const o = document.createElement('div');
-    o.className = 'kb-choice-option';
-    o.setAttribute('role', 'option');
-    o.id = `kb-choice-${opts.ariaLabel.replace(/\W+/g, '-')}-${item}`;
-    const name = document.createElement('span');
-    name.className = 'kb-choice-name';
-    name.textContent = opts.info[item].label;
-    const tag = document.createElement('span');
-    tag.className = 'kb-choice-tag';
-    tag.textContent = opts.info[item].tag;
-    o.append(name, tag);
-    o.addEventListener('click', () => select(item, true));
-    list.append(o);
-    return o;
-  });
+  details.append(title, summary, facts);
 
   function renderDetails(): void {
     const i = opts.info[value];
-    const row = (k: string, v: string) => {
-      const dt = document.createElement('dt');
-      dt.textContent = k;
-      const dd = document.createElement('dd');
-      dd.textContent = v;
-      return [dt, dd];
-    };
-    const title = document.createElement('div');
-    title.className = 'kb-choice-title';
     title.textContent = i.label;
-    const summary = document.createElement('p');
     summary.textContent = i.summary;
-    const dl = document.createElement('dl');
-    dl.append(...row('Good at', i.pros), ...row('Weak at', i.cons), ...i.stats.flatMap(([k, v]) => row(k, v)), ...row('Source', i.source));
-    details.replaceChildren(title, summary, dl);
+    facts.setItems([['Good at', i.pros], ['Weak at', i.cons], ...i.stats, ['Source', i.source]]);
   }
 
-  function select(item: T, notify: boolean): void {
-    const changed = item !== value;
-    value = item;
-    opts.items.forEach((it, k) => options[k].setAttribute('aria-selected', String(it === value)));
-    const cur = options[opts.items.indexOf(value)];
-    list.setAttribute('aria-activedescendant', cur.id);
-    if (notify) cur.scrollIntoView({ block: 'nearest' });
-    renderDetails();
-    if (notify && changed) opts.onChange(value);
-  }
-
-  list.addEventListener('keydown', (ev) => {
-    const k = opts.items.indexOf(value);
-    const next =
-      ev.key === 'ArrowDown' ? Math.min(opts.items.length - 1, k + 1)
-      : ev.key === 'ArrowUp' ? Math.max(0, k - 1)
-      : ev.key === 'Home' ? 0
-      : ev.key === 'End' ? opts.items.length - 1
-      : -1;
-    if (next < 0) return;
-    ev.preventDefault();
-    select(opts.items[next], true);
+  const list = listBox<T>({
+    ariaLabel: opts.ariaLabel,
+    class: 'kb-choice-list',
+    items: opts.items.map((item) => ({ value: item, label: opts.info[item].label, meta: opts.info[item].tag })),
+    value,
+    onSelect: (item) => {
+      value = item;
+      renderDetails();
+      opts.onChange(item);
+    },
   });
 
-  select(value, false);
+  renderDetails();
   const el = document.createElement('div');
   el.className = 'kb-choice';
   el.append(list, details);
