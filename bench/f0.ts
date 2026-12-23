@@ -27,6 +27,10 @@
  *
  *   node --experimental-strip-types --no-warnings bench/f0.ts \
  *     [--trackers yin,swiftf0,...] [--vocadito <dir>] [--limit N] [--fmin 60] [--fmax 800]
+ *     [--fcpe .scratch/models/fcpe.onnx]
+ *
+ * --fcpe adds FCPE (src/fcpe.ts), run by onnxruntime-node on the CPU with one
+ * thread; scripts/export-fcpe.py writes the file.
  */
 
 import { readdirSync } from 'node:fs';
@@ -34,6 +38,8 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { synthVoice, type F0Track } from '../src/index.ts';
 import { trackF0, F0_METHODS, type F0Method, type F0Options } from '../src/f0.ts';
+import { fcpe } from '../src/fcpe.ts';
+import { ortRunner, type ModelRunner } from '../src/neural.ts';
 import { loadRetuneFixture, targetF0 } from './retune.ts';
 import { readVocadito } from './corpora/vocadito.ts';
 
@@ -153,20 +159,37 @@ export function vocaditoClips(dir: string, limit = Infinity): F0Clip[] {
   return ids.map((id) => ({ id: `vocadito-${id}`, ...readVocadito(dir, id), voicingKnown: true }));
 }
 
+const noCounts = (): F0Counts => ({ voicedRef: 0, withinPitch: 0, withinChroma: 0, cents: [], frames: 0, vuvErrors: 0, seconds: 0, ms: 0 });
+
+function addTrack(total: F0Counts, clip: F0Clip, track: F0Track, ms: number): void {
+  total.ms += ms;
+  total.seconds += clip.signal.length / clip.sampleRate;
+  const c = scoreTrack(clip, track);
+  total.voicedRef += c.voicedRef;
+  total.withinPitch += c.withinPitch;
+  total.withinChroma += c.withinChroma;
+  for (const x of c.cents) total.cents.push(x);
+  total.frames += c.frames;
+  total.vuvErrors += c.vuvErrors;
+}
+
 export function runTracker(clips: F0Clip[], method: F0Method, opts: F0Options): F0Counts {
-  const total: F0Counts = { voicedRef: 0, withinPitch: 0, withinChroma: 0, cents: [], frames: 0, vuvErrors: 0, seconds: 0, ms: 0 };
+  const total = noCounts();
   for (const clip of clips) {
     const t0 = performance.now();
     const track = trackF0(clip.signal, clip.sampleRate, method, opts);
-    total.ms += performance.now() - t0;
-    total.seconds += clip.signal.length / clip.sampleRate;
-    const c = scoreTrack(clip, track);
-    total.voicedRef += c.voicedRef;
-    total.withinPitch += c.withinPitch;
-    total.withinChroma += c.withinChroma;
-    for (const x of c.cents) total.cents.push(x);
-    total.frames += c.frames;
-    total.vuvErrors += c.vuvErrors;
+    addTrack(total, clip, track, performance.now() - t0);
+  }
+  return total;
+}
+
+/** The same for a tracker that runs an external model. */
+export async function runModelTracker(clips: F0Clip[], track: (clip: F0Clip) => Promise<F0Track>): Promise<F0Counts> {
+  const total = noCounts();
+  for (const clip of clips) {
+    const t0 = performance.now();
+    const result = await track(clip);
+    addTrack(total, clip, result, performance.now() - t0);
   }
   return total;
 }
@@ -187,7 +210,12 @@ function arg(argv: string[], name: string): string | undefined {
   return i >= 0 ? argv[i + 1] : undefined;
 }
 
-function main(): void {
+async function loadModel(path: string): Promise<ModelRunner> {
+  const ort = await import('onnxruntime-node');
+  return ortRunner(ort, await ort.InferenceSession.create(path, { intraOpNumThreads: 1 }));
+}
+
+async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const wanted = arg(argv, 'trackers')?.split(',');
   const methods = F0_METHODS.filter((m) => !wanted || wanted.includes(m));
@@ -201,11 +229,15 @@ function main(): void {
 
   const head = ['set', 'tracker', 'RPA %', 'RCA %', 'cents', 'V/UV %', 'ms/s'];
   const lines = [`| ${head.join(' | ')} |`, `|${head.map(() => '---').join('|')}|`];
+  const fcpePath = arg(argv, 'fcpe');
+  const runFcpe = fcpePath ? await loadModel(fcpePath) : undefined;
   for (const set of sets) {
-    for (const m of methods) {
-      const s = summarise(runTracker(set.clips, m, opts));
+    const scores: [string, F0Counts][] = methods.map((m) => [m, runTracker(set.clips, m, opts)]);
+    if (runFcpe) scores.push(['fcpe', await runModelTracker(set.clips, (c) => fcpe(c.signal, c.sampleRate, runFcpe, opts))]);
+    for (const [id, counts] of scores) {
+      const s = summarise(counts);
       lines.push(
-        `| ${set.id} | ${m} | ${s.rpa.toFixed(1)} | ${s.rca.toFixed(1)} | ${s.cents.toFixed(1)} | ` +
+        `| ${set.id} | ${id} | ${s.rpa.toFixed(1)} | ${s.rca.toFixed(1)} | ${s.cents.toFixed(1)} | ` +
           `${Number.isNaN(s.vuv) ? '-' : s.vuv.toFixed(1)} | ${s.msPerSec.toFixed(0)} |`,
       );
     }
@@ -213,4 +245,4 @@ function main(): void {
   console.log(lines.join('\n'));
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
