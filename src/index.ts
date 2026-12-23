@@ -47,6 +47,8 @@ export type { F0Method, F0Options } from './f0.ts';
 export { swiftF0 } from './swiftf0.ts';
 export { fcpe, FCPE_MEL } from './fcpe.ts';
 export type { FcpeOptions, FcpeTrack } from './fcpe.ts';
+export { nsfHifiganShift, NSF_HIFIGAN_MEL } from './nsf-hifigan.ts';
+export type { NsfHifiganOptions } from './nsf-hifigan.ts';
 export { ortRunner } from './neural.ts';
 export type { ModelRunner, ModelTensor, OrtModule, OrtSession } from './neural.ts';
 export { logMel, melFilterbank } from './mel.ts';
