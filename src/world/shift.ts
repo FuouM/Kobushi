@@ -43,7 +43,7 @@ export interface WorldOptions {
 }
 
 /** Envelope (bins 0..half) read at bin b/factor, linear interpolation, held at the top. */
-function warpEnvelope(sp: Float64Array, factor: number): Float64Array {
+export function warpEnvelope(sp: Float64Array, factor: number): Float64Array {
   const n = sp.length;
   const out = new Float64Array(n);
   for (let b = 0; b < n; b++) {

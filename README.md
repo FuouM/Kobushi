@@ -163,6 +163,37 @@ In a passage with no such frame within 6 s, a cut lands in a voiced sound,
 where the harmonics' phases jump. On two CPU cores the network takes 0.6–1.1 s
 per second of audio.
 
+### SiFi-GAN, WORLD with a neural synthesis
+
+`sifiGanShift` is the WORLD shift with SiFi-GAN (Yoneyama et al. 2023) in
+place of WORLD's synthesis: Harvest f0 × ratio, CheapTrick envelope, D4C
+aperiodicity, network. It works at 24 kHz, so nothing above 12 kHz survives.
+
+```sh
+git clone --depth 1 https://github.com/chomeyama/SiFiGAN .scratch/SiFiGAN
+pip install torch torchaudio h5py joblib scikit-learn onnx onnxruntime
+python scripts/export-sifigan.py --checkpoint <…steps.pkl> --stats <….joblib> --out sifigan.onnx
+```
+
+```ts
+const session = await ort.InferenceSession.create('sifigan.onnx');
+const out = await sifiGanShift(input, 44100, 2 ** (5 / 12), ortRunner(ort, session));
+// options: f0Track, harvest (search range), formantShift (0.5–2), maxFrames (piece length)
+```
+
+**Licence.** The [model's code](https://github.com/chomeyama/SiFiGAN) is MIT.
+Its README links a model trained on speech and singing (LibriTTS-R and
+NUS-48E) without saying what licence the weights have; ask its author before
+shipping them. Kobushi neither contains nor downloads them. The checkpoint and
+its statistics are Python pickles: loading one can run code, so only export
+files you trust.
+
+**Checked:** on 5 s of the fixture's sung take, the features against pyworld
+and pysptk (largest difference 1e-6) and the output against the original
+network with random weights (129 dB signal-to-difference ratio). **Not
+checked:** the sound of the trained weights. On two CPU cores the shift takes
+0.8 s per second of audio.
+
 ## CLI
 
 ```sh
@@ -202,7 +233,7 @@ bench/     benchmark harnesses (corpus suite, real-voice retune, ground truth, f
            corpora/ fetches and prepares the public corpora, baselines/ holds saved suite medians
 scripts/   bake-midi.ts: MIDI melody → note list JSON, aligned to a sung take;
            embed-model.ts: ONNX model → base64 module (src/swiftf0-model.ts);
-           export-fcpe.py: the FCPE model as ONNX
+           export-fcpe.py, export-sifigan.py: these models as ONNX
 demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 ```
 
@@ -230,6 +261,7 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 | `swiftf0.ts`, `onnx-*.ts`, `swiftf0-model.ts` | SwiftF0 (MIT model, embedded): 16 kHz resampling, windowed inference, reference post-processing; a minimal ONNX protobuf reader and interpreter that runs it (matches onnxruntime within 0.02 cents) | Nieradzik 2025 |
 | `fcpe.ts`, `mel.ts`, `neural.ts` | FCPE (MIT) in the caller's ONNX runtime: log-mel spectrogram (librosa's Slaney filters), decoding, and the interface to the runtime | Luo et al. 2025; Slaney 1998 |
 | `nsf-hifigan.ts`, `vocode.ts` | Neural vocoder shift in the caller's ONNX runtime: spectrogram, continuous f0 × ratio, NSF-HiFiGAN, pieces cross-faded | Kong et al. 2020; OpenVPI |
+| `sifigan.ts` | WORLD analysis, mel-cepstrum (SPTK's `freqt`), SiFi-GAN in the caller's ONNX runtime | Yoneyama et al. 2023; Tokuda et al. 1994 |
 | `ac-pitch.ts`, `f0-path.ts` | Autocorrelation pitch: window-corrected normalised autocorrelation, candidate strengths, Viterbi path with octave-jump and voicing costs (Praat's "To Pitch (ac)" design; default ceiling 600 Hz as in Praat) | Boersma 1993 |
 | `shs.ts` | Subharmonic summation on a 48-points-per-octave log spectrum (15 subharmonics, h = 0.84), candidates weighted by a time-domain periodicity check (not in Hermes; SHS alone calls noise voiced), Viterbi path | Hermes 1988 |
 | `contrast.ts` | Warped harmonic contrast: SHS's candidates re-scored by the energy on the harmonics against the energy between them, on frames warped along the glide; Viterbi path | New here; see [below](#other-new-algorithms) |
@@ -951,6 +983,8 @@ that reads and writes WAV, with placeholders `{in}`, `{out}`, `{st}`,
 * L. Nieradzik, SwiftF0, https://github.com/lars76/swift-f0, 2025.
 * Y. Luo, R. Zhang, L.-C. Liu, T. Li, H. Liu, "FCPE: A fast context-based pitch estimation model," arXiv:2509.15140, 2025.
 * J. Kong, J. Kim, J. Bae, "HiFi-GAN: Generative adversarial networks for efficient and high fidelity speech synthesis," *NeurIPS* 2020 (arXiv:2010.05646).
+* R. Yoneyama, Y.-C. Wu, T. Toda, "Source-Filter HiFi-GAN: Fast and pitch controllable high-fidelity neural vocoder," *Proc. IEEE ICASSP* 2023 (arXiv:2210.15533).
+* K. Tokuda, T. Kobayashi, T. Masuko, S. Imai, "Mel-generalized cepstral analysis: a unified approach to speech spectral estimation," *Proc. ICSLP* 1994.
 * M. Slaney, "Auditory Toolbox, version 2," Interval Research Corp., Tech. Rep. 1998-010.
 * P. Boersma, "Accurate short-term analysis of the fundamental frequency and the harmonics-to-noise ratio of a sampled sound," *IFA Proceedings* 17:97–110, 1993.
 * D. J. Hermes, "Measurement of pitch by subharmonic summation," *J. Acoust. Soc. Am.* 83(1):257–264, 1988.
