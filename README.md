@@ -1,7 +1,7 @@
 # Kobushi
 
 Voice pitch shifting with the classic (non-neural) algorithms, in dependency-free
-TypeScript: TD-PSOLA, WSOLA, phase vocoder (identity-locked or PGHI phases, with
+TypeScript (and neural ones, if you [bring the model](#nsf-hifigan-a-neural-singing-vocoder)): TD-PSOLA, WSOLA, phase vocoder (identity-locked or PGHI phases, with
 or without formant correction), LPC, harmonic + noise model, ports of the
 Signalsmith Stretch and WORLD vocoders, and WHiSP, a harmonic method designed
 for this library (see [WHiSP](#whisp-a-new-method)). Six f0 trackers: YIN, SwiftF0 (neural,
@@ -126,6 +126,43 @@ clips, and [SwiftF0's author's benchmark](https://github.com/lars76/pitch-benchm
 ranks it lower (F1 0.728 against 0.781). `bench/f0.ts --fcpe <file>` adds it
 to the tracker benchmark.
 
+### NSF-HiFiGAN, a neural singing vocoder
+
+`nsfHifiganShift` regenerates the voice with OpenVPI's NSF-HiFiGAN: the
+input's log-mel spectrogram, its f0 times the ratio, and the model makes a new
+waveform. Like FCPE it runs in the ONNX runtime you bring:
+
+```ts
+const session = await ort.InferenceSession.create('pc_nsf_hifigan.onnx');
+const out = await nsfHifiganShift(input, 44100, 2 ** (5 / 12), ortRunner(ort, session));
+// options: f0Track, formantShift (0.5–2), maxFrames (piece length), mel (other spectrogram settings)
+```
+
+**Licence.** The code here is MIT, and so is the
+[model's code](https://github.com/openvpi/SingingVocoders). OpenVPI's trained
+weights are [CC BY-NC-SA 4.0](https://openvpi.github.io/vocoders/#license):
+Kobushi neither contains nor downloads them. Their page allows integration
+into applications and commercial music made with them, but asks for
+attribution and, in commercial products, for a notice before purchase. Models
+you train yourself are yours.
+
+**Model.** An ONNX file as DiffSinger's exporter writes it: `mel`
+[1, frames, 128] (natural log, 44.1 kHz, FFT 2048, hop 512, 40–16000 Hz) and
+`f0` [1, frames] in, `waveform` out. Use a *pitch-controllable* one
+(PC-NSF-HiFiGAN, 2025.02 or later); the earlier ones expect the spectrogram
+and the f0 to agree.
+
+**Checked:** spectrogram, f0 timing and output against OpenVPI's own code with
+the published architecture and random weights: 120 dB signal-to-difference
+ratio, and spectrograms within 0.0003 with and without formant shift. **Not
+checked:** the sound of the trained weights, or how they compare on the
+benchmarks below. To score them, see `bench/neural.ts`.
+
+Signals over 12 s are cut at quiet unvoiced frames and the pieces cross-faded.
+In a passage with no such frame within 6 s, a cut lands in a voiced sound,
+where the harmonics' phases jump. On two CPU cores the network takes 0.6–1.1 s
+per second of audio.
+
 ## CLI
 
 ```sh
@@ -192,6 +229,7 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 | `f0.ts` | `trackF0(x, sr, method)`: one entry point for all trackers; `DEFAULT_F0` (SHS) | — |
 | `swiftf0.ts`, `onnx-*.ts`, `swiftf0-model.ts` | SwiftF0 (MIT model, embedded): 16 kHz resampling, windowed inference, reference post-processing; a minimal ONNX protobuf reader and interpreter that runs it (matches onnxruntime within 0.02 cents) | Nieradzik 2025 |
 | `fcpe.ts`, `mel.ts`, `neural.ts` | FCPE (MIT) in the caller's ONNX runtime: log-mel spectrogram (librosa's Slaney filters), decoding, and the interface to the runtime | Luo et al. 2025; Slaney 1998 |
+| `nsf-hifigan.ts`, `vocode.ts` | Neural vocoder shift in the caller's ONNX runtime: spectrogram, continuous f0 × ratio, NSF-HiFiGAN, pieces cross-faded | Kong et al. 2020; OpenVPI |
 | `ac-pitch.ts`, `f0-path.ts` | Autocorrelation pitch: window-corrected normalised autocorrelation, candidate strengths, Viterbi path with octave-jump and voicing costs (Praat's "To Pitch (ac)" design; default ceiling 600 Hz as in Praat) | Boersma 1993 |
 | `shs.ts` | Subharmonic summation on a 48-points-per-octave log spectrum (15 subharmonics, h = 0.84), candidates weighted by a time-domain periodicity check (not in Hermes; SHS alone calls noise voiced), Viterbi path | Hermes 1988 |
 | `contrast.ts` | Warped harmonic contrast: SHS's candidates re-scored by the energy on the harmonics against the energy between them, on frames warped along the glide; Viterbi path | New here; see [below](#other-new-algorithms) |
@@ -912,6 +950,7 @@ that reads and writes WAV, with placeholders `{in}`, `{out}`, `{st}`,
 * A. V. Oppenheim, R. W. Schafer, *Discrete-Time Signal Processing*, 3rd ed., Pearson, 2010 (ch. 13, cepstrum and minimum phase).
 * L. Nieradzik, SwiftF0, https://github.com/lars76/swift-f0, 2025.
 * Y. Luo, R. Zhang, L.-C. Liu, T. Li, H. Liu, "FCPE: A fast context-based pitch estimation model," arXiv:2509.15140, 2025.
+* J. Kong, J. Kim, J. Bae, "HiFi-GAN: Generative adversarial networks for efficient and high fidelity speech synthesis," *NeurIPS* 2020 (arXiv:2010.05646).
 * M. Slaney, "Auditory Toolbox, version 2," Interval Research Corp., Tech. Rep. 1998-010.
 * P. Boersma, "Accurate short-term analysis of the fundamental frequency and the harmonics-to-noise ratio of a sampled sound," *IFA Proceedings* 17:97–110, 1993.
 * D. J. Hermes, "Measurement of pitch by subharmonic summation," *J. Acoust. Soc. Am.* 83(1):257–264, 1988.
