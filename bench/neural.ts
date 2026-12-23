@@ -2,7 +2,7 @@
  * bench/neural.ts — one WAV through a neural shifter with onnxruntime-node, so
  * that `bench/run.ts --external` can score it next to the built-in methods:
  *
- *   node --experimental-strip-types --no-warnings bench/neural.ts nsf-hifigan model.onnx in.wav out.wav <semitones>
+ *   node --experimental-strip-types --no-warnings bench/neural.ts <nsf-hifigan|sifigan> model.onnx in.wav out.wav <semitones>
  *
  *   [{"id": "pc-nsf-hifigan", "license": "CC BY-NC-SA 4.0 (weights)", "preservesFormants": true,
  *     "command": ["node", "--experimental-strip-types", "--no-warnings", "bench/neural.ts",
@@ -14,10 +14,11 @@
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import * as ort from 'onnxruntime-node';
-import { decodeWav, encodeWav, nsfHifiganShift, ortRunner, semitonesToRatio, toMono, type ModelRunner } from '../src/index.ts';
+import { decodeWav, encodeWav, nsfHifiganShift, ortRunner, semitonesToRatio, sifiGanShift, toMono, type ModelRunner } from '../src/index.ts';
 
 const SHIFTERS: Record<string, (x: Float32Array, sampleRate: number, ratio: number, run: ModelRunner) => Promise<Float32Array>> = {
   'nsf-hifigan': nsfHifiganShift,
+  sifigan: sifiGanShift,
 };
 
 const [name, model, inPath, outPath, st] = process.argv.slice(2);
