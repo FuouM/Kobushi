@@ -9,7 +9,7 @@
   },
   "dependencies": {
     "bootstrap-icons": "^1.13.2",
-    "soulwindow": "github:FuouM/soulwindow#v1.1.0"
+    "soulwindow": "github:FuouM/soulwindow#v1.2.0"
   },
   "devDependencies": {
     "typescript": "^7.0.2",
