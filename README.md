@@ -194,6 +194,37 @@ network with random weights (129 dB signal-to-difference ratio). **Not
 checked:** the sound of the trained weights. On two CPU cores the shift takes
 0.8 s per second of audio.
 
+### Repair, a network that cleans up a shift
+
+`repairShift` shifts with a built-in method, cleans the spectrogram with a
+network trained on that kind of damage, and renders it with NSF-HiFiGAN. The
+training needs only clean recordings: `roundTrip` shifts them away and back,
+so the pitch and the length stay and only the artefacts are new. The idea is
+from [arXiv:2601.10345](https://arxiv.org/abs/2601.10345); that paper uses a
+diffusion model, this is a small convolutional network.
+
+```sh
+node --experimental-strip-types --no-warnings scripts/make-repair-pairs.ts <folder of dry voice WAVs> .scratch/repair-pairs
+pip install torch numpy onnx onnxruntime
+python scripts/train-repair.py .scratch/repair-pairs .scratch/models/repair.onnx
+```
+
+```ts
+const load = async (file: string) => ortRunner(ort, await ort.InferenceSession.create(file));
+const models = { repair: await load('repair.onnx'), vocoder: await load('pc_nsf_hifigan.onnx') };
+const out = await repairShift(input, 44100, +5, models, { shift: { method: 'world' } });
+```
+
+To score it, give `bench/neural.ts` the name `repair` and both files,
+`repair.onnx,pc_nsf_hifigan.onnx`.
+
+**Checked:** the round trip's pitch and length, and that a network trained for
+60 steps on the fixture runs in the shift. **Not checked:** the sound. No
+network ships with Kobushi, and none has been trained on real data yet.
+
+**Limits.** A pair holds the damage of two shifts, a real shift only of one, so
+the network may correct too much. Its L1 loss smooths the spectrogram a little.
+
 ## CLI
 
 ```sh
@@ -233,7 +264,8 @@ bench/     benchmark harnesses (corpus suite, real-voice retune, ground truth, f
            corpora/ fetches and prepares the public corpora, baselines/ holds saved suite medians
 scripts/   bake-midi.ts: MIDI melody → note list JSON, aligned to a sung take;
            embed-model.ts: ONNX model → base64 module (src/swiftf0-model.ts);
-           export-fcpe.py, export-sifigan.py: these models as ONNX
+           export-fcpe.py, export-sifigan.py: these models as ONNX;
+           make-repair-pairs.ts, train-repair.py: training pairs and network of `repairShift`
 demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 ```
 
@@ -261,6 +293,7 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 | `swiftf0.ts`, `onnx-*.ts`, `swiftf0-model.ts` | SwiftF0 (MIT model, embedded): 16 kHz resampling, windowed inference, reference post-processing; a minimal ONNX protobuf reader and interpreter that runs it (matches onnxruntime within 0.02 cents) | Nieradzik 2025 |
 | `fcpe.ts`, `mel.ts`, `neural.ts` | FCPE (MIT) in the caller's ONNX runtime: log-mel spectrogram (librosa's Slaney filters), decoding, and the interface to the runtime | Luo et al. 2025; Slaney 1998 |
 | `nsf-hifigan.ts`, `vocode.ts` | Neural vocoder shift in the caller's ONNX runtime: spectrogram, continuous f0 × ratio, NSF-HiFiGAN, pieces cross-faded | Kong et al. 2020; OpenVPI |
+| `repair.ts` | Shift, spectrogram repair network, NSF-HiFiGAN, all in the caller's ONNX runtime; `roundTrip` makes its training pairs | arXiv:2601.10345 (the self-supervised pairs) |
 | `sifigan.ts` | WORLD analysis, mel-cepstrum (SPTK's `freqt`), SiFi-GAN in the caller's ONNX runtime | Yoneyama et al. 2023; Tokuda et al. 1994 |
 | `ac-pitch.ts`, `f0-path.ts` | Autocorrelation pitch: window-corrected normalised autocorrelation, candidate strengths, Viterbi path with octave-jump and voicing costs (Praat's "To Pitch (ac)" design; default ceiling 600 Hz as in Praat) | Boersma 1993 |
 | `shs.ts` | Subharmonic summation on a 48-points-per-octave log spectrum (15 subharmonics, h = 0.84), candidates weighted by a time-domain periodicity check (not in Hermes; SHS alone calls noise voiced), Viterbi path | Hermes 1988 |
