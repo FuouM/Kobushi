@@ -201,12 +201,18 @@ checked:** the sound of the trained weights. On two CPU cores the shift takes
 **Use `nsfHifiganShift` instead for quality:** in the test below it beats every
 repair. `repairShift` is here to experiment with.
 
+**Weights:** [`repair.onnx`](https://github.com/FuouM/Kobushi/releases/download/repair-v1/repair.onnx)
+(29 MB, CC BY 4.0), the network tested below, from the
+[`repair-v1` release](https://github.com/FuouM/Kobushi/releases/tag/repair-v1).
+The vocoder comes from OpenVPI, see
+[NSF-HiFiGAN](#nsf-hifigan-a-neural-singing-vocoder).
+
 `repairShift` shifts with a built-in method, cleans the spectrogram with a
 network trained on that kind of damage, and renders it with NSF-HiFiGAN. The
 training needs only clean recordings: `roundTrip` shifts them away and back,
 so the pitch and the length stay and only the artefacts are new. The idea is
 from [arXiv:2601.10345](https://arxiv.org/abs/2601.10345); that paper uses a
-diffusion model, this is a small convolutional network.
+diffusion model, this is a small convolutional network. To train your own:
 
 ```sh
 # one folder per voice inside each; speech is optional
@@ -257,7 +263,7 @@ PC-NSF-HiFiGAN with no repair.
 1.4 of 5, so small differences on singing mean little; nobody has compared the
 outputs by ear. A pair holds the damage of two shifts, a real shift that of one:
 training on 40 to 100 % of the damage only approximates it. The L1 loss smooths
-the spectrogram a little. No trained network ships with Kobushi.
+the spectrogram a little.
 
 ## CLI
 
