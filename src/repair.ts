@@ -2,6 +2,9 @@
  * repair.ts — remove a pitch shifter's artefacts with a network trained on
  * them, run by the caller's ONNX runtime (neural.ts).
  *
+ * Experimental: in the test in the README, `nsfHifiganShift` with a
+ * pitch-controllable model sounds more natural to UTMOS than any repair.
+ *
  * Shift with any formant-preserving method, take the log-mel spectrogram, let
  * the network clean it, and render it with the vocoder of nsf-hifigan.ts.
  * Training needs no recordings of shifted voices: `roundTrip` shifts a clean
@@ -63,7 +66,11 @@ export interface RepairOptions {
   maxFrames?: NsfHifiganOptions['maxFrames'];
 }
 
-/** Shift the pitch, then repair the result. Output length = input length. */
+/**
+ * Shift the pitch, then repair the result. Output length = input length.
+ *
+ * @experimental `nsfHifiganShift` scores better; see the README.
+ */
 export async function repairShift(
   input: Float32Array,
   sampleRate: number,

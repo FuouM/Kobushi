@@ -154,9 +154,11 @@ and the f0 to agree.
 
 **Checked:** spectrogram, f0 timing and output against OpenVPI's own code with
 the published architecture and random weights: 120 dB signal-to-difference
-ratio, and spectrograms within 0.0003 with and without formant shift. **Not
-checked:** the sound of the trained weights, or how they compare on the
-benchmarks below. To score them, see `bench/neural.ts`.
+ratio, and spectrograms within 0.0003 with and without formant shift. The
+trained PC-NSF-HiFiGAN 2025.02 is scored against four built-in methods in the
+[repair test](#repair-experimental-a-network-that-cleans-up-a-shift). **Not
+checked:** its place in the full benchmark below. To score it, see
+`bench/neural.ts`.
 
 Signals over 12 s are cut at quiet unvoiced frames and the pieces cross-faded.
 In a passage with no such frame within 6 s, a cut lands in a voiced sound,
@@ -194,7 +196,10 @@ network with random weights (129 dB signal-to-difference ratio). **Not
 checked:** the sound of the trained weights. On two CPU cores the shift takes
 0.8 s per second of audio.
 
-### Repair, a network that cleans up a shift
+### Repair (experimental), a network that cleans up a shift
+
+**Use `nsfHifiganShift` instead for quality:** in the test below it beats every
+repair. `repairShift` is here to experiment with.
 
 `repairShift` shifts with a built-in method, cleans the spectrogram with a
 network trained on that kind of damage, and renders it with NSF-HiFiGAN. The
@@ -204,10 +209,15 @@ from [arXiv:2601.10345](https://arxiv.org/abs/2601.10345); that paper uses a
 diffusion model, this is a small convolutional network.
 
 ```sh
-node --experimental-strip-types --no-warnings scripts/make-repair-pairs.ts <folder of dry voice WAVs> .scratch/repair-pairs
+# one folder per voice inside each; speech is optional
+node --experimental-strip-types --no-warnings scripts/make-repair-pairs.ts <dry singing WAVs> .scratch/pairs-singing
+node --experimental-strip-types --no-warnings scripts/make-repair-pairs.ts <dry speech WAVs> .scratch/pairs-speech
 pip install torch numpy onnx onnxruntime
-python scripts/train-repair.py .scratch/repair-pairs .scratch/models/repair.onnx
+python scripts/train-repair.py .scratch/pairs-singing .scratch/pairs-speech --out .scratch/models/repair.onnx
 ```
+
+The trainer draws from its folders equally often, holds out whole voices, and
+weights the loss towards what is audible. It uses CUDA when there is one.
 
 ```ts
 const load = async (file: string) => ortRunner(ort, await ort.InferenceSession.create(file));
@@ -218,12 +228,36 @@ const out = await repairShift(input, 44100, +5, models, { shift: { method: 'worl
 To score it, give `bench/neural.ts` the name `repair` and both files,
 `repair.onnx,pc_nsf_hifigan.onnx`.
 
-**Checked:** the round trip's pitch and length, and that a network trained for
-60 steps on the fixture runs in the shift. **Not checked:** the sound. No
-network ships with Kobushi, and none has been trained on real data yet.
+**Results.** Trained on 7,236 pairs from VocalSet (15 singers) and VCTK (76
+speakers), about 15 minutes on an RTX 3060. The error on 9 held-out voices fell
+by 15 %. Tested on 36 clips of voices that were in neither set (8 VocalSet, 16
+vocadito, 12 VCTK), at ±4, ±7 and ±12 semitones. The numbers are the mean change
+in UTMOS, a network's estimate of how natural a voice sounds, against the
+unshifted clip; closer to 0 is better. "+ vocoder" is the shift rendered by
+PC-NSF-HiFiGAN with no repair.
 
-**Limits.** A pair holds the damage of two shifts, a real shift only of one, so
-the network may correct too much. Its L1 loss smooths the spectrogram a little.
+| Shift | alone | + vocoder | + repair + vocoder |
+|---|---|---|---|
+| `psola` | −0.45 | −0.39 | −0.38 |
+| `whisp` | −0.67 | −0.42 | −0.40 |
+| `hnm` | −0.47 | −0.47 | −0.41 |
+| `world` | −0.75 | −0.51 | −0.44 |
+| **PC-NSF-HiFiGAN** (`nsfHifiganShift`) | **−0.26** | | |
+| [PitchUNet](https://huggingface.co/AlexAlexBabarika/SelfSupervised-Pitch-Shifter), pretrained | −0.43 | | |
+
+* The vocoder does most of the repair. The network adds 0.02 to 0.07, nearly
+  all of it on speech (0.06 to 0.25 on VCTK); on the songs of vocadito it adds
+  nothing and makes `world` slightly worse (−0.04).
+* `nsfHifiganShift` leads the best repair by 0.12 (95 % interval 0.08 to 0.17).
+* PitchUNet repairs WORLD shifts and was trained up to ±6 semitones. 11 % of
+  its voiced frames are more than 50 cents off, against 2.5 to 4 % for
+  everything else in the table.
+
+**Limits.** UTMOS is made for speech and gives even the unshifted VocalSet clips
+1.4 of 5, so small differences on singing mean little; nobody has compared the
+outputs by ear. A pair holds the damage of two shifts, a real shift that of one:
+training on 40 to 100 % of the damage only approximates it. The L1 loss smooths
+the spectrogram a little. No trained network ships with Kobushi.
 
 ## CLI
 

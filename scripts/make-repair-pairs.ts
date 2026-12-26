@@ -12,6 +12,9 @@
  *   <n>.f32       float32, frames × (2 · bands + 1): clean mel, degraded mel, f0 (Hz, no gaps)
  *   pairs.jsonl   {"file", "source", "start", "method", "semitones", "frames"} per pair
  *
+ * Keep the recordings in one folder per voice: train-repair.py holds out whole
+ * voices, and takes the first folder of `source` for the voice.
+ *
  * The same arguments give the same pairs.
  */
 
