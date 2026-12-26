@@ -51,6 +51,8 @@ export { nsfHifiganShift, NSF_HIFIGAN_MEL } from './nsf-hifigan.ts';
 export type { NsfHifiganOptions } from './nsf-hifigan.ts';
 export { sifiGanShift } from './sifigan.ts';
 export type { SifiGanOptions } from './sifigan.ts';
+export { repairShift, roundTrip, shiftTrack } from './repair.ts';
+export type { RepairModels, RepairOptions, RoundTripOptions } from './repair.ts';
 export { ortRunner } from './neural.ts';
 export type { ModelRunner, ModelTensor, OrtModule, OrtSession } from './neural.ts';
 export { logMel, melFilterbank } from './mel.ts';
