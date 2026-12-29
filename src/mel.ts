@@ -6,7 +6,8 @@
  *   M. Slaney, "Auditory Toolbox," Interval Research Tech. Rep. 1998-010.
  * Frames: periodic Hann window, magnitude spectrum, natural log. Frame i
  * starts at i·hop − (fftSize − hop)/2 with the signal mirrored past its ends
- * (HiFi-GAN's framing), so it is centred on sample i·hop + hop/2.
+ * (HiFi-GAN's framing), so it is centred on sample i·hop + hop/2. With
+ * `centred` it is centred on sample i·hop (the framing of torch.stft).
  */
 
 import { getFFT, hann, isPowerOfTwo, nextPowerOfTwo } from './fft.ts';
@@ -23,6 +24,8 @@ export interface MelConfig {
   floor: number;
   /** Added to each bin's power before the square root. Default 0. */
   powerFloor?: number;
+  /** Centre frame i on sample i·hop instead of i·hop + hop/2, one frame more. Default false. */
+  centred?: boolean;
 }
 
 const LOG_STEP = Math.log(6.4) / 27;
@@ -127,7 +130,7 @@ function dft(size: number): Dft {
 }
 
 /**
- * Log-mel spectrogram, ⌊length / hop⌋ frames. With `formantShift` φ the
+ * Log-mel spectrogram, ⌊length / hop⌋ frames (one more if `centred`). With `formantShift` φ the
  * window and transform are φ times as long and bin k still counts as bin k:
  * the spectrum is stretched by φ, formants and harmonics with it (the
  * "key shift" the pitch-controllable vocoders are trained with).
@@ -135,7 +138,7 @@ function dft(size: number): Dft {
 export function logMel(x: Float32Array, cfg: MelConfig, formantShift = 1): LogMel {
   const { fftSize, hop, bands, floor } = cfg;
   const n = x.length;
-  const frames = Math.floor(n / hop);
+  const frames = Math.floor(n / hop) + (cfg.centred ? 1 : 0);
   const data = new Float32Array(frames * bands);
   const filters = melFilterbank(cfg);
   const size = Math.round(fftSize * formantShift);
@@ -146,9 +149,10 @@ export function logMel(x: Float32Array, cfg: MelConfig, formantShift = 1): LogMe
   const gain = fftSize / size;
   const magnitude = new Float64Array(half + 1);
   const powerFloor = cfg.powerFloor ?? 0;
-  const lead = Math.floor((size - hop) / 2);
+  const step = cfg.centred ? 0 : hop;
+  const lead = Math.floor((size - step) / 2);
   // A signal shorter than the padding can't be mirrored; zeros then.
-  const mirror = n > size - hop - lead;
+  const mirror = n > size - step - lead;
   for (let i = 0; i < frames; i++) {
     const start = i * hop - lead;
     for (let j = 0; j < size; j++) {
