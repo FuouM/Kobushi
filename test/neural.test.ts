@@ -1,11 +1,12 @@
 /**
  * The parts of the neural methods that need no model file: the mel
- * spectrogram, the runner, and FCPE's decoding, driven by stand-in models.
+ * spectrogram, the runner, and FCPE's and AstraF0's decoding, driven by
+ * stand-in models.
  */
 
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FCPE_MEL, fcpe, logMel, melFilterbank, ortRunner, type ModelRunner } from '../src/index.ts';
+import { ASTRAF0_MEL, FCPE_MEL, astraF0, fcpe, logMel, melFilterbank, ortRunner, type ModelRunner } from '../src/index.ts';
 
 const BINS = 360;
 const cents = (hz: number) => 1200 * Math.log2(hz / 10);
@@ -62,6 +63,17 @@ describe('mel spectrogram', () => {
     assert.ok(Math.abs(peak(1.5) - bandOf(1500)) <= 1);
   });
 
+  test('centred frames sit on multiples of the hop', () => {
+    // A click on sample 8000 = 50·hop: loudest in frame 50, equal on both sides.
+    const x = new Float32Array(16000);
+    x[8000] = 1;
+    const mel = logMel(x, ASTRAF0_MEL);
+    assert.equal(mel.frames, 101);
+    const level = (i: number) => mel.data[i * mel.bands + 100];
+    assert.ok(level(50) > level(49) + 0.01);
+    assert.ok(Math.abs(level(49) - level(51)) < 1e-5);
+  });
+
   test('silence and signals shorter than a window', () => {
     for (const n of [0, 100, 160, 900]) {
       const mel = logMel(new Float32Array(n), { ...FCPE_MEL, powerFloor: 0 });
@@ -112,6 +124,36 @@ describe('fcpe', () => {
     const x = new Float32Array(1600);
     await assert.rejects(fcpe(x, 16000, async () => ({ f0: { data: new Float32Array(1), dims: [1] } })), /no output "latent".*f0/);
     await assert.rejects(fcpe(x, 16000, async () => ({ latent: { data: new Float32Array(4), dims: [1, 4] } })), /expected \[1, 11, 360\]/);
+  });
+});
+
+describe('astraf0', () => {
+  /** AstraF0 with the same stand-in, under its own output name. */
+  const fakeAstra =
+    (pitch: (i: number) => [hz: number, height: number]): ModelRunner =>
+    async (inputs) => ({ bins: (await fakeFcpe(pitch)(inputs)).latent });
+
+  test('decodes pitch, voicing and frame spacing', async () => {
+    const pitches: [number, number][] = [
+      [110, 0.9],
+      [1500, 0.07],
+      [300, 0.05],
+    ];
+    const track = await astraF0(new Float32Array(44100), 44100, fakeAstra((i) => pitches[i % 3]));
+    assert.equal(track.hop, 441);
+    assert.equal(track.f0.length, 101);
+    pitches.forEach(([hz, height], i) => {
+      assert.ok(Math.abs(1200 * Math.log2(track.f0[i] / hz)) < 0.5, `${track.f0[i]} Hz, expected ${hz}`);
+      assert.equal(track.voiced[i], height > 0.06 ? 1 : 0);
+    });
+  });
+
+  test('short signals give one frame per 10 ms', async () => {
+    for (const [n, frames] of [[0, 1], [159, 1], [160, 2], [512, 4], [513, 4], [640, 5]]) {
+      const track = await astraF0(new Float32Array(n), 16000, fakeAstra(() => [200, 0]));
+      assert.equal(track.f0.length, frames, `${n} samples`);
+      assert.ok(track.voiced.every((v) => v === 0));
+    }
   });
 });
 

@@ -27,10 +27,11 @@
  *
  *   node --experimental-strip-types --no-warnings bench/f0.ts \
  *     [--trackers yin,swiftf0,...] [--vocadito <dir>] [--limit N] [--fmin 60] [--fmax 800]
- *     [--fcpe .scratch/models/fcpe.onnx]
+ *     [--fcpe .scratch/models/fcpe.onnx] [--astraf0 .scratch/models/astraf0.onnx]
  *
- * --fcpe adds FCPE (src/fcpe.ts), run by onnxruntime-node on the CPU with one
- * thread; scripts/export-fcpe.py writes the file.
+ * --fcpe and --astraf0 add FCPE (src/fcpe.ts) and AstraF0 (src/astraf0.ts),
+ * run by onnxruntime-node on the CPU with one thread; scripts/export-fcpe.py
+ * and scripts/export-astraf0.py write the files.
  */
 
 import { readdirSync } from 'node:fs';
@@ -39,6 +40,7 @@ import { fileURLToPath } from 'node:url';
 import { synthVoice, type F0Track } from '../src/index.ts';
 import { trackF0, F0_METHODS, type F0Method, type F0Options } from '../src/f0.ts';
 import { fcpe } from '../src/fcpe.ts';
+import { astraF0 } from '../src/astraf0.ts';
 import { ortRunner, type ModelRunner } from '../src/neural.ts';
 import { loadRetuneFixture, targetF0 } from './retune.ts';
 import { readVocadito } from './corpora/vocadito.ts';
@@ -229,11 +231,16 @@ async function main(): Promise<void> {
 
   const head = ['set', 'tracker', 'RPA %', 'RCA %', 'cents', 'V/UV %', 'ms/s'];
   const lines = [`| ${head.join(' | ')} |`, `|${head.map(() => '---').join('|')}|`];
-  const fcpePath = arg(argv, 'fcpe');
-  const runFcpe = fcpePath ? await loadModel(fcpePath) : undefined;
+  const models: { id: string; track: typeof fcpe | typeof astraF0; run: ModelRunner }[] = [];
+  for (const [id, track] of [['fcpe', fcpe], ['astraf0', astraF0]] as const) {
+    const path = arg(argv, id);
+    if (path) models.push({ id, track, run: await loadModel(path) });
+  }
   for (const set of sets) {
     const scores: [string, F0Counts][] = methods.map((m) => [m, runTracker(set.clips, m, opts)]);
-    if (runFcpe) scores.push(['fcpe', await runModelTracker(set.clips, (c) => fcpe(c.signal, c.sampleRate, runFcpe, opts))]);
+    for (const { id, track, run } of models) {
+      scores.push([id, await runModelTracker(set.clips, (c) => track(c.signal, c.sampleRate, run, opts))]);
+    }
     for (const [id, counts] of scores) {
       const s = summarise(counts);
       lines.push(

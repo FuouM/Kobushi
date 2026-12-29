@@ -45,8 +45,9 @@ instead; any F0Track is put on WORLD's 5 ms grid by `f0TrackToWorld`
 default: on the fixtures it is now both faster and slightly more accurate
 (`npm run bench:world-f0`).
 
-A seventh tracker, [FCPE](#fcpe-with-your-own-onnx-runtime), runs in an ONNX
-runtime you bring.
+Two more, [AstraF0](#astraf0-with-your-own-onnx-runtime) and
+[FCPE](#fcpe-with-your-own-onnx-runtime), run in an ONNX runtime you bring.
+AstraF0 is the most accurate tracker here on sung voice.
 
 Also exported: `trackF0` and the trackers (`yin`, `swiftF0`, `acPitch`,
 `shsPitch`, `harvest`), `decodeWav` / `encodeWav` / `toMono`, `synthVoice`,
@@ -94,6 +95,43 @@ formants with the pitch by construction. How each method does it: psola
 resamples each grain; pv-formant / pghi read the envelope at f/φ; lpc fits a
 new all-pole model to the model spectrum read at f/φ; signalsmith uses the
 library's formant factor; hnm, world and whisp read their envelopes at f/φ.
+
+### AstraF0, with your own ONNX runtime
+
+[AstraF0](https://github.com/KdaiP/AstraF0) is a small neural f0 tracker
+(1.08 M parameters, 4.4 MB). Neither the model nor a runtime for it is part of
+the package. Export it once from the MIT-licensed `astraf0` package, load it
+with onnxruntime-node or onnxruntime-web, and pass the track on:
+
+```sh
+pip install astraf0 onnx onnxruntime
+python scripts/export-astraf0.py .scratch/models/astraf0.onnx
+```
+
+```ts
+import * as ort from 'onnxruntime-node';
+import { astraF0, ortRunner, pitchShift } from 'kobushi';
+
+const session = await ort.InferenceSession.create('astraf0.onnx');
+const f0 = await astraF0(input, 44100, ortRunner(ort, session));
+const out = pitchShift(input, 44100, +5, { method: 'whisp', f0 });
+```
+
+Vocadito's 40 sung tracks, 60–800 Hz, one CPU thread
+(`bench/f0.ts --vocadito <dir> --astraf0 <file> --fcpe <file>`):
+
+| tracker | within 50 cents % | median cents | voicing error % | ms per second of audio |
+|---|---|---|---|---|
+| AstraF0 | 99.2 | 2.8 | 6.4 | 4 |
+| FCPE | 98.9 | 3.4 | 10.7 | 24 |
+| SwiftF0 | 98.1 | 3.9 | 5.2 | 92 |
+| SHS (default) | 97.8 | 3.1 | 5.8 | 4 |
+
+AstraF0's authors do not list their training recordings, so Vocadito may be
+among them. Given the same 16 kHz audio, the pitch is within 0.002 cents of the
+Python package's with the same voicing in every frame (four clips); from
+44.1 kHz the two resamplers differ, by 0.1–0.6 cents in the median.
+The package's optional period refinement is not included.
 
 ### FCPE, with your own ONNX runtime
 
@@ -304,7 +342,7 @@ bench/     benchmark harnesses (corpus suite, real-voice retune, ground truth, f
            corpora/ fetches and prepares the public corpora, baselines/ holds saved suite medians
 scripts/   bake-midi.ts: MIDI melody → note list JSON, aligned to a sung take;
            embed-model.ts: ONNX model → base64 module (src/swiftf0-model.ts);
-           export-fcpe.py, export-sifigan.py: these models as ONNX;
+           export-astraf0.py, export-fcpe.py, export-sifigan.py: these models as ONNX;
            make-repair-pairs.ts, train-repair.py: training pairs and network of `repairShift`
 demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 ```
@@ -331,7 +369,7 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 | `world/` | Port of WORLD (BSD-3): Harvest f0, CheapTrick envelope, D4C aperiodicity, synthesis; `shift.ts` multiplies f0 by the ratio and resynthesises | Morise 2015, 2016, 2017; Morise et al. 2016 |
 | `f0.ts` | `trackF0(x, sr, method)`: one entry point for all trackers; `DEFAULT_F0` (SHS) | — |
 | `swiftf0.ts`, `onnx-*.ts`, `swiftf0-model.ts` | SwiftF0 (MIT model, embedded): 16 kHz resampling, windowed inference, reference post-processing; a minimal ONNX protobuf reader and interpreter that runs it (matches onnxruntime within 0.02 cents) | Nieradzik 2025 |
-| `fcpe.ts`, `mel.ts`, `neural.ts` | FCPE (MIT) in the caller's ONNX runtime: log-mel spectrogram (librosa's Slaney filters), decoding, and the interface to the runtime | Luo et al. 2025; Slaney 1998 |
+| `astraf0.ts`, `fcpe.ts`, `pitch-bins.ts`, `mel.ts`, `neural.ts` | AstraF0 and FCPE (MIT) in the caller's ONNX runtime: log-mel spectrogram (librosa's Slaney filters), decoding, and the interface to the runtime | Luo et al. 2025; Slaney 1998 |
 | `nsf-hifigan.ts`, `vocode.ts` | Neural vocoder shift in the caller's ONNX runtime: spectrogram, continuous f0 × ratio, NSF-HiFiGAN, pieces cross-faded | Kong et al. 2020; OpenVPI |
 | `repair.ts` | Shift, spectrogram repair network, NSF-HiFiGAN, all in the caller's ONNX runtime; `roundTrip` makes its training pairs | arXiv:2601.10345 (the self-supervised pairs) |
 | `sifigan.ts` | WORLD analysis, mel-cepstrum (SPTK's `freqt`), SiFi-GAN in the caller's ONNX runtime | Yoneyama et al. 2023; Tokuda et al. 1994 |
@@ -1054,6 +1092,7 @@ that reads and writes WAV, with placeholders `{in}`, `{out}`, `{st}`,
 * G. Degottex, D. Erro, "A uniform phase representation for the harmonic model in speech synthesis applications," *EURASIP J. Audio, Speech, and Music Processing* 2014:38.
 * A. V. Oppenheim, R. W. Schafer, *Discrete-Time Signal Processing*, 3rd ed., Pearson, 2010 (ch. 13, cepstrum and minimum phase).
 * L. Nieradzik, SwiftF0, https://github.com/lars76/swift-f0, 2025.
+* AstraF0, https://github.com/KdaiP/AstraF0, 2026.
 * Y. Luo, R. Zhang, L.-C. Liu, T. Li, H. Liu, "FCPE: A fast context-based pitch estimation model," arXiv:2509.15140, 2025.
 * J. Kong, J. Kim, J. Bae, "HiFi-GAN: Generative adversarial networks for efficient and high fidelity speech synthesis," *NeurIPS* 2020 (arXiv:2010.05646).
 * R. Yoneyama, Y.-C. Wu, T. Toda, "Source-Filter HiFi-GAN: Fast and pitch controllable high-fidelity neural vocoder," *Proc. IEEE ICASSP* 2023 (arXiv:2210.15533).
