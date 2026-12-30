@@ -28,10 +28,13 @@
  *   node --experimental-strip-types --no-warnings bench/f0.ts \
  *     [--trackers yin,swiftf0,...] [--vocadito <dir>] [--limit N] [--fmin 60] [--fmax 800]
  *     [--fcpe .scratch/models/fcpe.onnx] [--astraf0 .scratch/models/astraf0.onnx]
+ *     [--hspe .scratch/models/hspe_offline.onnx] [--hspe-fast .scratch/models/hspe_fast.onnx]
  *
- * --fcpe and --astraf0 add FCPE (src/fcpe.ts) and AstraF0 (src/astraf0.ts),
- * run by onnxruntime-node on the CPU with one thread; scripts/export-fcpe.py
- * and scripts/export-astraf0.py write the files.
+ * --fcpe, --astraf0, --hspe and --hspe-fast add FCPE (src/fcpe.ts), AstraF0
+ * (src/astraf0.ts), HSPE and HSPE-Fast (src/hspe.ts), run by onnxruntime-node
+ * on the CPU with one thread; scripts/export-fcpe.py and
+ * scripts/export-astraf0.py write the first two files, the README says where
+ * HSPE's are.
  */
 
 import { readdirSync } from 'node:fs';
@@ -41,6 +44,7 @@ import { synthVoice, type F0Track } from '../src/index.ts';
 import { trackF0, F0_METHODS, type F0Method, type F0Options } from '../src/f0.ts';
 import { fcpe } from '../src/fcpe.ts';
 import { astraF0 } from '../src/astraf0.ts';
+import { hspe } from '../src/hspe.ts';
 import { ortRunner, type ModelRunner } from '../src/neural.ts';
 import { loadRetuneFixture, targetF0 } from './retune.ts';
 import { readVocadito } from './corpora/vocadito.ts';
@@ -212,6 +216,16 @@ function arg(argv: string[], name: string): string | undefined {
   return i >= 0 ? argv[i + 1] : undefined;
 }
 
+type ModelTracker = (x: Float32Array, sampleRate: number, run: ModelRunner, opts: F0Options) => Promise<F0Track>;
+
+/** The trackers that need a model file, by the argument that names it. */
+const MODEL_TRACKERS: Record<string, ModelTracker> = {
+  fcpe,
+  astraf0: astraF0,
+  hspe,
+  'hspe-fast': (x, sampleRate, run, opts) => hspe(x, sampleRate, run, { ...opts, model: 'fast' }),
+};
+
 async function loadModel(path: string): Promise<ModelRunner> {
   const ort = await import('onnxruntime-node');
   return ortRunner(ort, await ort.InferenceSession.create(path, { intraOpNumThreads: 1 }));
@@ -231,8 +245,8 @@ async function main(): Promise<void> {
 
   const head = ['set', 'tracker', 'RPA %', 'RCA %', 'cents', 'V/UV %', 'ms/s'];
   const lines = [`| ${head.join(' | ')} |`, `|${head.map(() => '---').join('|')}|`];
-  const models: { id: string; track: typeof fcpe | typeof astraF0; run: ModelRunner }[] = [];
-  for (const [id, track] of [['fcpe', fcpe], ['astraf0', astraF0]] as const) {
+  const models: { id: string; track: ModelTracker; run: ModelRunner }[] = [];
+  for (const [id, track] of Object.entries(MODEL_TRACKERS)) {
     const path = arg(argv, id);
     if (path) models.push({ id, track, run: await loadModel(path) });
   }
