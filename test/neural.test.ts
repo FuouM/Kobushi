@@ -1,12 +1,12 @@
 /**
  * The parts of the neural methods that need no model file: the mel
- * spectrogram, the runner, and FCPE's and AstraF0's decoding, driven by
- * stand-in models.
+ * spectrogram, the runner, FCPE's and AstraF0's decoding, and HSPE's windows,
+ * driven by stand-in models.
  */
 
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ASTRAF0_MEL, FCPE_MEL, astraF0, fcpe, logMel, melFilterbank, ortRunner, type ModelRunner } from '../src/index.ts';
+import { ASTRAF0_MEL, FCPE_MEL, astraF0, fcpe, hspe, logMel, melFilterbank, ortRunner, type ModelRunner } from '../src/index.ts';
 
 const BINS = 360;
 const cents = (hz: number) => 1200 * Math.log2(hz / 10);
@@ -153,6 +153,85 @@ describe('astraf0', () => {
       const track = await astraF0(new Float32Array(n), 16000, fakeAstra(() => [200, 0]));
       assert.equal(track.f0.length, frames, `${n} samples`);
       assert.ok(track.voiced.every((v) => v === 0));
+    }
+  });
+});
+
+describe('hspe', () => {
+  /** A model that reports `frame(audio of the frame, call)`, and the calls made to it. */
+  const fakeHspe = (frame: (hop: Float32Array, call: number) => [hz: number, confidence: number]) => {
+    const calls: { samples: number; fmin: number; fmax: number }[] = [];
+    const run: ModelRunner = async ({ audio, fmin, fmax }) => {
+      assert.deepEqual(audio.dims, [1, audio.data.length]);
+      assert.deepEqual([fmin.dims, fmax.dims], [[], []]);
+      const call = calls.push({ samples: audio.data.length, fmin: fmin.data[0], fmax: fmax.data[0] }) - 1;
+      const out = Array.from({ length: Math.floor(audio.data.length / 160) }, (_, i) => frame(audio.data.subarray(i * 160, (i + 1) * 160), call));
+      const dims = [1, out.length];
+      return {
+        pitch: { data: Float32Array.from(out, ([hz]) => hz), dims },
+        confidence: { data: Float32Array.from(out, ([, c]) => c), dims },
+      };
+    };
+    return { run, calls };
+  };
+  const noise = (n: number) => new Float32Array(n).fill(0.1);
+
+  test('pitch, voicing, frame spacing and search range', async () => {
+    const { run, calls } = fakeHspe(() => [220, 0.6]);
+    const track = await hspe(noise(44100), 44100, run, { fmin: 60, fmax: 5000 });
+    assert.equal(track.hop, 441);
+    assert.equal(track.f0.length, 100);
+    assert.ok(track.f0.every((f) => f === 220) && track.voiced.every((v) => v === 1));
+    assert.deepEqual(calls, [{ samples: 16000, fmin: 60, fmax: 2134 }]);
+    const strict = await hspe(noise(16000), 16000, run, { threshold: 0.7 });
+    assert.ok(strict.f0.every((f) => f === 220) && strict.voiced.every((v) => v === 0));
+    await assert.rejects(hspe(noise(16000), 16000, run, { fmin: 500, fmax: 400 }), RangeError);
+  });
+
+  test('long signals: every frame comes from its own audio', async () => {
+    // Each frame's audio says which pitch and confidence the model should report for it.
+    const frames = 1003;
+    const x = noise(frames * 160 + 70);
+    const want = Array.from({ length: frames }, (_, i) => [200 + (i % 97), 0.1 + (0.8 * (i % 89)) / 89]);
+    want.forEach(([hz, c], i) => x.set([hz / 1000, c], i * 160));
+    for (const [model, samples] of [
+      ['offline', [310, 370, 370, 370, 163.4375]],
+      ['fast', [204, 355, 355, 355, 355, 279.4375]],
+    ] as const) {
+      const { run, calls } = fakeHspe((hop) => [hop[0] * 1000, hop[1]]);
+      const track = await hspe(x, 16000, run, { model });
+      assert.deepEqual(calls.map((c) => c.samples / 160), samples);
+      assert.equal(track.f0.length, frames);
+      want.forEach(([hz, c], i) => {
+        assert.ok(Math.abs(track.f0[i] - hz) < 1e-3, `${model}, frame ${i}: ${track.f0[i]} Hz, expected ${hz}`);
+        assert.ok(Math.abs(track.confidence[i] - c) < 1e-6, `${model}, frame ${i}: confidence ${track.confidence[i]}, expected ${c}`);
+      });
+    }
+  });
+
+  test('windows cross-fade, and switch over where they disagree', async () => {
+    // The first window ends at frame 250, the second starts at 225.
+    const join = (second: number) => hspe(noise(400 * 160), 16000, fakeHspe((_, call) => [call ? second : 100, call]).run);
+    const near = await join(103);
+    const far = await join(200);
+    for (let i = 0; i < 400; i++) {
+      const w = Math.max(0, Math.min(1, (i - 225 + 0.5) / 25));
+      assert.ok(Math.abs(near.confidence[i] - w) < 1e-6, `frame ${i}: confidence ${near.confidence[i]}, expected ${w}`);
+      assert.ok(Math.abs(near.f0[i] - 100 * 1.03 ** w) < 1e-3, `frame ${i}: ${near.f0[i]} Hz`);
+      assert.equal(far.f0[i], i < 237 ? 100 : 200);
+    }
+  });
+
+  test('silence is unvoiced, and short signals give a frame', async () => {
+    const { run, calls } = fakeHspe(() => [200, 1]);
+    const x = noise(1600);
+    x.fill(9e-6, 480, 800);
+    assert.deepEqual([...(await hspe(x, 16000, run)).voiced], [1, 1, 1, 0, 0, 1, 1, 1, 1, 1]);
+    for (const [n, frames] of [[0, 1], [159, 1], [319, 1], [320, 2], [480, 3]]) {
+      const track = await hspe(noise(n), 16000, run);
+      assert.equal(track.f0.length, frames, `${n} samples`);
+      assert.equal(track.voiced[0], n ? 1 : 0);
+      assert.equal(calls.at(-1)?.samples, Math.max(320, n));
     }
   });
 });

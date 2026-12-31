@@ -49,6 +49,8 @@ export { fcpe, FCPE_MEL } from './fcpe.ts';
 export type { FcpeOptions, FcpeTrack } from './fcpe.ts';
 export { astraF0, ASTRAF0_MEL } from './astraf0.ts';
 export type { AstraF0Options } from './astraf0.ts';
+export { hspe } from './hspe.ts';
+export type { HspeOptions, HspeTrack } from './hspe.ts';
 export type { PitchBinTrack } from './pitch-bins.ts';
 export { nsfHifiganShift, NSF_HIFIGAN_MEL } from './nsf-hifigan.ts';
 export type { NsfHifiganOptions } from './nsf-hifigan.ts';

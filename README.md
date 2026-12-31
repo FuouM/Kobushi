@@ -45,9 +45,11 @@ instead; any F0Track is put on WORLD's 5 ms grid by `f0TrackToWorld`
 default: on the fixtures it is now both faster and slightly more accurate
 (`npm run bench:world-f0`).
 
-Two more, [AstraF0](#astraf0-with-your-own-onnx-runtime) and
+Three more, [AstraF0](#astraf0-with-your-own-onnx-runtime),
+[HSPE](#hspe-with-your-own-onnx-runtime) and
 [FCPE](#fcpe-with-your-own-onnx-runtime), run in an ONNX runtime you bring.
-AstraF0 is the most accurate tracker here on sung voice.
+AstraF0 is the most accurate tracker measured here on sung voice; HSPE is not
+measured yet.
 
 Also exported: `trackF0` and the trackers (`yin`, `swiftF0`, `acPitch`,
 `shsPitch`, `harvest`), `decodeWav` / `encodeWav` / `toMono`, `synthVoice`,
@@ -132,6 +134,50 @@ among them. Given the same 16 kHz audio, the pitch is within 0.002 cents of the
 Python package's with the same voicing in every frame (four clips); from
 44.1 kHz the two resamplers differ, by 0.1–0.6 cents in the median.
 The package's optional period refinement is not included.
+
+### HSPE, with your own ONNX runtime
+
+[HSPE](https://github.com/IAHispano/HSPE) (Aznar 2026) is a neural f0 tracker
+in two sizes: HSPE (1.1 M parameters, 6.6 MB) and HSPE-Fast (0.12 M, 1 MB),
+which looks only 40 ms ahead. Its authors publish both as ONNX, so there is
+nothing to export:
+
+```sh
+curl -L --create-dirs -o .scratch/models/hspe_offline.onnx https://huggingface.co/IAHispano/HSPE/resolve/main/v2.0.0/hspe_offline.onnx
+curl -L --create-dirs -o .scratch/models/hspe_fast.onnx https://huggingface.co/IAHispano/HSPE/resolve/main/v2.0.0/hspe_fast.onnx
+```
+
+```ts
+import * as ort from 'onnxruntime-node';
+import { hspe, ortRunner, pitchShift } from 'kobushi';
+
+const session = await ort.InferenceSession.create('hspe_offline.onnx');
+const f0 = await hspe(input, 44100, ortRunner(ort, session));
+// HSPE-Fast: hspe(input, 44100, runner, { model: 'fast' })
+const out = pitchShift(input, 44100, +5, { method: 'whisp', f0 });
+```
+
+**Licence.** The code is MIT. The weights are released for research and
+non-commercial evaluation: part of their training data (GTSinger) is
+non-commercial. Kobushi neither contains nor downloads them.
+
+Kobushi's benchmark has not been run on HSPE yet. To put it beside AstraF0:
+
+```sh
+node --experimental-strip-types --no-warnings bench/f0.ts --vocadito <dir> --trackers shs \
+  --astraf0 .scratch/models/astraf0.onnx --hspe .scratch/models/hspe_offline.onnx --hspe-fast .scratch/models/hspe_fast.onnx
+```
+
+Its authors score pitch and voicing together (F1 at 50 cents). On Vocadito,
+averaged over eight versions of the clips, most with added noise, room echo or
+a poor microphone, they give HSPE 0.890, HSPE-Fast 0.872 and AstraF0 0.867. On
+MIR-1K, karaoke singing with four levels of backing, AstraF0 leads: 0.949
+against 0.923 and 0.893. They list their training recordings, and Vocadito is
+not among them.
+
+The model does its own spectra and pitch decoding. `hspe` resamples, runs
+signals over 2.5 s (HSPE-Fast: 2 s) in cross-faded windows, and applies the
+voicing threshold (0.5), as the `hspe` package 2.0.1 does.
 
 ### FCPE, with your own ONNX runtime
 
@@ -370,6 +416,7 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 | `f0.ts` | `trackF0(x, sr, method)`: one entry point for all trackers; `DEFAULT_F0` (SHS) | — |
 | `swiftf0.ts`, `onnx-*.ts`, `swiftf0-model.ts` | SwiftF0 (MIT model, embedded): 16 kHz resampling, windowed inference, reference post-processing; a minimal ONNX protobuf reader and interpreter that runs it (matches onnxruntime within 0.02 cents) | Nieradzik 2025 |
 | `astraf0.ts`, `fcpe.ts`, `pitch-bins.ts`, `mel.ts`, `neural.ts` | AstraF0 and FCPE (MIT) in the caller's ONNX runtime: log-mel spectrogram (librosa's Slaney filters), decoding, and the interface to the runtime | Luo et al. 2025; Slaney 1998 |
+| `hspe.ts` | HSPE and HSPE-Fast (code MIT, weights non-commercial) in the caller's ONNX runtime: cross-faded windows over the signal, voicing | Aznar 2026 |
 | `nsf-hifigan.ts`, `vocode.ts` | Neural vocoder shift in the caller's ONNX runtime: spectrogram, continuous f0 × ratio, NSF-HiFiGAN, pieces cross-faded | Kong et al. 2020; OpenVPI |
 | `repair.ts` | Shift, spectrogram repair network, NSF-HiFiGAN, all in the caller's ONNX runtime; `roundTrip` makes its training pairs | arXiv:2601.10345 (the self-supervised pairs) |
 | `sifigan.ts` | WORLD analysis, mel-cepstrum (SPTK's `freqt`), SiFi-GAN in the caller's ONNX runtime | Yoneyama et al. 2023; Tokuda et al. 1994 |
@@ -1093,6 +1140,7 @@ that reads and writes WAV, with placeholders `{in}`, `{out}`, `{st}`,
 * A. V. Oppenheim, R. W. Schafer, *Discrete-Time Signal Processing*, 3rd ed., Pearson, 2010 (ch. 13, cepstrum and minimum phase).
 * L. Nieradzik, SwiftF0, https://github.com/lars76/swift-f0, 2025.
 * AstraF0, https://github.com/KdaiP/AstraF0, 2026.
+* P. Aznar, "HSPE: Fast, noise-robust harmonic–spectral pitch estimation," https://github.com/IAHispano/HSPE, 2026.
 * Y. Luo, R. Zhang, L.-C. Liu, T. Li, H. Liu, "FCPE: A fast context-based pitch estimation model," arXiv:2509.15140, 2025.
 * J. Kong, J. Kim, J. Bae, "HiFi-GAN: Generative adversarial networks for efficient and high fidelity speech synthesis," *NeurIPS* 2020 (arXiv:2010.05646).
 * R. Yoneyama, Y.-C. Wu, T. Toda, "Source-Filter HiFi-GAN: Fast and pitch controllable high-fidelity neural vocoder," *Proc. IEEE ICASSP* 2023 (arXiv:2210.15533).

@@ -1,8 +1,8 @@
 /**
  * neural.ts — how the neural methods run a model.
  *
- * Models too big to ship (fcpe.ts, astraf0.ts and the vocoders) are not bundled and
- * neither is a runtime for them: the caller loads the ONNX file with the
+ * The models of fcpe.ts, astraf0.ts, hspe.ts and the vocoders are not bundled
+ * (too big, or not free to pass on) and neither is a runtime for them: the caller loads the ONNX file with the
  * runtime of their choice and hands over a `ModelRunner`. For ONNX Runtime
  * (onnxruntime-node, onnxruntime-web) `ortRunner` makes one:
  *
