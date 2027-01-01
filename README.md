@@ -48,8 +48,8 @@ default: on the fixtures it is now both faster and slightly more accurate
 Three more, [AstraF0](#astraf0-with-your-own-onnx-runtime),
 [HSPE](#hspe-with-your-own-onnx-runtime) and
 [FCPE](#fcpe-with-your-own-onnx-runtime), run in an ONNX runtime you bring.
-AstraF0 is the most accurate tracker measured here on sung voice; HSPE is not
-measured yet.
+On sung voice AstraF0 is the most accurate in pitch, and HSPE makes the fewest
+voicing errors.
 
 Also exported: `trackF0` and the trackers (`yin`, `swiftF0`, `acPitch`,
 `shsPitch`, `harvest`), `decodeWav` / `encodeWav` / `toMono`, `synthVoice`,
@@ -120,14 +120,25 @@ const out = pitchShift(input, 44100, +5, { method: 'whisp', f0 });
 ```
 
 Vocadito's 40 sung tracks, 60–800 Hz, one CPU thread
-(`bench/f0.ts --vocadito <dir> --astraf0 <file> --fcpe <file>`):
+(`bench/f0.ts --vocadito <dir> --astraf0 <file> --hspe <file> --hspe-fast <file> --fcpe <file>`):
 
 | tracker | within 50 cents % | median cents | voicing error % | ms per second of audio |
 |---|---|---|---|---|
-| AstraF0 | 99.2 | 2.8 | 6.4 | 4 |
-| FCPE | 98.9 | 3.4 | 10.7 | 24 |
-| SwiftF0 | 98.1 | 3.9 | 5.2 | 92 |
+| AstraF0 | 99.2 | 2.8 | 6.4 | 3 |
+| FCPE | 98.9 | 3.4 | 10.7 | 22 |
+| HSPE-Fast | 98.4 | 3.0 | 4.5 | 8 |
+| HSPE | 98.1 | 2.8 | 4.6 | 23 |
+| SwiftF0 | 98.1 | 3.9 | 5.2 | 82 |
 | SHS (default) | 97.8 | 3.1 | 5.8 | 4 |
+
+`threshold` defaults to 0.06, as in the package, which marks many unvoiced
+frames voiced. For clean or moderately noisy recordings try
+`astraF0(input, 44100, run, { threshold: 0.2 })`: the voicing error falls from
+6.4 to 5.5 % on Vocadito and from 5.5 to 4.9 % on 24 spoken PTDB-TUG clips,
+with 0.2 points more voiced frames missed on each. Keep 0.06 for singing under
+loud backing or other voices: at 0 dB, 0.2 raises the error from 12.7 to 14.2 %
+(synthetic music) and from 28 to 35 % (eight talkers). The 0.2 was picked on
+these same recordings.
 
 AstraF0's authors do not list their training recordings, so Vocadito may be
 among them. Given the same 16 kHz audio, the pitch is within 0.002 cents of the
@@ -161,7 +172,10 @@ const out = pitchShift(input, 44100, +5, { method: 'whisp', f0 });
 non-commercial evaluation: part of their training data (GTSinger) is
 non-commercial. Kobushi neither contains nor downloads them.
 
-Kobushi's benchmark has not been run on HSPE yet. To put it beside AstraF0:
+Its scores on Vocadito are in [AstraF0's table](#astraf0-with-your-own-onnx-runtime).
+On four of those tracks, given the same 16 kHz audio, the pitch is within
+0.0001 cents of the `hspe` package's in every voiced frame, with the same
+voicing. To run the benchmark:
 
 ```sh
 node --experimental-strip-types --no-warnings bench/f0.ts --vocadito <dir> --trackers shs \
