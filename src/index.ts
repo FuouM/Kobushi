@@ -15,7 +15,11 @@
  *   'world'      WORLD vocoder (Morise et al. 2016, BSD-3 port): Harvest/CheapTrick/D4C analysis, f0 × ratio, resynthesis — keeps formants.
  *   'whisp'      WHiSP (this library): chirp-warped harmonic model, each harmonic keeps its own phase — keeps formants.
  *
+ *   'mix'        Full mixes, chords and instruments: percussive part in the time domain, the rest in a phase vocoder, attacks unstretched — formants move unless `mix.formants`.
+ *   'drums'      Drums and percussion: attacks copied, WSOLA between them, resampling — the whole timbre moves.
+ *
  * Input/output: mono Float32Array; output has the same length as the input.
+ * `timePitch` takes several channels and a time ratio as well, with 'mix' and 'drums'.
  * `semitones` may be a constant or a per-sample Float32Array (pitch curve),
  * for every method. `f0` picks the f0 tracker (src/f0.ts) for the methods
  * that need one, or supplies a precomputed track.
@@ -35,7 +39,10 @@ import { hnmShift, type HnmOptions } from './hnm.ts';
 import { whispShift, type WhispOptions } from './whisp.ts';
 import { trackF0, DEFAULT_F0, type F0Method, type F0Options } from './f0.ts';
 import type { F0Track } from './yin.ts';
-import { FORMANT_SHIFT_METHODS, OPTION_GROUP, mergePreset, validateMethodOptions, type PitchShiftMethod } from './variants.ts';
+import { mixShift, type MixOptions } from './mix.ts';
+import { drumsShift, type DrumsOptions } from './drums.ts';
+import { TimeWarp } from './time-warp.ts';
+import { FORMANT_SHIFT_METHODS, OPTION_GROUP, mergePreset, validateMethodOptions, type MaterialMethod, type PitchShiftMethod, type VoiceMethod } from './variants.ts';
 
 export { FFT, getFFT, rfft, irfftHalf, hann, nextPowerOfTwo, princArg } from './fft.ts';
 export { setAcceleration, getAcceleration } from './wasm/runtime.ts';
@@ -100,12 +107,16 @@ export {
   METHOD_PRESETS,
   OPTION_GROUP,
   FORMANT_SHIFT_METHODS,
+  MATERIALS,
   getPreset,
   mergePreset,
   validateMethodOptions,
 } from './variants.ts';
 export type {
   PitchShiftMethod,
+  VoiceMethod,
+  MaterialMethod,
+  Material,
   OptionGroup,
   OptionSpec,
   NumberOptionSpec,
@@ -114,6 +125,9 @@ export type {
   Preset,
   MethodOptionGroups,
 } from './variants.ts';
+export type { MixOptions } from './mix.ts';
+export type { DrumsOptions } from './drums.ts';
+export { findOnsets } from './onsets.ts';
 export type { PitchMarkOptions } from './psola.ts';
 export type { CheapTrickOptions } from './world/cheaptrick.ts';
 export type { D4COptions } from './world/d4c.ts';
@@ -121,7 +135,7 @@ export type { WavData, WavEncoding } from './wav.ts';
 export { synthVoice, DEFAULT_FORMANTS } from './synth.ts';
 export type { SynthVoiceOptions, SynthVoiceResult, Formant } from './synth.ts';
 
-export const PITCH_SHIFT_METHODS: readonly PitchShiftMethod[] = [
+export const VOICE_METHODS: readonly VoiceMethod[] = [
   'psola',
   'wsola',
   'pv',
@@ -134,11 +148,15 @@ export const PITCH_SHIFT_METHODS: readonly PitchShiftMethod[] = [
   'whisp',
 ];
 
+export const MATERIAL_METHODS: readonly MaterialMethod[] = ['mix', 'drums'];
+
+export const PITCH_SHIFT_METHODS: readonly PitchShiftMethod[] = [...VOICE_METHODS, ...MATERIAL_METHODS];
+
 export interface PitchShiftOptions {
   /** Default 'psola'. */
   method?: PitchShiftMethod;
   /**
-   * f0 for the methods that use one (all but wsola and pv): a tracker name
+   * f0 for the methods that use one (all but wsola, pv, mix and drums): a tracker name
    * (run on the input) or a precomputed track. Default: SHS (`DEFAULT_F0`), except Harvest for 'world'.
    */
   f0?: F0Method | F0Track;
@@ -155,7 +173,7 @@ export interface PitchShiftOptions {
   preset?: string;
   /**
    * Formant shift as a frequency ratio, for the methods that keep formants
-   * (all but 'wsola' and 'pv'); same as setting `formantShift` in the
+   * (all but 'wsola', 'pv' and 'drums'); same as setting `formantShift` in the
    * method's option group, which wins if both are set. Default 1.
    */
   formantShift?: number;
@@ -167,6 +185,8 @@ export interface PitchShiftOptions {
   hnm?: HnmOptions;
   world?: WorldOptions;
   whisp?: WhispOptions;
+  mix?: MixOptions;
+  drums?: DrumsOptions;
 }
 
 /** 2^(st/12). */
@@ -200,6 +220,55 @@ export function resolveOptions(method: PitchShiftMethod, opts: PitchShiftOptions
   return out;
 }
 
+/** One ratio, or one per input sample for a pitch curve. */
+function ratios(semitones: number | Float32Array, length: number): number | Float32Array {
+  if (typeof semitones === 'number') return semitonesToRatio(semitones);
+  if (semitones.length !== length) throw new Error('per-sample semitones must match input length');
+  return semitones.map(semitonesToRatio);
+}
+
+/** Options of `timePitch`: `pitchShift`'s for these methods, and the time ratio. */
+export interface TimePitchOptions extends Pick<PitchShiftOptions, 'preset' | 'formantShift' | 'mix' | 'drums'> {
+  /** Default 'mix'. */
+  method?: MaterialMethod;
+  /** Pitch shift: one value, or one per input sample. Default 0. */
+  semitones?: number | Float32Array;
+  /** Output length over input length: 2 is half the speed. Default 1. */
+  timeRatio?: number;
+}
+
+/**
+ * Change pitch and time of a sound that is not a single voice: a mix, drums,
+ * an instrument. All channels are treated as one sound and keep their phase
+ * and level relations. Every output channel has round(length · timeRatio)
+ * samples; the input is not written to.
+ */
+export function timePitch(channels: readonly Float32Array[], sampleRate: number, opts: TimePitchOptions = {}): Float32Array[] {
+  const method = opts.method ?? 'mix';
+  const timeRatio = opts.timeRatio ?? 1;
+  if (!(timeRatio > 0 && Number.isFinite(timeRatio))) throw new RangeError('timeRatio must be a positive number');
+  if (channels.length === 0) return [];
+  const { length } = channels[0];
+  if (channels.some((x) => x.length !== length)) throw new RangeError('channels must have the same length');
+  return shiftMaterial(channels, sampleRate, method, ratios(opts.semitones ?? 0, length), timeRatio, resolveOptions(method, opts));
+}
+
+function shiftMaterial(
+  channels: readonly Float32Array[],
+  sampleRate: number,
+  method: MaterialMethod,
+  ratio: number | Float32Array,
+  timeRatio: number,
+  opts: Pick<PitchShiftOptions, 'mix' | 'drums'>,
+): Float32Array[] {
+  if (!(sampleRate >= 8000 && sampleRate <= 192000)) throw new RangeError(`${method} works at sample rates from 8000 to 192000 Hz`);
+  const samePitch = typeof ratio === 'number' ? ratio === 1 : ratio.every((r) => r === 1);
+  const sameTimbre = method === 'drums' || (opts.mix?.formantShift ?? 1) === 1;
+  if (channels[0].length === 0 || (samePitch && timeRatio === 1 && sameTimbre)) return channels.map((x) => x.slice());
+  const warp = new TimeWarp(channels[0].length, samePitch ? 1 : ratio, timeRatio);
+  return method === 'mix' ? mixShift(channels, sampleRate, warp, opts.mix) : drumsShift(channels, sampleRate, warp, opts.drums);
+}
+
 /** Shift the pitch of `input` by `semitones`. Output length = input length. */
 export function pitchShift(
   input: Float32Array,
@@ -209,15 +278,8 @@ export function pitchShift(
 ): Float32Array {
   const method = opts.method ?? 'psola';
   opts = resolveOptions(method, opts);
-  let ratio: number | Float32Array;
-  if (typeof semitones === 'number') {
-    ratio = semitonesToRatio(semitones);
-  } else {
-    if (semitones.length !== input.length) throw new Error('per-sample semitones must match input length');
-    const r = new Float32Array(semitones.length);
-    for (let i = 0; i < r.length; i++) r[i] = semitonesToRatio(semitones[i]);
-    ratio = r;
-  }
+  const ratio = ratios(semitones, input.length);
+  if (method === 'mix' || method === 'drums') return shiftMaterial([input], sampleRate, method, ratio, 1, opts)[0];
   const usesF0 = method !== 'wsola' && method !== 'pv';
   let f0Track: F0Track | undefined;
   if (usesF0 && opts.f0 !== undefined) {

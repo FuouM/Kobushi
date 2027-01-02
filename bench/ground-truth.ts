@@ -35,7 +35,7 @@
 
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pitchShift, synthVoice, PITCH_SHIFT_METHODS, type PitchShiftOptions } from '../src/index.ts';
+import { pitchShift, synthVoice, VOICE_METHODS, type PitchShiftOptions } from '../src/index.ts';
 import { mulberry32 } from '../src/synth.ts';
 import { f0Track, f0Scores, logSpectralDistance, envelopeDistance, harmonicsToNoise, harmonicBandDistance } from './metrics.ts';
 
@@ -72,7 +72,7 @@ function render(v: Voice, f0: number, reference = false): { signal: Float32Array
   return { signal, f0: track };
 }
 
-export const GT_SHIFTERS: { id: string; opts: PitchShiftOptions }[] = PITCH_SHIFT_METHODS.map((method) => ({ id: method, opts: { method } }));
+export const GT_SHIFTERS: { id: string; opts: PitchShiftOptions }[] = VOICE_METHODS.map((method) => ({ id: method, opts: { method } }));
 
 export const WHISP_VARIANTS: { id: string; opts: PitchShiftOptions }[] = [
   { id: 'whisp phase=nearest', opts: { method: 'whisp', whisp: { phase: 'nearest' } } },

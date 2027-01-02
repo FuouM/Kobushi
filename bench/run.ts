@@ -12,7 +12,7 @@
  * --corpora    named corpora (bench/corpora/index.ts) and/or folders of WAVs
  *              (each folder is a corpus named after it, files cropped to 6 s).
  *              Default: all six named corpora.
- * --methods    default every method in PITCH_SHIFT_METHODS, at its defaults.
+ * --methods    default every method in VOICE_METHODS, at its defaults.
  * --limit      first N clips of each corpus (the subsets are ordered so any
  *              prefix stays balanced across speakers / sex).
  * --jobs       worker threads, default cores − 1; tasks are (clip, method).

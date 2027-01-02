@@ -18,12 +18,18 @@ import type { SignalsmithOptions } from './signalsmith.ts';
 import type { HnmOptions } from './hnm.ts';
 import type { WorldOptions } from './world/shift.ts';
 import type { WhispOptions } from './whisp.ts';
+import type { MixOptions } from './mix.ts';
+import type { DrumsOptions } from './drums.ts';
 import { WINDOW_SHAPES } from './windows.ts';
 
-export type PitchShiftMethod = 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc' | 'pghi' | 'signalsmith' | 'hnm' | 'world' | 'whisp';
+/** Methods for a voice, one channel at a time. */
+export type VoiceMethod = 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc' | 'pghi' | 'signalsmith' | 'hnm' | 'world' | 'whisp';
+/** Methods for everything else, in any number of channels; `timePitch` also gives them a time ratio. */
+export type MaterialMethod = 'mix' | 'drums';
+export type PitchShiftMethod = VoiceMethod | MaterialMethod;
 
 /** The option group each method reads (`PitchShiftOptions[group]`). */
-export type OptionGroup = 'psola' | 'wsola' | 'pv' | 'lpc' | 'signalsmith' | 'hnm' | 'world' | 'whisp';
+export type OptionGroup = 'psola' | 'wsola' | 'pv' | 'lpc' | 'signalsmith' | 'hnm' | 'world' | 'whisp' | 'mix' | 'drums';
 
 export const OPTION_GROUP: Record<PitchShiftMethod, OptionGroup> = {
   psola: 'psola',
@@ -36,10 +42,12 @@ export const OPTION_GROUP: Record<PitchShiftMethod, OptionGroup> = {
   hnm: 'hnm',
   world: 'world',
   whisp: 'whisp',
+  mix: 'mix',
+  drums: 'drums',
 };
 
 /** Methods whose formants can be moved independently of the pitch (`formantShift`). */
-export const FORMANT_SHIFT_METHODS: readonly PitchShiftMethod[] = ['psola', 'pv-formant', 'lpc', 'pghi', 'signalsmith', 'hnm', 'world', 'whisp'];
+export const FORMANT_SHIFT_METHODS: readonly PitchShiftMethod[] = ['psola', 'pv-formant', 'lpc', 'pghi', 'signalsmith', 'hnm', 'world', 'whisp', 'mix'];
 
 /** The per-method option objects, as accepted by `pitchShift`. */
 export interface MethodOptionGroups {
@@ -51,6 +59,8 @@ export interface MethodOptionGroups {
   hnm?: HnmOptions;
   world?: WorldOptions;
   whisp?: WhispOptions;
+  mix?: MixOptions;
+  drums?: DrumsOptions;
 }
 
 interface OptionSpecBase {
@@ -775,6 +785,92 @@ const WORLD_OPTIONS: OptionSpec[] = [
   formantSpec,
 ];
 
+const onsetSpec: NumberOptionSpec = {
+  key: 'onsetThreshold',
+  label: 'Attack threshold',
+  kind: 'number',
+  min: 1,
+  max: 20,
+  step: 0.5,
+  default: 3,
+  unit: 'dB',
+  description: 'Mean rise over the spectrum that counts as an attack. Lower finds softer attacks.',
+};
+
+const MIX_OPTIONS: OptionSpec[] = [
+  {
+    key: 'frameSeconds',
+    label: 'Frame',
+    kind: 'number',
+    min: 0.02,
+    max: 0.4,
+    step: 0.005,
+    default: 0.085,
+    unit: 's',
+    description: 'Frame of the phase vocoder, rounded to a power of two in samples. Longer tells apart low notes and close partials; shorter follows fast changes.',
+  },
+  {
+    key: 'attacks',
+    label: 'Keep attacks',
+    kind: 'boolean',
+    default: true,
+    description: 'Attacks are moved, not stretched, and stay sharp.',
+  },
+  onsetSpec,
+  {
+    key: 'separation',
+    label: 'Split percussion',
+    kind: 'boolean',
+    default: true,
+    description: 'Stretch the percussive part on its own, as waveform. Off: one phase vocoder for everything.',
+  },
+  {
+    key: 'formants',
+    label: 'Keep formants',
+    kind: 'boolean',
+    default: false,
+    description: "Keep the spectral envelope, an instrument's body, in place instead of moving it with the pitch.",
+  },
+  formantSpec,
+];
+
+const DRUMS_OPTIONS: OptionSpec[] = [
+  {
+    key: 'attackSeconds',
+    label: 'Attack',
+    kind: 'number',
+    min: 0.005,
+    max: 0.2,
+    step: 0.005,
+    default: 0.04,
+    unit: 's',
+    description: 'How much of each hit is copied unstretched; less where hits follow closely.',
+  },
+  {
+    key: 'frameSeconds',
+    label: 'Piece',
+    kind: 'number',
+    min: 0.01,
+    max: 0.1,
+    step: 0.002,
+    default: 0.024,
+    unit: 's',
+    description: 'Length of the pieces of waveform between attacks. Longer is smoother on ringing drums.',
+  },
+  {
+    key: 'toleranceSeconds',
+    label: 'Search tolerance',
+    kind: 'number',
+    min: 0.002,
+    max: 0.03,
+    step: 0.001,
+    default: 0.012,
+    unit: 's',
+    description: 'How far (±) a piece may move to match the one before.',
+  },
+  onsetSpec,
+];
+
 export const METHOD_OPTIONS: Record<PitchShiftMethod, readonly OptionSpec[]> = {
   psola: PSOLA_OPTIONS,
   wsola: WSOLA_OPTIONS,
@@ -799,6 +895,8 @@ export const METHOD_OPTIONS: Record<PitchShiftMethod, readonly OptionSpec[]> = {
   hnm: HNM_OPTIONS,
   world: WORLD_OPTIONS,
   whisp: WHISP_OPTIONS,
+  mix: MIX_OPTIONS,
+  drums: DRUMS_OPTIONS,
 };
 
 export interface Preset {
@@ -913,7 +1011,33 @@ export const METHOD_PRESETS: Record<PitchShiftMethod, readonly Preset[]> = {
     { name: 'short-detail', label: '4-period detail', description: 'Amplitudes and phases from a 4-period window, voicing from 8: faster level and timbre changes.', options: { whisp: { detailPeriods: 4 } } },
     { name: 'hnm-phase', label: 'Nearest-harmonic phase', description: "hnm's phase rule, for comparison.", options: { whisp: { phase: 'nearest' } } },
   ],
+  mix: [
+    DEFAULT_PRESET,
+    { name: 'plucked', label: 'Piano, guitar, bass', description: 'Struck and plucked strings: 170 ms frames keep low notes and chords apart, attacks stay sharp.', options: { mix: { frameSeconds: 0.17 } } },
+    { name: 'sustained', label: 'Strings, pads, organ', description: 'Held sounds without attacks: 170 ms frames and one phase vocoder for everything, so bow and breath noise stay with the tone.', options: { mix: { frameSeconds: 0.17, attacks: false, separation: false } } },
+    { name: 'lead', label: 'Winds, brass, solo strings', description: 'A single melody line: 45 ms frames follow vibrato and slides, and the body of the instrument stays in place.', options: { mix: { frameSeconds: 0.045, separation: false, formants: true } } },
+  ],
+  drums: [DEFAULT_PRESET],
 };
+
+/** What a sound is made of, and the method and preset for it. */
+export interface Material {
+  id: string;
+  label: string;
+  method: MaterialMethod;
+  preset: string;
+}
+
+/** Suggestions for material other than a voice, most general first. */
+export const MATERIALS: readonly Material[] = [
+  { id: 'mix', label: 'Full mix or anything', method: 'mix', preset: 'default' },
+  { id: 'drums', label: 'Drums and percussion', method: 'drums', preset: 'default' },
+  { id: 'piano', label: 'Piano and keys', method: 'mix', preset: 'plucked' },
+  { id: 'guitar', label: 'Guitar and plucked strings', method: 'mix', preset: 'plucked' },
+  { id: 'bass', label: 'Bass', method: 'mix', preset: 'plucked' },
+  { id: 'sustained', label: 'String section, pads, organ', method: 'mix', preset: 'sustained' },
+  { id: 'lead', label: 'Winds, brass and solo strings', method: 'mix', preset: 'lead' },
+];
 
 /** Find a preset by name; throws for an unknown name. */
 export function getPreset(method: PitchShiftMethod, name: string): Preset {

@@ -2,7 +2,7 @@
  * bench/shifters.ts — adapters that put every pitch shifter behind the same
  * PitchShifter interface.
  *
- * - builtinShifters(): every method in PITCH_SHIFT_METHODS, at its defaults.
+ * - builtinShifters(): every method in VOICE_METHODS, at its defaults.
  * - variantShifter(): a built-in method with other options than its defaults.
  * - commandShifter(): any external tool that reads and writes WAV files
  *   (Rubber Band CLI, a Python script running NSF-HiFiGAN, WORLD, etc.).
@@ -20,7 +20,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PitchShifter } from './types.ts';
-import { pitchShift, decodeWav, encodeWav, toMono, DEFAULT_F0, PITCH_SHIFT_METHODS, type F0Track, type PitchShiftMethod, type PitchShiftOptions } from '../src/index.ts';
+import { pitchShift, decodeWav, encodeWav, toMono, DEFAULT_F0, VOICE_METHODS, type F0Track, type PitchShiftMethod, type VoiceMethod, type PitchShiftOptions } from '../src/index.ts';
 
 const BUILTIN: Record<PitchShiftMethod, { label: string; license: string; formants: boolean }> = {
   psola: { label: 'TD-PSOLA (Moulines & Charpentier 1990)', license: 'MIT (Kobushi)', formants: true },
@@ -33,13 +33,15 @@ const BUILTIN: Record<PitchShiftMethod, { label: string; license: string; forman
   hnm: { label: 'Harmonic + noise model resynthesis', license: 'MIT (Kobushi)', formants: true },
   world: { label: 'WORLD vocoder (Harvest, CheapTrick, D4C) resynthesis', license: 'BSD-3 (WORLD port)', formants: true },
   whisp: { label: 'WHiSP: chirp-warped harmonics + pitch-synchronous residual', license: 'MIT (Kobushi)', formants: true },
+  mix: { label: 'Percussive part as waveform, the rest in a phase vocoder + resample', license: 'MIT (Kobushi)', formants: false },
+  drums: { label: 'Attacks copied, WSOLA between them + resample', license: 'MIT (Kobushi)', formants: false },
 };
 
 /** Methods whose default f0 is `trackF0(input)`, the SHS tracker; wsola and pv use none, world runs Harvest. */
-const TRACKS_WITH_SHS: readonly PitchShiftMethod[] = ['psola', 'pv-formant', 'lpc', 'pghi', 'signalsmith', 'hnm', 'whisp'];
+const TRACKS_WITH_SHS: readonly VoiceMethod[] = ['psola', 'pv-formant', 'lpc', 'pghi', 'signalsmith', 'hnm', 'whisp'];
 
 export function builtinShifters(): PitchShifter[] {
-  return PITCH_SHIFT_METHODS.map((method) => ({
+  return VOICE_METHODS.map((method) => ({
     id: method,
     label: BUILTIN[method].label,
     license: BUILTIN[method].license,

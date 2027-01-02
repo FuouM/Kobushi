@@ -39,6 +39,8 @@ const PRESERVES_FORMANTS: Record<PitchShiftMethod, boolean> = {
   hnm: true,
   world: true,
   whisp: true,
+  mix: false,
+  drums: false,
 };
 const F0_TOL = 0.03;
 const F1_TOL = 0.15;
