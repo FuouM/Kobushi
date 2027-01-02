@@ -1,16 +1,16 @@
-"""export-sifigan.py - a SiFi-GAN checkpoint as ONNX, for src/sifigan.ts.
+"""export-sifigan.py - SiFi-GAN's weights as ONNX, for src/sifigan.ts.
 
     git clone --depth 1 https://github.com/chomeyama/SiFiGAN .scratch/SiFiGAN
-    pip install torch torchaudio h5py joblib scikit-learn onnx onnxruntime
-    python scripts/export-sifigan.py --checkpoint <...steps.pkl> --stats <...joblib> [--sifigan .scratch/SiFiGAN] [--out .scratch/models/sifigan.onnx]
+    pip install torch torchaudio h5py joblib scikit-learn safetensors onnx onnxruntime
+    python scripts/export-sifigan.py --checkpoint <model.safetensors> --stats <stats.json> [--sifigan .scratch/SiFiGAN] [--out .scratch/models/sifigan.onnx]
 
-The repository's README links a model for 24 kHz speech and singing (checkpoint
-and statistics). Only its default generator settings are supported: 24 kHz,
-120-sample hop, 39th-order mel-cepstrum + 3 aperiodicity bands, dense factors
-0.5, 1, 4, 8.
+Kobushi's README says where to get weights under CC BY 4.0 in this form. The
+original repository's own files (--checkpoint <...steps.pkl> --stats <...joblib>)
+work too. Those are Python pickles, which can run code when loaded: only use
+them if you trust them.
 
-Checkpoints and statistics are Python pickles, which can run code when loaded:
-only use files you trust.
+Only the default generator settings are supported: 24 kHz, 120-sample hop,
+39th-order mel-cepstrum + 3 aperiodicity bands, dense factors 0.5, 1, 4, 8.
 
 Writes one graph with the normalisation and the pitch-dependent dilations
 inside: "features" [1, frames, 43], "f0" [1, frames], "sine" [1, frames * 120]
@@ -19,6 +19,7 @@ it reports success.
 """
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -29,16 +30,38 @@ import torch
 FS, HOP, DENSE, SCALES = 24000, 120, (0.5, 1, 4, 8), (5, 4, 3, 2)
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--checkpoint", required=True)
-ap.add_argument("--stats", required=True)
+ap.add_argument("--checkpoint", required=True, type=Path, help=".safetensors, or a training checkpoint (.pkl)")
+ap.add_argument("--stats", required=True, type=Path, help=".json, or .joblib")
 ap.add_argument("--sifigan", default=".scratch/SiFiGAN")
 ap.add_argument("--out", default=".scratch/models/sifigan.onnx")
 args = ap.parse_args()
 
 sys.path.insert(0, args.sifigan)
-from joblib import load  # noqa: E402
 from sifigan.layers import residual_block  # noqa: E402
 from sifigan.models import SiFiGANGenerator  # noqa: E402
+
+
+def load_weights(path):
+    """The generator's state dict, from before weight normalisation is removed."""
+    if path.suffix == ".safetensors":
+        from safetensors.torch import load_file
+
+        return load_file(path)
+    return torch.load(path, map_location="cpu", weights_only=False)["model"]["generator"]
+
+
+def load_stats(path):
+    """Mean and scale of the 40 mel-cepstrum coefficients and 3 aperiodicity bands."""
+    if path.suffix == ".json":
+        stats = json.loads(path.read_text(encoding="utf-8"))
+        parts = [(stats[k]["mean"], stats[k]["scale"]) for k in ("mcep", "bap")]
+    else:
+        from joblib import load
+
+        stats = load(path)
+        parts = [(stats[k].mean_, stats[k].scale_) for k in ("mcep", "bap")]
+    assert [len(v) for part in parts for v in part] == [40, 40, 3, 3], f"{path}: expected 40 mcep and 3 bap statistics"
+    return [torch.tensor(np.concatenate(v), dtype=torch.float32) for v in zip(*parts)]
 
 
 def gather_indexing(x, d, dilation, _batch_index, _ch_index):
@@ -73,12 +96,10 @@ class Exported(torch.nn.Module):
 # As in sifigan.yaml; the class's own default for the dilations is broken.
 SOURCE = {"resblock_kernel_size": 3, "resblock_dilations": [[1], [1, 2], [1, 2, 4], [1, 2, 4, 8]], "use_additional_convs": True}
 generator = SiFiGANGenerator(in_channels=43, source_network_params=SOURCE)
-generator.load_state_dict(torch.load(args.checkpoint, map_location="cpu", weights_only=False)["model"]["generator"])
+generator.load_state_dict(load_weights(args.checkpoint))
 generator.remove_weight_norm()
 generator.eval()
-stats = load(args.stats)
-mean = torch.tensor(np.concatenate([stats["mcep"].mean_, stats["bap"].mean_]), dtype=torch.float32)
-scale = torch.tensor(np.concatenate([stats["mcep"].scale_, stats["bap"].scale_]), dtype=torch.float32)
+mean, scale = load_stats(args.stats)
 model = Exported(generator, mean, scale).eval()
 
 
