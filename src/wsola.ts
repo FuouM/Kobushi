@@ -143,7 +143,7 @@ export function wsolaPositions(
   const positions = new Int32Array(frames);
   const ovl = N - Hs; // compare over the overlapping part of the frame
   withArena((m) => {
-    const src = new Matcher(m, xpad, opts.similarity ?? 'ncc', opts.search === 'full');
+    const src = new Matcher(m, [xpad], opts.similarity ?? 'ncc', opts.search === 'full');
     for (let k = 1; k < frames; k++) {
       const nominal = Math.round(nominalAt(k));
       const tmplStart = positions[k - 1] + Hs; // natural continuation of the last segment
@@ -166,22 +166,23 @@ export function wsolaPadded(x: Float32Array, N: number, delta: number): Float32A
  * Finds the lag in [lo, hi] whose segment x[q .. q+len) best matches
  * x[tmpl .. tmpl+len) (normalised cross-correlation by default). Coarse pass
  * on every 4th lag using every 2nd sample, then a full-resolution pass around
- * the winner; or every lag at full resolution with `full`.
+ * the winner; or every lag at full resolution with `full`. Several channels
+ * are matched as one: their products and energies are added.
  */
-class Matcher {
+export class Matcher {
   private readonly m: Arena;
   private readonly similarity: 'ncc' | 'xcorr' | 'amdf';
   private readonly full: boolean;
-  private readonly x: Block32;
+  private readonly x: Block32[];
   /** The even and the odd samples of x, for the coarse pass. */
-  private readonly halves: [Block32, Block32];
+  private readonly halves: [Block32[], Block32[]];
 
-  constructor(m: Arena, x: Float32Array, similarity: 'ncc' | 'xcorr' | 'amdf', full: boolean) {
+  constructor(m: Arena, channels: readonly Float32Array[], similarity: 'ncc' | 'xcorr' | 'amdf', full: boolean) {
     this.m = m;
     this.similarity = similarity;
     this.full = full;
-    this.x = m.f32(x);
-    const half = (odd: number) => m.f32(Float32Array.from({ length: (x.length + 1 - odd) >> 1 }, (_, i) => x[2 * i + odd]));
+    this.x = channels.map((x) => m.f32(x));
+    const half = (odd: number) => channels.map((x) => m.f32(Float32Array.from({ length: (x.length + 1 - odd) >> 1 }, (_, i) => x[2 * i + odd])));
     this.halves = [half(0), half(1)];
   }
 
@@ -189,26 +190,43 @@ class Matcher {
    * Scores the segments of `len` values starting at from, from + step, … (`count`
    * of them) in b against the one at ai in a; hands them to `use` in order.
    */
-  private scores(a: Block32, ai: number, b: Block32, from: number, step: number, count: number, len: number, use: (i: number, score: number) => void): void {
-    const y = b.data;
+  private scores(a: Block32[], ai: number, b: Block32[], from: number, step: number, count: number, len: number, use: (i: number, score: number) => void): void {
     // Segment energy, slid from one segment to the next.
-    let e = this.similarity === 'ncc' && count > 0 ? this.m.dot32(b, from, b, from, len) : 0;
+    let e = this.similarity === 'ncc' && count > 0 ? this.dot(b, from, b, from, len) : 0;
     for (let i = 0; i < count; i++) {
       const bi = from + i * step;
       if (this.similarity === 'amdf') {
         let d = 0;
-        for (let n = 0; n < len; n++) d += Math.abs(a.data[ai + n] - y[bi + n]);
+        for (let c = 0; c < a.length; c++) {
+          const x = a[c].data;
+          const y = b[c].data;
+          for (let n = 0; n < len; n++) d += Math.abs(x[ai + n] - y[bi + n]);
+        }
         use(i, -d);
         continue;
       }
-      const c = this.m.dot32(a, ai, b, bi, len);
+      const c = this.dot(a, ai, b, bi, len);
       if (this.similarity === 'xcorr') {
         use(i, c);
         continue;
       }
-      if (i > 0) for (let q = bi - step; q < bi; q++) e += y[q + len] * y[q + len] - y[q] * y[q];
+      if (i > 0) {
+        for (const { data: y } of b) for (let q = bi - step; q < bi; q++) e += y[q + len] * y[q + len] - y[q] * y[q];
+      }
       use(i, e > 1e-20 ? c / Math.sqrt(e) : 0);
     }
+  }
+
+  private dot(a: Block32[], ai: number, b: Block32[], bi: number, len: number): number {
+    let sum = 0;
+    for (let c = 0; c < a.length; c++) sum += this.m.dot32(a[c], ai, b[c], bi, len);
+    return sum;
+  }
+
+  /** Correlation of the segments at p and q, from 0 (unrelated or opposed) to 1 (equal but for their level). */
+  likeness(p: number, q: number, len: number): number {
+    const e = this.dot(this.x, p, this.x, p, len) * this.dot(this.x, q, this.x, q, len);
+    return e > 0 ? Math.max(0, Math.min(1, this.dot(this.x, p, this.x, q, len) / Math.sqrt(e))) : 1;
   }
 
   best(tmpl: number, len: number, lo: number, hi: number): number {
