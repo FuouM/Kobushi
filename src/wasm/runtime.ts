@@ -39,13 +39,23 @@ let u32: Uint32Array = new Uint32Array(0);
 /** End of the permanent area (tables); scratch space starts here. */
 let top = 64;
 
-/** A module (importing only `env.memory`) on a new memory of `pages` pages; throws where SIMD is missing. */
-export function instantiate<T>(bytes: Uint8Array<ArrayBuffer>, pages: number): { exports: T; memory: WasmMemory } {
+/** Throws where SIMD is missing. */
+function compile(bytes: Uint8Array<ArrayBuffer>): object {
   if (typeof WebAssembly !== 'object') throw new Error('WebAssembly is not available');
   if (!WebAssembly.validate(bytes)) throw new Error('WebAssembly SIMD is not supported');
+  return new WebAssembly.Module(bytes);
+}
+
+/** A module (importing only `env.memory`) on a new memory of `pages` pages; throws where SIMD is missing. */
+export function instantiate<T>(bytes: Uint8Array<ArrayBuffer>, pages: number): { exports: T; memory: WasmMemory } {
+  const module = compile(bytes);
   const memory = new WebAssembly.Memory({ initial: pages });
-  const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env: { memory } });
-  return { exports: inst.exports as T, memory };
+  return { exports: new WebAssembly.Instance(module, { env: { memory } }).exports as T, memory };
+}
+
+/** A module that imports nothing and has its own memory; throws where SIMD is missing. */
+export function instantiateStandalone<T>(bytes: Uint8Array<ArrayBuffer>): T {
+  return new WebAssembly.Instance(compile(bytes), {}).exports as T;
 }
 
 function load(): Kernels | null {

@@ -191,6 +191,42 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## AstraF0_Light
+
+`src/astraf0-light-wasm.ts` is AstraF0_Light
+(https://github.com/KdaiP/AstraF0_light), its C++ code and its weights,
+compiled to WebAssembly. `scripts/astraf0-light/weights.inc` is a translation
+of its `tools/embed.py`.
+
+```
+MIT License
+
+Copyright (c) 2026 AstraF0_Light contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+The compiled file also contains parts of LLVM's libc++ (Apache License 2.0 with
+LLVM Exceptions, https://llvm.org/LICENSE.txt) and of wasi-libc
+(https://github.com/WebAssembly/wasi-libc), whose mathematical functions come
+from musl (MIT, Copyright © 2005-2020 Rich Felker, et al.).
+
 ## HSPE
 
 `src/hspe.ts` follows the windowing and voicing of the hspe package

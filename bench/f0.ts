@@ -26,10 +26,11 @@
  *   ms/s    time per second of audio
  *
  *   node --experimental-strip-types --no-warnings bench/f0.ts \
- *     [--trackers yin,swiftf0,...] [--vocadito <dir>] [--limit N] [--fmin 60] [--fmax 800]
+ *     [--trackers yin,swiftf0,astraf0-light,...] [--vocadito <dir>] [--limit N] [--fmin 60] [--fmax 800]
  *     [--fcpe .scratch/models/fcpe.onnx] [--astraf0 .scratch/models/astraf0.onnx]
  *     [--hspe .scratch/models/hspe_offline.onnx] [--hspe-fast .scratch/models/hspe_fast.onnx]
  *
+ * The trackers are trackF0's and AstraF0_Light (src/astraf0-light.ts).
  * --fcpe, --astraf0, --hspe and --hspe-fast add FCPE (src/fcpe.ts), AstraF0
  * (src/astraf0.ts), HSPE and HSPE-Fast (src/hspe.ts), run by onnxruntime-node
  * on the CPU with one thread; scripts/export-fcpe.py and
@@ -44,6 +45,7 @@ import { synthVoice, type F0Track } from '../src/index.ts';
 import { trackF0, F0_METHODS, type F0Method, type F0Options } from '../src/f0.ts';
 import { fcpe } from '../src/fcpe.ts';
 import { astraF0 } from '../src/astraf0.ts';
+import { astraF0Light } from '../src/astraf0-light.ts';
 import { hspe } from '../src/hspe.ts';
 import { ortRunner, type ModelRunner } from '../src/neural.ts';
 import { loadRetuneFixture, targetF0 } from './retune.ts';
@@ -179,11 +181,15 @@ function addTrack(total: F0Counts, clip: F0Clip, track: F0Track, ms: number): vo
   total.vuvErrors += c.vuvErrors;
 }
 
-export function runTracker(clips: F0Clip[], method: F0Method, opts: F0Options): F0Counts {
+/** The trackers that need no model file. */
+const TRACKERS = ['astraf0-light', ...F0_METHODS] as const;
+
+export function runTracker(clips: F0Clip[], method: F0Method | 'astraf0-light', opts: F0Options): F0Counts {
   const total = noCounts();
   for (const clip of clips) {
     const t0 = performance.now();
-    const track = trackF0(clip.signal, clip.sampleRate, method, opts);
+    const { signal, sampleRate } = clip;
+    const track = method === 'astraf0-light' ? astraF0Light(signal, sampleRate, opts) : trackF0(signal, sampleRate, method, opts);
     addTrack(total, clip, track, performance.now() - t0);
   }
   return total;
@@ -234,7 +240,7 @@ async function loadModel(path: string): Promise<ModelRunner> {
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const wanted = arg(argv, 'trackers')?.split(',');
-  const methods = F0_METHODS.filter((m) => !wanted || wanted.includes(m));
+  const methods = TRACKERS.filter((m) => !wanted || wanted.includes(m));
   const opts: F0Options = { fmin: Number(arg(argv, 'fmin') ?? 60), fmax: Number(arg(argv, 'fmax') ?? 800) };
   const sets: { id: string; clips: F0Clip[] }[] = [
     { id: 'synthetic', clips: syntheticF0Clips() },

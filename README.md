@@ -45,7 +45,9 @@ instead; any F0Track is put on WORLD's 5 ms grid by `f0TrackToWorld`
 default: on the fixtures it is now both faster and slightly more accurate
 (`npm run bench:world-f0`).
 
-Three more, [AstraF0](#astraf0-with-your-own-onnx-runtime),
+[AstraF0_Light](#astraf0_light-built-in) is built in too, as a function of its
+own because it adds 0.7 MB to a bundle. Three more,
+[AstraF0](#astraf0-with-your-own-onnx-runtime),
 [HSPE](#hspe-with-your-own-onnx-runtime) and
 [FCPE](#fcpe-with-your-own-onnx-runtime), run in an ONNX runtime you bring.
 On sung voice AstraF0 is the most accurate in pitch, and HSPE makes the fewest
@@ -97,6 +99,50 @@ formants with the pitch by construction. How each method does it: psola
 resamples each grain; pv-formant / pghi read the envelope at f/φ; lpc fits a
 new all-pole model to the model spectrum read at f/φ; signalsmith uses the
 library's formant factor; hnm, world and whisp read their envelopes at f/φ.
+
+### AstraF0_Light, built in
+
+[AstraF0_Light](https://github.com/KdaiP/AstraF0_light) is AstraF0 retrained
+and quantised to 8 bits by its author, with new processing around the network.
+It needs no model file and no ONNX runtime, only WebAssembly SIMD:
+
+```ts
+import { astraF0Light, pitchShift } from 'kobushi';
+
+const f0 = astraF0Light(input, 44100); // options: fmin, fmax, threshold (0.3)
+const out = pitchShift(input, 44100, +5, { method: 'whisp', f0 });
+```
+
+It takes about 5 ms per second of audio on one CPU thread, and 0.1 s once to
+start. In a browser, call it in a worker.
+
+**How it runs.** It is the package's own C++, unchanged, compiled to
+WebAssembly (`scripts/astraf0-light/build.py`, needed only to take over a new
+version). Its accuracy rests on nearly 2,000 lines of tuned rules around the
+network, which a port to TypeScript would have to follow line by line.
+
+**Checked** against the package's library on 35 signals (sung, synthetic, noisy,
+reversed, very quiet, very short, 53 s long): with the package's `sse2` backend
+the pitch is within 0.0003 cents, with the same voicing in all 16,373 frames.
+The package picks a backend for the processor, and those differ among
+themselves: `avx2` and `avx512` are 0.1 cents from `sse2` in the median, about
+1.5 cents at the 99th percentile, and decide the voicing of about 1 frame in
+800 differently.
+
+**Accuracy.** Its author reports an F1 of 83.0 % on
+[pitch-benchmark](https://github.com/lars76/pitch-benchmark), ten datasets
+mostly with added noise, room echo or a poor microphone, against 78.5 % for
+AstraF0 and 83.0 % for HSPE. On clean Vocadito it is 95.2, 94.7 and 95.0 %.
+**Not measured here yet** on Vocadito or any other recording with a known
+pitch; to do so, next to AstraF0:
+
+```sh
+node --experimental-strip-types --no-warnings bench/f0.ts --vocadito <dir> --trackers astraf0-light,shs --astraf0 .scratch/models/astraf0.onnx
+```
+
+On the bench's synthetic voices it makes half of AstraF0's voicing errors (1.1
+against 2.1 %) at the same pitch accuracy. Like AstraF0's, its training
+recordings are not listed. Code and weights are MIT.
 
 ### AstraF0, with your own ONNX runtime
 
@@ -403,6 +449,7 @@ bench/     benchmark harnesses (corpus suite, real-voice retune, ground truth, f
 scripts/   bake-midi.ts: MIDI melody → note list JSON, aligned to a sung take;
            embed-model.ts: ONNX model → base64 module (src/swiftf0-model.ts);
            export-astraf0.py, export-fcpe.py, export-sifigan.py: these models as ONNX;
+           astraf0-light/: AstraF0_Light's C++ as WebAssembly (src/astraf0-light-wasm.ts);
            make-repair-pairs.ts, train-repair.py: training pairs and network of `repairShift`
 demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 ```
@@ -430,6 +477,7 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 | `f0.ts` | `trackF0(x, sr, method)`: one entry point for all trackers; `DEFAULT_F0` (SHS) | — |
 | `swiftf0.ts`, `onnx-*.ts`, `swiftf0-model.ts` | SwiftF0 (MIT model, embedded): 16 kHz resampling, windowed inference, reference post-processing; a minimal ONNX protobuf reader and interpreter that runs it (matches onnxruntime within 0.02 cents) | Nieradzik 2025 |
 | `astraf0.ts`, `fcpe.ts`, `pitch-bins.ts`, `mel.ts`, `neural.ts` | AstraF0 and FCPE (MIT) in the caller's ONNX runtime: log-mel spectrogram (librosa's Slaney filters), decoding, and the interface to the runtime | Luo et al. 2025; Slaney 1998 |
+| `astraf0-light.ts`, `astraf0-light-wasm.ts` | AstraF0_Light (MIT, embedded): the package's C++ and 8-bit weights, compiled to WebAssembly | KdaiP 2027 |
 | `hspe.ts` | HSPE and HSPE-Fast (code MIT, weights non-commercial) in the caller's ONNX runtime: cross-faded windows over the signal, voicing | Aznar 2026 |
 | `nsf-hifigan.ts`, `vocode.ts` | Neural vocoder shift in the caller's ONNX runtime: spectrogram, continuous f0 × ratio, NSF-HiFiGAN, pieces cross-faded | Kong et al. 2020; OpenVPI |
 | `repair.ts` | Shift, spectrogram repair network, NSF-HiFiGAN, all in the caller's ONNX runtime; `roundTrip` makes its training pairs | arXiv:2601.10345 (the self-supervised pairs) |
@@ -1154,6 +1202,7 @@ that reads and writes WAV, with placeholders `{in}`, `{out}`, `{st}`,
 * A. V. Oppenheim, R. W. Schafer, *Discrete-Time Signal Processing*, 3rd ed., Pearson, 2010 (ch. 13, cepstrum and minimum phase).
 * L. Nieradzik, SwiftF0, https://github.com/lars76/swift-f0, 2025.
 * AstraF0, https://github.com/KdaiP/AstraF0, 2026.
+* AstraF0_Light, https://github.com/KdaiP/AstraF0_light, 2027.
 * P. Aznar, "HSPE: Fast, noise-robust harmonic–spectral pitch estimation," https://github.com/IAHispano/HSPE, 2026.
 * Y. Luo, R. Zhang, L.-C. Liu, T. Li, H. Liu, "FCPE: A fast context-based pitch estimation model," arXiv:2509.15140, 2025.
 * J. Kong, J. Kim, J. Bae, "HiFi-GAN: Generative adversarial networks for efficient and high fidelity speech synthesis," *NeurIPS* 2020 (arXiv:2010.05646).
