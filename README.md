@@ -4,12 +4,14 @@ Voice pitch shifting with the classic (non-neural) algorithms, in dependency-fre
 TypeScript (and neural ones, if you [bring the model](#nsf-hifigan-a-neural-singing-vocoder)): TD-PSOLA, WSOLA, phase vocoder (identity-locked or PGHI phases, with
 or without formant correction), LPC, harmonic + noise model, ports of the
 Signalsmith Stretch and WORLD vocoders, and WHiSP, a harmonic method designed
-for this library (see [WHiSP](#whisp-a-new-method)). Six f0 trackers: YIN, SwiftF0 (neural,
+for this library (see [WHiSP](#whisp-a-new-method)). For everything that is not a
+voice, two methods change pitch and time in stereo: `mix` for full mixes and
+instruments, `drums` for percussion (see [Mixes, drums and instruments](#mixes-drums-and-instruments)). Six f0 trackers: YIN, SwiftF0 (neural,
 run by a built-in ONNX interpreter), Praat-style autocorrelation, subharmonic
 summation and Harvest. Plus WAV I/O.
 
 The core uses no Web Audio and no Node APIs: mono `Float32Array` in, mono
-`Float32Array` of the same length out. It runs in Node and in browsers.
+`Float32Array` of the same length out (`timePitch`: any number of channels, any length). It runs in Node and in browsers.
 
 **[Live demo](https://fuoum.github.io/Kobushi/)**: opens with a flat-sung take retuned onto its melody. Drag notes
 in the pitch view to rewrite the melody, switch methods, compare the f0 curves and waveforms, or load your own recording.
@@ -26,14 +28,14 @@ npm install github:FuouM/Kobushi
 import { pitchShift } from 'kobushi';
 
 const out = pitchShift(input, 44100, +5, { method: 'psola' });
-// method: 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc' | 'pghi' | 'signalsmith' | 'hnm' | 'world' | 'whisp'
+// method: 'psola' | 'wsola' | 'pv' | 'pv-formant' | 'lpc' | 'pghi' | 'signalsmith' | 'hnm' | 'world' | 'whisp' | 'mix' | 'drums'
 
 const out2 = pitchShift(input, 44100, +5, { method: 'hnm', f0: 'swiftf0' });
 // f0: 'yin' | 'swiftf0' | 'ac' | 'shs' | 'contrast' | 'harvest', or a precomputed F0Track
 ```
 
 `semitones` may also be a per-sample `Float32Array` (a pitch curve), for every method.
-`f0` picks the tracker for every method that uses one (all but wsola and pv); by
+`f0` picks the tracker for every method that uses one (all but wsola, pv, mix and drums); by
 default they use subharmonic summation (`DEFAULT_F0 = 'shs'`, also `trackF0`'s
 default), and WORLD uses Harvest. SHS replaced YIN as the default: on
 vocadito's 40 sung tracks it reaches 98.0 % raw pitch accuracy and 5.9 %
@@ -93,12 +95,65 @@ controls from the same tables. Out-of-range values throw a `RangeError`.
 | hnm | hop, window (periods), voicing ratio, voicing misses, max voiced frequency, harmonic and noise gains, phase (measured / zero), noise timing (pitch-sync / keep), loudness compensation, voice-like fundamental, formant shift | harmonic-only, breathy, zero-phase, long-window |
 | whisp | hop, window (4 or 8 periods), detail window (`detailPeriods`: 2, 4 or 8 periods), harmonic phases (source / source-filter / nearest), chirp warping, f0 refinement, residual (keep / pitch-sync / remodulate), max harmonic frequency, loudness compensation, voice-like fundamental, formant shift | pitch-sync-residual, pulsing-breath, short-window, short-detail, hnm-phase |
 | world | frame period, CheapTrick q1, D4C threshold, aperiodicity scale, formant shift (plus `fftSize` and the Harvest range in code) | breathy, clean, smooth-envelope |
+| mix | frame, keep attacks and their threshold, split percussion, keep formants, formant shift | plucked, sustained, lead |
+| drums | attack length, piece length, search tolerance, attack threshold | |
 
-`formantShift` works for every method except wsola and pv, which move the
+`formantShift` works for every method except wsola, pv and drums, which move the
 formants with the pitch by construction. How each method does it: psola
 resamples each grain; pv-formant / pghi read the envelope at f/φ; lpc fits a
 new all-pole model to the model spectrum read at f/φ; signalsmith uses the
-library's formant factor; hnm, world and whisp read their envelopes at f/φ.
+library's formant factor; hnm, world and whisp read their envelopes at f/φ; so does mix, on top of moving
+the formants with the pitch unless `mix.formants` is on.
+
+### Mixes, drums and instruments
+
+```ts
+import { timePitch } from 'kobushi';
+
+// Three semitones up and a quarter longer, in stereo.
+const [left, right] = timePitch([l, r], 48000, { method: 'mix', semitones: 3, timeRatio: 1.25 });
+const loop = timePitch([l, r], 48000, { method: 'drums', timeRatio: 0.8 });
+const piano = timePitch([l, r], 48000, { preset: 'plucked', semitones: -2 });
+```
+
+Pitch and time are independent. `semitones` may be a curve with one value per
+input sample; `timeRatio` is one number (2 = twice as long), and every channel
+comes out `round(length · timeRatio)` samples long. Sample rates from 8 to
+192 kHz. `pitchShift` takes both methods too, for one channel at its own length.
+
+| Material | method | preset | what differs |
+|---|---|---|---|
+| Full mix, or anything | `mix` | | 85 ms frames, percussion split off, attacks kept |
+| Drums, percussion, loops | `drums` | | no spectra at all: attacks copied, the rest cut and joined as waveform |
+| Piano, guitar, bass | `mix` | `plucked` | 170 ms frames, for low notes and close chords |
+| String section, pads, organ | `mix` | `sustained` | 170 ms frames, no search for attacks, no split |
+| Winds, brass, solo strings | `mix` | `lead` | 45 ms frames, formants kept, no split; for one note at a time |
+
+`MATERIALS` is this table as data. A solo voice is better off with the methods
+above.
+
+**Stereo.** All channels share every decision: the attacks, the split, the turn
+of each spectral peak, the cuts and the cross-fades. Level and phase between
+the channels stay as they were.
+
+**Measured** on synthetic signals at 48 kHz, 1.5 times longer. *Attack*: how
+well the first 15 ms of 14 drum hits match the input's (1 = the same waveform).
+*Pre-echo*: level of the 30 ms before a hit against the 30 ms after. *Error*:
+what is left of a seven-note chord, and of a low E with five partials, when the
+right tones are taken out.
+
+| | attack | pre-echo | chord error | low E error |
+|---|---:|---:|---:|---:|
+| mix | 0.99 | −33 dB | −19 dB | −26 dB |
+| mix, plucked | 0.99 | −33 dB | −47 dB | −57 dB |
+| mix, sustained | 0.25 | 1 dB | −47 dB | −57 dB |
+| drums | 0.99 | −68 dB | −6 dB | −12 dB |
+| pv (`pvStretch`) | 0.29 | −16 dB | −4 dB | 0 dB |
+| wsola (`wsolaStretch`) | 0.30 | −14 dB | −5 dB | −27 dB |
+
+One minute of stereo at 48 kHz takes 2.3 to 2.8 s with `mix` (`sustained` and
+`lead`: 1.0 to 2.2 s) and 0.5 to 1.1 s with `drums`, one thread, Node 22.
+**Not checked:** real recordings, and how any of it sounds. Nobody has listened yet.
 
 ### AstraF0_Light, built in
 
@@ -412,10 +467,12 @@ the spectrogram a little.
 ## CLI
 
 ```sh
-npx kobushi in.wav out.wav <semitones> [psola|wsola|pv|pv-formant|lpc|pghi|signalsmith|hnm|world|whisp]
+npx kobushi in.wav out.wav <semitones> [psola|wsola|pv|pv-formant|lpc|pghi|signalsmith|hnm|world|whisp|mix|drums]
+npx kobushi in.wav out.wav <semitones> mix|drums [time ratio]
 ```
 
-Multichannel input is mixed to mono; output is 16-bit PCM (normalised to 0.999
+`mix` and `drums` keep the channels; for the others multichannel input is mixed
+to mono. Output is 16-bit PCM (normalised to 0.999
 if it would clip).
 
 ## Development
@@ -429,7 +486,7 @@ npm test                  # node:test, every method × shift on synthetic voices
 npm run build             # tsc → dist/ (.js, .d.ts, source maps)
 npm run check             # all three
 npm run bench:fetch -- all  # download + prepare the public corpora (≈ 180 MB in .scratch/datasets)
-npm run bench:suite       # every method × corpus × shift → .scratch/bench/report.md (see Benchmark)
+npm run bench:suite       # every voice method × corpus × shift → .scratch/bench/report.md (see Benchmark)
 npm run bench             # the same harness on synthetic + fixture clips only, no download
 npm run bench:retune      # real-voice retune benchmark (all methods, fixture below)
 npm run bench:speed       # ms per second of audio for every method (-- --js for the JavaScript path)
@@ -473,6 +530,11 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
 | `signalsmith.ts` | Port of Signalsmith Stretch 1.3.2 (MIT): Kaiser STFT with half-bin spectrum, peak-mapped frequency map, phase prediction from the previous block and from neighbouring bins, formant compensation | Signalsmith Audio |
 | `hnm.ts` | Harmonic + noise model: per-frame harmonic amplitudes/phases below a maximum voiced frequency, noise = residual; resynthesis at the new f0 from the harmonic envelope, cubic phase interpolation; the noise re-timed with the new periods (`retime.ts`) | Stylianou 2001; McAulay & Quatieri 1986 |
 | `whisp.ts` | WHiSP: harmonics measured on a chirp-warped, pitch-synchronous grid with soft per-harmonic voicing; resynthesis at the new f0 with each harmonic keeping its own relative phase; the residual re-timed pitch-synchronously with the new periods. Exact reconstruction at ratio 1 | New here; see [WHiSP](#whisp-a-new-method) |
+| `mix.ts` | Mixes and instruments: percussive part through `drums.ts`, the rest through a phase vocoder whose turn per peak is shared by all channels; rising peaks at an attack are not turned; resampling | Driedger et al. 2014; Laroche & Dolson 1999; Puckette 1995; Röbel 2003; Bonada 2000 |
+| `drums.ts` | Attacks copied, WSOLA between them on all channels together, cross-fades that keep the power level; resampling | Verhelst & Roelands 1993; Fink et al. 2016 |
+| `onsets.ts` | Attacks to the sample: spectral flux on third-octave bands, then the steepest rise of energy | Dixon 2006; Böck & Widmer 2013 |
+| `separate.ts` | Tonal and percussive part by running medians and one soft mask for all channels | FitzGerald 2010 |
+| `time-warp.ts` | Time map for a pitch ratio and a time ratio together, with unstretched attacks | Duxbury et al. 2002 |
 | `world/` | Port of WORLD (BSD-3): Harvest f0, CheapTrick envelope, D4C aperiodicity, synthesis; `shift.ts` multiplies f0 by the ratio and resynthesises | Morise 2015, 2016, 2017; Morise et al. 2016 |
 | `f0.ts` | `trackF0(x, sr, method)`: one entry point for all trackers; `DEFAULT_F0` (SHS) | — |
 | `swiftf0.ts`, `onnx-*.ts`, `swiftf0-model.ts` | SwiftF0 (MIT model, embedded): 16 kHz resampling, windowed inference, reference post-processing; a minimal ONNX protobuf reader and interpreter that runs it (matches onnxruntime within 0.02 cents) | Nieradzik 2025 |
@@ -566,6 +628,16 @@ demo/      browser demo (Vite + SoulWindow), deployed to GitHub Pages
   harmonic, ×√ratio loudness.
 * **world**: Harvest → CheapTrick → D4C on a 5 ms grid, f0 × ratio, WORLD
   synthesis. Faithful port (including WORLD's quirks), without StoneMask.
+* **mix**: "stretch, then resample", like pv, with three differences. The phase
+  turn of a peak comes from a second frame one synthesis hop earlier, so there
+  is no phase unwrapping. Around an attack time runs at speed 1 and peaks that
+  rise by 6 dB keep their own phase, so the attack keeps its waveform while
+  older notes go on. The percussive part gets only what stands out from the
+  tonal estimate by a factor of 4 in power: an even split raised the error of a close
+  chord from −19 to −15 dB.
+* **drums**: WSOLA that never moves a piece across an attack. At least a quarter
+  of the time between two attacks is left to stretch, so very dense hits get
+  shorter copies.
 * **whisp**: designed here, see below. Options (`whisp: {...}`): `phase`
   (`'source'` default, `'source-filter'`, `'nearest'` = hnm's rule), `warp`
   (chirp-warped analysis, default on), `refineF0` (default on), `residual`
@@ -822,6 +894,11 @@ defaults and the default preset give bit-identical output, every option at
 its extremes keeps the length and stays finite, every preset lands within 3 %
 of the target f0, `formantShift` 1.25 / 0.8 moves F1 up / down without moving
 the pitch, and bad values throw.
+`test/time-pitch.test.ts` holds mix and drums to: exact length at 8, 44.1 and
+192 kHz; chord notes within 1 cent and 1.5 dB; drum hits within 2 samples of
+their place, with a pre-echo below −18 dB; phase between channels within 0.03 rad
+and level within 0.2 dB; silence, inputs of 0 to 400 samples, and exact copies
+when there is nothing to change.
 
 ## Real-voice retune benchmark
 
@@ -969,7 +1046,7 @@ npm run bench:truth -- --variants --by-voice
 
 ## Benchmark
 
-`bench/run.ts` runs every shifter (every method at its defaults) on every clip
+`bench/run.ts` runs every shifter (every voice method at its defaults) on every clip
 of every corpus at every shift, in parallel worker threads, and scores the
 output: exact length, f0 accuracy (median |cents| against the input f0 × ratio,
 or against the reference f0 × ratio where the corpus has one; gross pitch
@@ -1140,7 +1217,11 @@ that reads and writes WAV, with placeholders `{in}`, `{out}`, `{st}`,
 ## Known limitations
 
 * Offline API only; no streaming/real-time class yet (latencies above are what a port would need).
-* Mono only; stereo input is mixed down.
+* Mono only, except `timePitch` (mix, drums).
+* mix: partials closer than about 35 Hz are not told apart by the default 85 ms
+  frame; `plucked` and `sustained` handle the 31 Hz of a low B. An attack that
+  is not found is blurred. lead is for single notes: its short frame blends chords.
+* drums: rough on chords; a shift moves the whole timbre of the drum.
 * PSOLA/LPC depend on the f0 track: octave errors or voicing mistakes become audible
   glitches; pitch marks are peak-picked (then regularised), not true
   glottal-closure instants.
@@ -1178,6 +1259,16 @@ that reads and writes WAV, with placeholders `{in}`, `{out}`, `{st}`,
 * J. L. Flanagan, R. M. Golden, "Phase vocoder," *Bell Syst. Tech. J.* 45(9):1493–1509, 1966.
 * M. Dolson, "The phase vocoder: a tutorial," *Computer Music Journal* 10(4):14–27, 1986.
 * J. Laroche, M. Dolson, "Improved phase vocoder time-scale modification of audio," *IEEE Trans. Speech Audio Process.* 7(3):323–332, 1999.
+* M. Puckette, "Phase-locked vocoder," *Proc. IEEE WASPAA* 1995.
+* A. Röbel, "A new approach to transient processing in the phase vocoder," *Proc. DAFx* 2003.
+* C. Duxbury, M. Davies, M. Sandler, "Improved time-scaling of musical audio using phase locking at transients," *AES 112th Convention*, 2002.
+* J. Bonada, "Automatic technique in frequency domain for near-lossless time-scale modification of audio," *Proc. ICMC* 2000.
+* J. Driedger, M. Müller, S. Ewert, "Improving time-scale modification of music signals using harmonic-percussive separation," *IEEE Signal Process. Lett.* 21(1):105–109, 2014.
+* D. FitzGerald, "Harmonic/percussive separation using median filtering," *Proc. DAFx* 2010.
+* S. Dixon, "Onset detection revisited," *Proc. DAFx* 2006, pp. 133–137.
+* S. Böck, G. Widmer, "Maximum filter vibrato suppression for onset detection," *Proc. DAFx* 2013.
+* M. Fink, M. Holters, U. Zölzer, "Signal-matched power-complementary cross-fading and dry-wet mixing," *Proc. DAFx* 2016.
+* A. M. Noll, "Cepstrum pitch determination," *J. Acoust. Soc. Am.* 41(2):293–309, 1967.
 * S. Imai, Y. Abe, "Spectral envelope extraction by improved cepstral method," *Trans. IECE Japan* J62-A(4):217–223, 1979 (in Japanese).
 * T. Galas, X. Rodet, "An improved cepstral method for deconvolution of source-filter systems with discrete spectra: application to musical sound signals," *Proc. ICMC* 1990.
 * A. Röbel, X. Rodet, "Efficient spectral envelope estimation and its application to pitch shifting and envelope preservation," *Proc. DAFx* 2005.
