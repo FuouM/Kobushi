@@ -1,0 +1,6 @@
+#pragma once
+// One thread, and a C++ library built without threads: enough for the package's parallel.h.
+namespace std {
+struct mutex {};
+struct condition_variable {};
+}
