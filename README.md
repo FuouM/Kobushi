@@ -271,8 +271,10 @@ aperiodicity, network. It works at 24 kHz, so nothing above 12 kHz survives.
 
 ```sh
 git clone --depth 1 https://github.com/chomeyama/SiFiGAN .scratch/SiFiGAN
-pip install torch torchaudio h5py joblib scikit-learn onnx onnxruntime
-python scripts/export-sifigan.py --checkpoint <…steps.pkl> --stats <….joblib> --out sifigan.onnx
+curl -L --create-dirs -o .scratch/models/sifigan/model.safetensors https://huggingface.co/sumito3478/sifigan-libritts-r-clean-vocalset11-1000k/resolve/v1.0.0/model.safetensors
+curl -L --create-dirs -o .scratch/models/sifigan/stats.json https://huggingface.co/sumito3478/sifigan-libritts-r-clean-vocalset11-1000k/resolve/v1.0.0/stats.json
+pip install torch torchaudio h5py joblib scikit-learn safetensors onnx onnxruntime
+python scripts/export-sifigan.py --checkpoint .scratch/models/sifigan/model.safetensors --stats .scratch/models/sifigan/stats.json --out sifigan.onnx
 ```
 
 ```ts
@@ -282,17 +284,28 @@ const out = await sifiGanShift(input, 44100, 2 ** (5 / 12), ortRunner(ort, sessi
 ```
 
 **Licence.** The [model's code](https://github.com/chomeyama/SiFiGAN) is MIT.
-Its README links a model trained on speech and singing (LibriTTS-R and
-NUS-48E) without saying what licence the weights have; ask its author before
-shipping them. Kobushi neither contains nor downloads them. The checkpoint and
-its statistics are Python pickles: loading one can run code, so only export
-files you trust.
+The weights above,
+[SiFiGAN 24 kHz, LibriTTS-R clean + VocalSet 1.1](https://huggingface.co/sumito3478/sifigan-libritts-r-clean-vocalset11-1000k)
+by sumito3478, are [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/):
+you may ship them, also commercially, with that credit and a note that you
+converted them. Their author asks for no credit on the audio. They were trained
+from scratch on speech and singing for 1,000,000 steps. Kobushi neither
+contains nor downloads them.
+
+The original repository's README links another model (LibriTTS-R and NUS-48E)
+without saying what licence its weights have; ask its author before shipping
+them. The export script reads that form too (`--checkpoint <…steps.pkl>
+--stats <….joblib>`), but those files are Python pickles: loading one can run
+code, so only export files you trust. Safetensors and JSON cannot.
 
 **Checked:** on 5 s of the fixture's sung take, the features against pyworld
 and pysptk (largest difference 1e-6) and the output against the original
-network with random weights (129 dB signal-to-difference ratio). **Not
-checked:** the sound of the trained weights. On two CPU cores the shift takes
-0.8 s per second of audio.
+network with random weights (129 dB signal-to-difference ratio); both forms of
+the same random weights export to the same file. **Not checked:** the trained
+weights, neither exported nor listened to. Both models' own code high-passes
+the audio at 70 Hz before the analysis; `sifiGanShift` does not, so high-pass
+recordings with a low rumble first. On two CPU cores the shift takes 0.8 s per
+second of audio.
 
 ### Repair (experimental), a network that cleans up a shift
 
