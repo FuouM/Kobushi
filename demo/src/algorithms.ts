@@ -139,6 +139,24 @@ export const METHOD_INFO: Record<PitchShiftMethod, AlgorithmInfo> = {
     ],
     source: 'Morise, Yokomori & Ozawa 2016',
   },
+  mix: {
+    label: 'Mix',
+    tag: 'mixes and instruments',
+    summary: 'Splits off the percussion and moves it as waveform; the rest goes through a phase vocoder with long frames. Attacks are not stretched. Presets for plucked, held and solo instruments.',
+    pros: 'Chords and full mixes; sharp attacks; keeps the stereo image (in the library: the demo is mono).',
+    cons: 'Not made for a solo voice: formants move unless “Keep formants” is on.',
+    stats: [],
+    source: 'Driedger, Müller & Ewert 2014; Laroche & Dolson 1999; Röbel 2003',
+  },
+  drums: {
+    label: 'Drums',
+    tag: 'percussion',
+    summary: 'Copies every attack sample for sample and fits the sound between attacks with waveform-similarity overlap-add, then resamples.',
+    pros: 'Attacks as sharp as in the input; no pre-echo; fast.',
+    cons: 'Rough on chords and held notes.',
+    stats: [],
+    source: 'Verhelst & Roelands 1993; Fink, Holters & Zölzer 2016',
+  },
 };
 
 export const F0_INFO: Record<F0Method | 'default', AlgorithmInfo> = {
